@@ -3,7 +3,7 @@
 模块: config/__init__.py
 依赖: PyYAML, config.schema
 读取配置: config/default.yaml 及显式覆盖
-对外接口: load_config, project_path, ROOT
+对外接口: load_config, merge_config, load_export_config, project_path, ROOT
 """
 
 from copy import deepcopy
@@ -54,5 +54,19 @@ def merge_config(base, override):
     """基于已保存配置应用用户覆盖，避免新的默认值污染历史记录。"""
     result = deepcopy(base)
     _merge(result, override)
+    validate_config(result)
+    return result
+
+
+def load_export_config(recorded, overrides=None):
+    """数据配置读记录，导出显示读当前默认值，显式覆盖最后应用。
+
+    export 下的布局、色带、显示范围、编码和播放设置与采集无关，
+    不应被回合中旧的 export 快照覆盖。其他节保持保存值。
+    """
+    result = deepcopy(recorded)
+    result['export'] = load_config()['export']
+    if overrides:
+        _merge(result, deepcopy(overrides))
     validate_config(result)
     return result

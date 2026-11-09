@@ -1,112 +1,128 @@
-"""导出原始数值、PNG 预览及带固定力色标的综合视频。
+"""导出原始数值、增强预览，以及组合或独立模态视频。
 
 模块: vis/export.py
-依赖: numpy, Pillow, imageio, data, src.reconstruction, config
+依赖: numpy, Pillow, imageio, data, src.reconstruction, config, vis.presentation
 读取配置: export
 对外接口: export_episode
 """
 
 import json
-import colorsys
 from pathlib import Path
 import numpy as np
-from PIL import Image,ImageDraw
+from PIL import Image
 import imageio.v2 as imageio
-from config import project_path
+from config import project_path, load_export_config, merge_config
 from data import EpisodeReader
 from src.reconstruction import FrameResolver
+from .presentation import heatmap, labels_image, DepthDisplay, modality_images, compose_preview
 
 
-def heatmap(values,low,high):
-    """固定线性色标：黑/蓝→青→黄；NaN 显示黑色。"""
-    x=np.clip((np.nan_to_num(values,nan=low)-low)/(high-low),0,1)
-    return (255*np.stack((np.clip(2*x-1,0,1),np.clip(2*x,0,1),np.clip(2-2*x,0,1)*np.minimum(3*x,1)),axis=-1)).astype(np.uint8)
+def _video_description(name, image, relative, settings):
+    entry = {'path': relative, 'width': image.shape[1], 'height': image.shape[0],
+             'fps': settings['video_fps'], 'codec': settings['video_codec'],
+             'pixel_format': settings['video_pixel_format'], 'overlays': False}
+    if name.startswith('force/'):
+        component = name.rsplit('/',1)[1]
+        entry.update(source_array=name.rsplit('/',1)[0], channel={'fn':0,'fu':1,'fv':2}[name.rsplit('/',1)[1]],
+                     representation='force_colormap', units='N/cell',
+                     display_range=[0,settings['force_scale_n']] if component == 'fn' else [-settings['force_scale_n'],settings['force_scale_n']])
+    elif name.endswith('/depth'):
+        entry.update(source_array=name, representation='normalized_depth_'+settings['depth_display']['palette'], units='m')
+    elif name.endswith('/seg_semantic'):
+        entry.update(source_array=name.rsplit('/',1)[0]+'/seg_class', representation='semantic_palette')
+    elif name.endswith('/seg_instance'):
+        entry.update(source_array=name, representation='instance_palette')
+    else:
+        entry.update(source_array=name, representation='rgb')
+    return entry
 
 
-def labels_image(labels):
-    """稳定类别/实例 ID 的高对比伪色；0 为黑色。"""
-    rgb = np.zeros((*labels.shape, 3), np.uint8)
-    for identifier in np.unique(labels):
-        if identifier == 0:
-            continue
-        color = colorsys.hsv_to_rgb((int(identifier)*0.618033988749895) % 1, 0.75, 0.95)
-        rgb[labels == identifier] = np.rint(np.asarray(color)*255).astype(np.uint8)
-    return rgb
+def export_episode(path,output=None,indices=None,video=None,save_arrays=True,derived_paths=None,
+                   cfg=None,video_mode=None,modalities=None):
+    """导出无损数组及显示视频；separate 模式原始空间分辨率、无标题栏。
 
-
-def _panel(array,label,size=256):
-    image=Image.fromarray(array).resize((size,size),Image.Resampling.NEAREST)
-    ImageDraw.Draw(image).rectangle((0,0,size,20),fill=(0,0,0))
-    ImageDraw.Draw(image).text((5,4),label,fill=(255,255,255))
-    return image
-
-
-def export_episode(path,output=None,indices=None,video=None,save_arrays=True):
-    """导出无损 .npy 与 PNG；MP4 仅作预览，不作为数值数据来源。"""
-    with EpisodeReader(path) as reader,FrameResolver(reader) as resolver:
-        cfg=reader.cfg
-        root=project_path(output) if output else project_path(cfg['export']['output'])/Path(path).stem
+    原始米制深度/整数标签保存在 HDF5 或 NPY，彩色视频是显示映射。
+    数据参数以记录配置为基础，显示选项读取当前默认值；cfg 为显式覆盖。
+    """
+    with EpisodeReader(path) as reader:
+        cfg = load_export_config(reader.cfg, cfg)
+        if video_mode is not None:
+            cfg = merge_config(cfg, {'export': {'video_mode': video_mode}})
+        settings = cfg['export']
+        enabled_video = settings['video'] if video is None else video
+        mode = settings['video_mode']
+        if not enabled_video and not save_arrays:
+            raise ValueError('必须至少启用视频或数值数组导出')
+        selected = list(range(reader.length)) if indices is None else [i if i >= 0 else reader.length+i for i in indices]
+        if not selected:
+            raise ValueError('没有可导出的输出帧')
+        if any(not 0 <= i < reader.length for i in selected):
+            raise IndexError('导出帧号超出回合范围')
+        root=project_path(output) if output else project_path(settings['output'])/Path(path).stem
         root.mkdir(parents=True,exist_ok=True)
         if (root/'manifest.json').exists():
             raise FileExistsError(f'拒绝覆盖已导出目录: {root}')
-        selected=list(range(reader.length)) if indices is None else list(indices)
-        writer=None
+        depth_display = DepthDisplay(settings)
+        writers = {}
         manifest={'episode':Path(path).name,'bundle_id':reader.bundle_id,'frames':[],
-                  'force_scale_n':cfg['export']['force_scale_n'],'depth_range_m':cfg['export']['depth_range_m'],
+                  'force_scale_n':settings['force_scale_n'],'depth_range_m':settings['depth_range_m'],
                   'entities':reader.description['entities'],
                   'semantic_classes':{str(value['class_id']):value.get('class_name',str(value['class_id']))
-                                      for value in reader.description['entities'].values()}}
-        try:
-            if cfg['export']['video'] if video is None else video:
-                writer=imageio.get_writer(root/'preview.mp4',fps=cfg['export']['video_fps'],codec='libx264',quality=8,macro_block_size=1)
-            for index in selected:
-                arrays,sources,diagnostics=resolver.resolve(index)
-                directory=root/f'{index:08d}'
-                if save_arrays:
-                    directory.mkdir(exist_ok=False)
-                frame=reader.frame(index)
-                if save_arrays:
-                    for key in ('state','qacc','qacc_warmstart','bodies','contacts'):
-                        np.save(directory/(key+'.npy'),frame[key],allow_pickle=False)
-                    (directory/'metadata.json').write_text(json.dumps({'time':float(frame['time']),'action':frame['action'],
-                        'terminal':bool(frame['terminal']),'event':frame['event'],'patch':frame['patch'],'calibration':frame['calibration'],
-                        'sources':sources,'force_diagnostics':diagnostics},ensure_ascii=False,indent=2),encoding='utf-8')
-                for name,value in arrays.items() if save_arrays else ():
-                    stem=name.replace('/','_')
-                    np.save(directory/(stem+'.npy'),value,allow_pickle=False)
-                    if name.endswith('/rgb'):
-                        preview=value
-                    elif name.endswith('/depth'):
-                        preview=heatmap(value,*cfg['export']['depth_range_m'])
-                    elif 'seg_' in name:
-                        preview=labels_image(value)
-                    elif name.startswith('force/'):
-                        preview=heatmap(value[...,0],0,cfg['export']['force_scale_n'])
-                    else:
-                        continue
-                    Image.fromarray(preview).save(directory/(stem+'.png'))
-                if writer is not None:
-                    camera=next(iter(cfg['cameras']))
-                    panels=[]
-                    for cname in cfg['cameras']:
-                        panels.extend([_panel(arrays[cname+'/rgb'],cname+' RGB'),
-                                       _panel(heatmap(arrays[cname+'/depth'],*cfg['export']['depth_range_m']),cname+' depth [m]'),
-                                       _panel(labels_image(arrays[cname+'/seg_class']),cname+' semantic'),
-                                       _panel(labels_image(arrays[cname+'/seg_instance']),cname+' instance')])
-                    for name,value in arrays.items():
-                        if name.startswith('force/'):
-                            panels.append(_panel(heatmap(value[...,0],0,cfg['export']['force_scale_n']),name+f' Fn [0,{cfg["export"]["force_scale_n"]}] N/cell'))
-                    columns=4; rows=(len(panels)+columns-1)//columns
-                    canvas=Image.new('RGB',(columns*256,rows*256+32),(20,20,20))
-                    for i,panel in enumerate(panels):
-                        canvas.paste(panel,((i%columns)*256,(i//columns)*256))
-                    ImageDraw.Draw(canvas).text((8,rows*256+8),f'frame={index} t={float(frame["time"]):.4f}s action={frame["action"]}',fill=(255,255,255))
-                    if index in (selected[0],selected[len(selected)//2],selected[-1]):
-                        canvas.save(root/f'preview_{index:08d}.png')
-                    writer.append_data(np.asarray(canvas))
-                manifest['frames'].append({'index':index,'time':float(frame['time']),'sources':sources})
-        finally:
-            if writer is not None:
-                writer.close()
+                                      for value in reader.description['entities'].values()},
+                  'video_mode': mode, 'videos': {}, 'layout': settings['layout'],
+                  'depth_display': {**settings['depth_display'], 'ranges_m': depth_display.ranges},
+                  'camera_config': cfg['cameras'], 'completed': False}
+
+        def append_video(name, image, relative):
+            if name not in writers:
+                target = (root/relative).resolve()
+                if not target.is_relative_to(root.resolve()):
+                    raise ValueError('视频路径必须位于导出目录内')
+                target.parent.mkdir(parents=True, exist_ok=True)
+                writers[name] = imageio.get_writer(target, fps=settings['video_fps'],
+                    codec=settings['video_codec'], quality=settings['video_quality'],
+                    pixelformat=settings['video_pixel_format'], macro_block_size=1,
+                    output_params=['-threads', str(settings['video_threads'])])
+                manifest['videos'][name] = _video_description(name, image, relative, settings)
+                if name == 'combined':
+                    manifest['videos'][name].update(representation='combined_preview', overlays=True)
+                    manifest['videos'][name].pop('source_array')
+            writers[name].append_data(image)
+
+        with FrameResolver(reader,cfg,derived_paths=derived_paths) as resolver:
+            try:
+                for index in selected:
+                    arrays,sources,diagnostics=resolver.resolve(index,modalities)
+                    images = modality_images(arrays, depth_display, settings['force_scale_n'],
+                        tangential=enabled_video and mode in ('separate', 'both'))
+                    directory=root/f'{index:08d}'
+                    frame=resolver.last_frame
+                    if save_arrays:
+                        directory.mkdir(exist_ok=False)
+                        for key in ('state','qacc','qacc_warmstart','bodies','contacts'):
+                            np.save(directory/(key+'.npy'),frame[key],allow_pickle=False)
+                        (directory/'metadata.json').write_text(json.dumps({'time':float(frame['time']),'action':frame['action'],
+                            'terminal':bool(frame['terminal']),'event':frame['event'],'patch':frame['patch'],'calibration':resolver.calibration,
+                            'sources':sources,'force_diagnostics':diagnostics,'depth_display_ranges_m':depth_display.ranges},
+                            ensure_ascii=False,indent=2),encoding='utf-8')
+                        for name,value in arrays.items():
+                            stem=name.replace('/','_')
+                            np.save(directory/(stem+'.npy'),value,allow_pickle=False)
+                            display_name = name.rsplit('/',1)[0]+'/seg_semantic' if name.endswith('/seg_class') else name+'/fn' if name.startswith('force/') else name
+                            if display_name in images:
+                                Image.fromarray(images[display_name]).save(directory/(stem+'.png'))
+                    if enabled_video and mode in ('combined', 'both'):
+                        canvas = compose_preview(images, cfg, frame, reader.description['surfaces'])
+                        if index in (selected[0],selected[len(selected)//2],selected[-1]):
+                            canvas.save(root/f'preview_{index:08d}.png')
+                        append_video('combined', np.asarray(canvas), 'preview.mp4')
+                    if enabled_video and mode in ('separate', 'both'):
+                        for name, image in images.items():
+                            append_video(name, image, 'videos/'+name+'.mp4')
+                    manifest['frames'].append({'index':index,'time':float(frame['time']),'sources':sources})
+            finally:
+                for writer in writers.values():
+                    writer.close()
+        manifest['completed'] = True
         (root/'manifest.json').write_text(json.dumps(manifest,ensure_ascii=False,indent=2),encoding='utf-8')
         return root

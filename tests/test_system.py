@@ -17,7 +17,7 @@ from data import EpisodeReader
 
 
 def small_config(tmp_path,**extra):
-    overrides={'storage':{'output':str(tmp_path)},'simulation':{'duration_s':0.2},
+    overrides={'storage':{'output':str(tmp_path)},'simulation':{'duration_s':0.2,'frame_hz':30},
                'controller':{'mode':'random'},'cameras':{'overhead':{'width':64,'height':64}},
                'modalities':{'table_force':{'resolution':[48,48]},'cube_force':{'resolution':[24,24]}}}
     from config import _merge

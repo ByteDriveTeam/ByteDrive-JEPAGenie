@@ -1,4 +1,4 @@
-"""管理采集、检查、重建、导出命令；业务实现通过包公共接口调用。
+"""管理采集、检查、重建及单回合/数据集批量导出命令。
 
 模块: src/cli.py
 依赖: config, src.recording, src.reconstruction, data, vis, 标准库
@@ -8,6 +8,7 @@
 
 import argparse
 import json
+import sys
 from config import load_config,project_path
 
 
@@ -31,7 +32,7 @@ def main(argv=None):
     collect_parser.add_argument('--metadata-only',action='store_true')
     for command in ('inspect','reconstruct','export'):
         child=sub.add_parser(command)
-        child.add_argument('episode')
+        child.add_argument('episode', help='原始回合文件；export 也支持数据集目录')
         if command != 'inspect':
             child.add_argument('--output')
             child.add_argument('--frames',help='逗号分隔的输出帧号')
@@ -39,8 +40,12 @@ def main(argv=None):
             child.add_argument('--config',help='覆盖相机/力图参数')
             child.add_argument('--modalities',help='rgb,depth,seg_semantic,seg_instance,cube_force,table_force；seg 同时选择两种分割')
         if command == 'export':
+            child.add_argument('--config',help='覆盖导出布局、深度显示或显式相机参数的 YAML')
             child.add_argument('--no-video',action='store_true')
-            child.add_argument('--preview-only',action='store_true',help='仅生成视频、三张综合预览及清单')
+            child.add_argument('--preview-only',action='store_true',help='只生成视频及清单；组合模式另有三张综合预览')
+            child.add_argument('--derived',action='append',help='显式复用指定派生 HDF5，可重复指定；默认自动查找同目录标准命名缓存')
+            child.add_argument('--video-mode',choices=['combined','separate','both'],help='组合视频、独立模态视频，或同时导出')
+            child.add_argument('--modalities',help='仅导出指定模态，如 rgb,depth,seg_semantic,seg_instance')
     args=parser.parse_args(argv)
     if args.command == 'collect':
         from src.recording import collect
@@ -81,8 +86,29 @@ def main(argv=None):
         print(reconstruct(project_path(args.episode),project_path(args.output) if args.output else None,cfg,
                           args.modalities.split(',') if args.modalities else None,_indices(args.frames)))
     else:
-        from vis import export_episode
-        print(export_episode(project_path(args.episode),args.output,_indices(args.frames),False if args.no_video else None,not args.preview_only))
+        from vis import export_episode, export_dataset
+        cfg = None
+        if args.config:
+            import yaml
+            cfg = yaml.safe_load(project_path(args.config).read_text(encoding='utf-8'))
+            if not isinstance(cfg, dict):
+                parser.error('--config 必须包含 YAML 配置映射')
+        source = project_path(args.episode)
+        options = dict(indices=_indices(args.frames), video=False if args.no_video else None,
+                       save_arrays=not args.preview_only, cfg=cfg, video_mode=args.video_mode,
+                       modalities=args.modalities.split(',') if args.modalities else None)
+        if source.is_dir():
+            if args.derived:
+                parser.error('目录批量导出不接受 --derived；各回合会自动复用其同目录匹配缓存')
+            if args.output is None:
+                parser.error('目录批量导出需要 --output 指定目标目录')
+            report = export_dataset(source, args.output, **options, progress=lambda text: print(text, file=sys.stderr))
+            print(json.dumps(report, ensure_ascii=False, indent=2))
+            if not report['completed']:
+                raise SystemExit(1)
+        else:
+            print(export_episode(source, args.output, **options,
+                                 derived_paths=[project_path(path) for path in args.derived] if args.derived else None))
 
 
 if __name__ == '__main__':

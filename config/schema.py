@@ -94,6 +94,49 @@ def validate_config(cfg: dict) -> None:
         positive(cfg['force'][key], f'force.{key}')
     if cfg['force']['method'] != 'penetration_weighted_net_force_v1':
         raise ValueError('force.method: 不支持的估计模型')
+    export = cfg['export']
+    interval(export['depth_range_m'], 'export.depth_range_m')
+    if export['depth_range_m'][0] == export['depth_range_m'][1]:
+        raise ValueError('export.depth_range_m: 上界必须大于下界')
+    positive(export['force_scale_n'], 'export.force_scale_n')
+    positive(export['video_fps'], 'export.video_fps')
+    if 'video_mode' in export and export['video_mode'] not in ('combined', 'separate', 'both'):
+        raise ValueError('export.video_mode: 必须为 combined/separate/both')
+    if 'video_quality' in export and (not isinstance(export['video_quality'], (int, float)) or not 0 <= export['video_quality'] <= 10):
+        raise ValueError('export.video_quality: 必须在 0..10')
+    if 'video_threads' in export and (type(export['video_threads']) is not int or export['video_threads'] <= 0):
+        raise ValueError('export.video_threads: 必须为正整数')
+    if 'layout' in export:
+        layout = export['layout']
+        if type(layout['main_width']) is not int or layout['main_width'] < 64 or layout['main_width'] % 4:
+            raise ValueError('export.layout.main_width: 必须为不小于 64 的 4 的整数倍')
+        for key in ('caption_height', 'status_height'):
+            if type(layout[key]) is not int or layout[key] < 0:
+                raise ValueError(f'export.layout.{key}: 必须为非负整数')
+        if len(layout['background']) != 3 or not all(type(v) is int and 0 <= v <= 255 for v in layout['background']):
+            raise ValueError('export.layout.background: 必须为 RGB 整数列表')
+    if 'depth_display' in export:
+        depth = export['depth_display']
+        if depth['mode'] not in ('auto', 'fixed'):
+            raise ValueError('export.depth_display.mode: 必须为 auto/fixed')
+        interval(depth['percentiles'], 'export.depth_display.percentiles')
+        if not depth['percentiles'][0] < depth['percentiles'][1] <= 100:
+            raise ValueError('export.depth_display.percentiles: 必须为递增的 0..100 百分位')
+        positive(depth['minimum_span_m'], 'export.depth_display.minimum_span_m')
+        positive(depth['gamma'], 'export.depth_display.gamma')
+        if not isinstance(depth['padding_m'], (int, float)) or not math.isfinite(depth['padding_m']) or depth['padding_m'] < 0:
+            raise ValueError('export.depth_display.padding_m: 必须为有限非负数')
+        if not isinstance(depth['near_bright'], bool):
+            raise ValueError('export.depth_display.near_bright: 必须为布尔值')
+        if 'palette' in depth and depth['palette'] not in ('spectrum', 'gray', 'heatmap'):
+            raise ValueError('export.depth_display.palette: 必须为 spectrum/gray/heatmap')
+        if 'color_stops' in depth:
+            stops = depth['color_stops']
+            if not isinstance(stops, list) or len(stops) < 2 or any(
+                not isinstance(color, list) or len(color) != 3 or not all(type(v) is int and 0 <= v <= 255 for v in color)
+                for color in stops
+            ):
+                raise ValueError('export.depth_display.color_stops: 至少需要两个 0..255 RGB 色点')
 
 
 def _validate_clutter(clutter, scene, interval):

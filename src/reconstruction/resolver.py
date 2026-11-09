@@ -12,18 +12,23 @@ import json
 from pathlib import Path
 import h5py
 import numpy as np
+import mujoco
 from data import EpisodeReader
 from src.physics import restore,MODEL_FIELDS
 from src.scene import SurfaceSpec
 from src.sensors import CameraSuite,ForceEstimator
+from .cache import DerivedCache, source_identity, matches_source
 
 
 class FrameResolver:
     """请求参数不变则优先读原值；相机/力参数变化生成新派生结果。"""
-    def __init__(self,reader,cfg=None):
+    def __init__(self,reader,cfg=None,derived_paths=None):
         self.reader=reader
         self.cfg=deepcopy(cfg or reader.cfg)
         self.model=reader.model()
+        self._base_fields = {name: getattr(self.model, name).copy() for name in MODEL_FIELDS}
+        self._data = mujoco.MjData(self.model)
+        self._constants_changed = False
         self.camera_compatible=self.cfg['cameras'] == reader.cfg['cameras']
         self.force_compatible=self.cfg['force'] == reader.cfg['force'] and all(
             self.cfg['modalities'][name]['resolution'] == reader.cfg['modalities'][name]['resolution'] for name in ('cube_force','table_force'))
@@ -36,13 +41,14 @@ class FrameResolver:
             for name,camera in self.cfg['cameras'].items():
                 cid=self.model.camera(name).id
                 self.model.cam_pos[cid]=camera['position']
-                import mujoco
                 mujoco.mju_mat2Quat(self.model.cam_quat[cid],camera_frame(camera['position'],camera['lookat'],camera['up']).ravel())
                 self.model.cam_fovy[cid]=camera['fovy']
             self.model.vis.global_.offwidth=max(c['width'] for c in self.cfg['cameras'].values())
             self.model.vis.global_.offheight=max(c['height'] for c in self.cfg['cameras'].values())
         self.cameras=CameraSuite(self.model,self.cfg['cameras'],reader.description['entities'])
         self.estimator=ForceEstimator(self.model,self.surfaces,self.cfg['force'],reader.description.get('sampler_plugin'))
+        self.cache = DerivedCache(reader, self.cfg, derived_paths)
+        self.last_frame = None
 
     def resolve(self,index,names=None):
         """返回数组、逐数组来源、力诊断；names 默认请求全部相机和力模态。"""
@@ -57,8 +63,26 @@ class FrameResolver:
         if unknown:
             raise ValueError(f'未知重建模态: {sorted(unknown)}')
         frame=self.reader.frame(index)
+        self.last_frame = frame
+        index = frame['index']
         self.calibration=frame['calibration']
         arrays,sources={},{}
+        diagnostics=frame['diagnostics'].copy()
+
+        def read_existing(name, original_compatible):
+            stored = self.reader.modality(index, name) if original_compatible else None
+            if stored is not None:
+                arrays[name] = stored
+                sources[name] = 'recorded'
+                return True
+            cached = self.cache.read(index, name)
+            if cached is not None:
+                arrays[name], metadata = cached
+                sources[name] = 'cached'
+                diagnostics.update(metadata['diagnostics'])
+                self.calibration = metadata['calibration']
+                return True
+            return False
         missing_camera=set(); missing_force=set()
         for modality in wanted & {'rgb','depth','seg_semantic','seg_instance'}:
             suffixes={'rgb':['rgb'],'depth':['depth','depth_valid'],
@@ -66,29 +90,23 @@ class FrameResolver:
             for camera in self.cfg['cameras']:
                 for suffix in suffixes:
                     name=f'{camera}/{suffix}'
-                    stored=self.reader.modality(index,name) if self.camera_compatible else None
-                    if stored is None:
+                    if not read_existing(name, self.camera_compatible):
                         missing_camera.add(modality)
-                    else:
-                        arrays[name]=stored; sources[name]='recorded'
         for surface in self.surfaces:
             if surface.modality not in wanted:
                 continue
             name='force/'+surface.name
-            stored=self.reader.modality(index,name) if self.force_compatible else None
-            if stored is None:
+            if not read_existing(name, self.force_compatible):
                 missing_force.add(surface.modality)
-            else:
-                arrays[name]=stored; sources[name]='recorded'
-        diagnostics=frame['diagnostics']
         if missing_camera or missing_force:
             # 必须从基线恢复，避免随机读取早期帧时遗留后期的模型变更。
-            fresh=self.reader.model()
             for field in MODEL_FIELDS:
-                getattr(self.model,field)[:] = getattr(fresh,field)
-            data=restore(self.model,frame,self.reader.patches(index))
+                getattr(self.model,field)[:] = self._base_fields[field]
+            patches = self.reader.patches(index)
+            data=restore(self.model,frame,patches,self._data,self._constants_changed)
+            self._constants_changed = any(name.startswith('body_') or name == 'geom_size'
+                                          for patch in patches for name in patch)
             if not self.camera_compatible:
-                import mujoco
                 from src.scene import camera_frame
                 for name,camera in self.cfg['cameras'].items():
                     cid=self.model.camera(name).id
@@ -103,7 +121,8 @@ class FrameResolver:
                     if name not in arrays:
                         arrays[name]=value; sources[name]='reconstructed'
             if missing_force:
-                generated,diagnostics=self.estimator.estimate(data,frame['contacts'],missing_force)
+                generated,generated_diagnostics=self.estimator.estimate(data,frame['contacts'],missing_force)
+                diagnostics.update(generated_diagnostics)
                 for name,value in generated.items():
                     if name not in arrays:
                         arrays[name]=value; sources[name]='reconstructed'
@@ -111,6 +130,7 @@ class FrameResolver:
 
     def close(self):
         self.cameras.close()
+        self.cache.close()
 
     def __enter__(self):
         return self
@@ -127,15 +147,21 @@ def reconstruct(path,output=None,cfg=None,names=None,indices=None):
         target=Path(output) if output else Path(path).with_name(Path(path).stem+'.derived-'+key+'.h5')
         if target.resolve() == Path(path).resolve():
             raise ValueError('派生输出不能覆盖原始回合')
+        if target.exists():
+            with h5py.File(target, 'r') as existing:
+                if matches_source(existing, reader) and existing.attrs.get('parameters') == signature:
+                    return target
+            raise FileExistsError(f'目标已存在但不匹配当前源记录或参数: {target}')
         target.parent.mkdir(parents=True,exist_ok=True)
         with h5py.File(target,'x') as out:
             out.attrs.update(schema_version=1,source=str(Path(path).name),source_bundle=reader.bundle_id,
                              parameters=signature,completed=False)
+            out.attrs.update(source_identity(reader))
             selected=range(reader.length) if indices is None else indices
             for index in selected:
                 arrays,sources,diag=resolver.resolve(index,names)
                 group=out.create_group(f'frames/{index:08d}')
-                group.attrs.update(time=reader.frame(index)['time'],sources=json.dumps(sources),diagnostics=json.dumps(diag),
+                group.attrs.update(time=resolver.last_frame['time'],sources=json.dumps(sources),diagnostics=json.dumps(diag),
                                    calibration=json.dumps(resolver.calibration))
                 for name,value in arrays.items():
                     group.create_dataset(name,data=value,compression='gzip',compression_opts=4,shuffle=True,fletcher32=True)

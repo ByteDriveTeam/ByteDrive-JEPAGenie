@@ -1,0 +1,79 @@
+"""校验源记录身份并读取可复用的独立派生数据，避免重复重建。
+
+模块: src/reconstruction/cache.py
+依赖: h5py, json, pathlib
+读取配置: 已保存派生文件的 parameters.config
+对外接口: DerivedCache, source_identity, matches_source
+"""
+
+import json
+from pathlib import Path
+
+import h5py
+
+
+def source_identity(reader):
+    """源文件不改写；大小、修改时间、资产和已提交帧数共同防止误用旧缓存。"""
+    stat = reader.path.stat()
+    return {'source': reader.path.name, 'source_bundle': reader.bundle_id,
+            'source_bytes': stat.st_size, 'source_mtime_ns': stat.st_mtime_ns,
+            'source_frames': reader.length, 'cache_version': 1}
+
+
+def matches_source(file, reader):
+    """只有完整且具有当前身份字段的派生文件允许自动复用。"""
+    return bool(file.attrs.get('completed', False)) and all(
+        file.attrs.get(key) == value for key, value in source_identity(reader).items())
+
+
+def _render_parameters(cfg):
+    """显示布局、调色和视频编码不影响已缓存的原始数组。"""
+    return {'cameras': cfg['cameras'], 'force': cfg['force'],
+            'resolutions': {name: cfg['modalities'][name]['resolution'] for name in ('cube_force', 'table_force')}}
+
+
+class DerivedCache:
+    """只打开匹配同一源文件和参数的派生缓存；不自动创建或修改文件。"""
+    def __init__(self, reader, cfg, paths=None):
+        self.files = []
+        self._last_key = None
+        self._last_metadata = None
+        explicit = paths is not None
+        if paths is None:
+            paths = sorted(reader.path.parent.glob(reader.path.stem+'.derived-*.h5'))
+        try:
+            for path in paths:
+                file = h5py.File(Path(path), 'r')
+                try:
+                    compatible = matches_source(file, reader) and _render_parameters(json.loads(file.attrs['parameters'])['config']) == _render_parameters(cfg)
+                except (KeyError, ValueError, TypeError):
+                    compatible = False
+                if compatible:
+                    self.files.append(file)
+                else:
+                    file.close()
+                    if explicit:
+                        raise ValueError(f'指定派生文件未完成或不匹配当前源记录和参数: {path}')
+        except BaseException:
+            self.close()
+            raise
+
+    def read(self, index, name):
+        """返回 (array, metadata) 或 None；同一帧的标定/诊断只解析一次。"""
+        group_path = f'frames/{index:08d}'
+        for file in self.files:
+            path = group_path+'/'+name
+            if path not in file:
+                continue
+            key = (file.filename, index)
+            if key != self._last_key:
+                group = file[group_path]
+                self._last_metadata = {key: json.loads(group.attrs[key]) for key in ('calibration', 'diagnostics')}
+                self._last_key = key
+            return file[path][:], self._last_metadata
+        return None
+
+    def close(self):
+        for file in self.files:
+            file.close()
+        self.files.clear()

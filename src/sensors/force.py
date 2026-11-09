@@ -19,17 +19,53 @@ class ForceEstimator:
         self.model,self.surfaces,self.cfg = model,surfaces,cfg
         self.custom_sampler = load_factory(sampler_plugin) if sampler_plugin else None
         self.grids = {}
+        self.coordinates = {}
         for surface in surfaces:
             h,w = surface.resolution
             u = ((np.arange(w)+.5)/w-.5)*surface.size[0]
             v = (.5-(np.arange(h)+.5)/h)*surface.size[1]
             uu,vv = np.meshgrid(u,v)
             self.grids[surface.name] = np.asarray(surface.center)+uu[...,None]*surface.u+vv[...,None]*surface.v
+            self.coordinates[surface.name] = (u, v)
             axes = np.asarray([surface.u,surface.v,surface.normal],float)
             if not np.allclose(axes@axes.T,np.eye(3),atol=1e-8) or not np.allclose(np.cross(axes[0],axes[1]),axes[2]):
                 raise ValueError(f'传感面 {surface.name}: U/V/normal 必须为右手正交单位轴')
         if len(self.grids) != len(surfaces):
             raise ValueError('传感面名称必须唯一')
+
+    def _penetration_weights(self, surface, data, other, points, u, v):
+        """用解析形状的保守投影包围盒裁剪距离采样，保留全图求和顺序。
+
+        未知形状和无限平面仍使用完整网格。裁剪仅排除不可能穿透的点，
+        归一化及合力叠加仍在原来的全尺寸数组进行，避免改变数值契约。
+        """
+        kind = self.model.geom_type[other]
+        size = self.model.geom_size[other]
+        local_axes = np.stack((u, v)) @ data.geom_xmat[other].reshape(3, 3)
+        if kind == mujoco.mjtGeom.mjGEOM_BOX:
+            extent = np.abs(local_axes) @ size
+        elif kind == mujoco.mjtGeom.mjGEOM_SPHERE:
+            extent = np.full(2, size[0])
+        elif kind == mujoco.mjtGeom.mjGEOM_CAPSULE:
+            extent = size[0] + size[1] * np.abs(local_axes[:, 2])
+        elif kind == mujoco.mjtGeom.mjGEOM_CYLINDER:
+            extent = size[0] * np.linalg.norm(local_axes[:, :2], axis=1) + size[1] * np.abs(local_axes[:, 2])
+        else:
+            return np.maximum(-self.signed_distance(data, other, points), 0)
+
+        gid = self.model.geom(surface.geom).id
+        center = data.geom_xmat[gid].reshape(3, 3) @ surface.center + data.geom_xpos[gid]
+        projected = np.stack((u, v)) @ (data.geom_xpos[other] - center)
+        # 只为浮点包围盒计算留数值余量，不改变接触/穿透阈值。
+        low, high = projected - extent - 1e-10, projected + extent + 1e-10
+        columns, rows = self.coordinates[surface.name]
+        columns = np.flatnonzero((columns >= low[0]) & (columns <= high[0]))
+        rows = np.flatnonzero((rows >= low[1]) & (rows <= high[1]))
+        weights = np.zeros(surface.resolution, np.float64)
+        if len(rows) and len(columns):
+            region = (slice(rows[0], rows[-1] + 1), slice(columns[0], columns[-1] + 1))
+            weights[region] = np.maximum(-self.signed_distance(data, other, points[region]), 0)
+        return weights
 
     def signed_distance(self,data,gid,points):
         """内置常用解析形状；复杂网格由外部插件给出世界点的有符号距离。"""
@@ -94,7 +130,7 @@ class ForceEstimator:
                     continue
                 net = np.sum([force for _,force in records],axis=0)
                 values = basis@net
-                weights = np.maximum(-self.signed_distance(data,other,points),0)
+                weights = self._penetration_weights(surface,data,other,points,u,v)
                 if float(weights.sum()) <= self.cfg['penetration_epsilon']:
                     weights = np.zeros(surface.resolution,np.float64)
                     pitch = np.asarray(surface.size)/np.asarray(surface.resolution[::-1])

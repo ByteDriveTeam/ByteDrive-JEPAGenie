@@ -2,7 +2,7 @@
 simulation:
   physics_hz: 600
   frame_hz: 30
-  duration_s: 30.0
+  duration_s: 20.0
   settle_s: 0.5
   seed: 0
   episodes: 1
@@ -122,3 +122,24 @@ export:
   depth_range_m: [0.8, 1.6]
   video_fps: 30
   video: true
+  video_mode: combined  # combined / separate / both
+  video_codec: libx264
+  video_quality: 8
+  video_pixel_format: yuv444p
+  video_threads: 1
+  layout:
+    main_width: 512
+    caption_height: 20
+    status_height: 24
+    background: [16, 16, 16]
+  # 首帧有效深度确定整段视频的固定范围；仅影响显示，不改米制原值。
+  depth_display:
+    mode: auto  # fixed 时使用上面的 depth_range_m
+    percentiles: [0.0, 100.0]
+    padding_m: 0.020
+    minimum_span_m: 0.02
+    gamma: 1.0
+    near_bright: true
+    palette: spectrum  # 连续彩色插值；支持 gray / heatmap / spectrum，不显示额外标尺
+    # 远→近的 RGB 色带；固定深度对应固定颜色，不按对象或逐帧重新调色。
+    color_stops: [[54, 45, 103], [47, 87, 143], [36, 135, 157], [61, 177, 148], [142, 200, 109], [224, 205, 92], [249, 231, 146]]

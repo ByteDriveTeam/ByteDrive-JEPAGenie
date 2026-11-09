@@ -7,6 +7,8 @@
 """
 
 import hashlib
+from bisect import bisect_right
+from copy import deepcopy
 import io
 import json
 from pathlib import Path
@@ -138,6 +140,8 @@ class EpisodeReader:
         try:
             if self.file.attrs.get('schema_version') != SCHEMA_VERSION:
                 raise ValueError('不支持的数据格式版本')
+            if 'bundle_id' not in self.file.attrs and 'source_bundle' in self.file.attrs:
+                raise ValueError('输入是派生重建文件；请使用原始回合路径，导出时可通过 --derived 指定此缓存')
             self.cfg = json.loads(self.file.attrs['config'])
             self.entity_order = json.loads(self.file.attrs['entity_order'])
             self.bundle_id = self.file.attrs['bundle_id']
@@ -160,6 +164,12 @@ class EpisodeReader:
             self.length = int(self.file.attrs['committed_frames'])
             if len(self.file['contact_offsets']) < self.length+1:
                 raise ValueError('接触索引损坏或帧未完整提交')
+            self._datasets = {}
+            self._modality_indices = {}
+            self._patch_cursor = -1
+            self._patch_indices = []
+            self._patch_values = []
+            self._merged_patch = {}
         except BaseException:
             self.file.close(); raise
 
@@ -167,42 +177,65 @@ class EpisodeReader:
         """从资产包中的 MJB 恢复原始模型；不需要原场景插件。"""
         return mujoco.MjModel.from_binary_path('model.mjb',assets={'model.mjb':self.model_bytes})
 
-    def frame(self,index):
-        """返回原始帧数组及 JSON 属性，负索引按 Python 规则处理。"""
+    def _dataset(self, path):
+        if path not in self._datasets:
+            self._datasets[path] = self.file[path] if path in self.file else None
+        return self._datasets[path]
+
+    def _index(self, index):
         if index < 0:
             index += self.length
         if not 0 <= index < self.length:
             raise IndexError(index)
+        return index
+
+    def frame(self,index):
+        """返回原始帧数组及 JSON 属性，负索引按 Python 规则处理。"""
+        index = self._index(index)
         result = {}
         for key in ('time','state','qacc','qacc_warmstart','bodies','terminal'):
             path = 'frames/'+key
-            if path in self.file:
-                result[key] = self.file[path][index]
+            dataset = self._dataset(path)
+            if dataset is not None:
+                result[key] = dataset[index]
             else:
                 shape = json.loads(self.file['empty'].attrs[path.replace('/','__')])
                 result[key] = np.empty(shape,np.float64)
-        result['action'] = self.file['frames/action'].asstr()[index]
+        result['action'] = self._dataset('frames/action').asstr()[index]
         for key in ('patch','diagnostics','calibration','event'):
-            result[key] = json.loads(self.file['frames/'+key].asstr()[index])
-        lo,hi = self.file['contact_offsets'][index:index+2]
-        result['contacts'] = self.file['contacts'][lo:hi]
+            result[key] = json.loads(self._dataset('frames/'+key).asstr()[index])
+        lo,hi = self._dataset('contact_offsets')[index:index+2]
+        result['contacts'] = self._dataset('contacts')[lo:hi]
+        result['index'] = index
         return result
 
     def patches(self,index):
         """随机访问时合并从起始到当前帧的最新模型属性。"""
-        merged = {}
-        for value in self.file['frames/patch'].asstr()[:index+1]:
-            merged.update(json.loads(value))
-        return [merged]
+        index = self._index(index)
+        if index > self._patch_cursor:
+            values = self._dataset('frames/patch').asstr()[self._patch_cursor+1:index+1]
+            for position, value in enumerate(values, self._patch_cursor+1):
+                patch = json.loads(value)
+                if patch:
+                    self._merged_patch.update(patch)
+                    self._patch_indices.append(position)
+                    self._patch_values.append(self._merged_patch.copy())
+            self._patch_cursor = index
+        found = bisect_right(self._patch_indices, index)-1
+        return [deepcopy(self._patch_values[found])] if found >= 0 else [{}]
 
     def modality(self,index,name):
         """存在该帧该模态时返回数组，否则返回 None。"""
+        index = self._index(index)
         path = 'modalities/'+name
-        if path not in self.file:
+        dataset = self._dataset(path+'/values')
+        if dataset is None:
             return None
-        indices = self.file[path+'/frame_index'][:]
+        if name not in self._modality_indices:
+            self._modality_indices[name] = self._dataset(path+'/frame_index')[:]
+        indices = self._modality_indices[name]
         found = np.searchsorted(indices,index)
-        return self.file[path+'/values'][found] if found < len(indices) and indices[found] == index else None
+        return dataset[found] if found < len(indices) and indices[found] == index else None
 
     def modality_names(self):
         """列出实际记录的模态路径。"""

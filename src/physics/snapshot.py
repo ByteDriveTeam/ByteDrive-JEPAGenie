@@ -86,16 +86,19 @@ def advance(model,data,steps):
         raise FloatingPointError('物理状态出现非有限数')
 
 
-def restore(model, frame, patches=()):
+def restore(model, frame, patches=(), data=None, recompute_constants=False):
     """恢复模型属性与状态，只更新几何/速度，不重算接触力覆盖记录值。"""
-    inertia_changed = False
+    inertia_changed = recompute_constants
     for patch in patches:
         for name,value in patch.items():
             if name not in MODEL_FIELDS:
                 raise ValueError(f'未知模型属性补丁: {name}')
             getattr(model,name)[:] = value
             inertia_changed |= name.startswith('body_') or name == 'geom_size'
-    data = mujoco.MjData(model)
+    if data is None:
+        data = mujoco.MjData(model)
+    else:
+        mujoco.mj_resetData(model, data)
     if inertia_changed:
         mujoco.mj_setConst(model,data)
     mujoco.mj_setState(model,data,frame['state'],STATE)
