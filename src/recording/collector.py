@@ -1,0 +1,143 @@
+"""协调回合初始化、控制、物理快照、多模态记录及资源生命周期。
+
+模块: src/recording/collector.py
+依赖: mujoco, numpy, config, src.scene, src.physics, src.control, src.sensors, data
+读取配置: 全部
+对外接口: RecordSession, collect
+"""
+
+from datetime import datetime,timezone
+from pathlib import Path
+import time
+import numpy as np
+import mujoco
+from config import project_path
+from src.scene import load_scene
+from src.physics import snapshot,advance,ModelTracker
+from src.control import make_controller,apply_action,task_metrics
+from src.sensors import CameraSuite,ForceEstimator
+from data import EpisodeWriter,save_bundle
+from src.scene.checks import validate_scene
+
+
+class RecordSession:
+    """外部程序可用相同接口提交 model/data/action，所有必存元数据自动提取。"""
+    def __init__(self,path,cfg,spec,model,seed):
+        self.cfg,self.spec,self.model=cfg,spec,model
+        validate_scene(spec,model,cfg)
+        self.path=Path(path)
+        key=save_bundle(self.path.parent,spec,model)
+        self.writer=EpisodeWriter(self.path,cfg,key,spec,seed)
+        layout=[]; offset=0
+        for name,flag in mujoco.mjtState.__members__.items():
+            bit=int(flag)
+            if name == 'mjNSTATE' or bit == 0 or bit & (bit-1):
+                continue
+            size=mujoco.mj_stateSize(model,flag)
+            layout.append({'name':name,'bit':bit,'offset':offset,'size':size})
+            offset+=size
+        import json
+        self.writer.file.attrs.update(state_spec=int(mujoco.mjtState.mjSTATE_INTEGRATION),
+                                      state_layout=json.dumps(layout),nq=model.nq,nv=model.nv)
+        self.tracker=ModelTracker(model)
+        self.cameras=CameraSuite(model,cfg['cameras'],spec.entities)
+        self.force=ForceEstimator(model,spec.surfaces,cfg['force'],spec.sampler_plugin)
+        self.timings={'snapshot_s':0.,'force_s':0.,'render_s':0.,'write_s':0.}
+        self.closed=False
+
+    def record(self,data,action,terminal=False,event=None):
+        """提交当前输出时刻；返回供控制/验收使用的同步 frame 与观测副本。"""
+        t=time.perf_counter()
+        frame,obs=snapshot(self.model,data,list(self.spec.entities),action,terminal)
+        self.timings['snapshot_s']+=time.perf_counter()-t
+        index=self.writer.count
+        enabled={name for name,setting in self.cfg['modalities'].items() if setting['enabled'] and index % setting['every'] == 0}
+        if 'seg' in enabled and 'semantic' in self.cfg['modalities']['seg']:
+            enabled.remove('seg')
+            segmentation = self.cfg['modalities']['seg']
+            if segmentation['semantic']:
+                enabled.add('seg_semantic')
+            if segmentation['instance']:
+                enabled.add('seg_instance')
+        arrays,diagnostics={},{}
+        t=time.perf_counter()
+        if enabled & {'cube_force','table_force'}:
+            values,diagnostics=self.force.estimate(obs,frame['contacts'],enabled)
+            arrays.update(values)
+        self.timings['force_s']+=time.perf_counter()-t
+        t=time.perf_counter()
+        if enabled & {'rgb','depth','seg','seg_semantic','seg_instance'}:
+            arrays.update(self.cameras.render(obs,enabled))
+        calibration=self.cameras.calibration(obs)
+        self.timings['render_s']+=time.perf_counter()-t
+        t=time.perf_counter()
+        self.writer.append(frame,arrays,self.tracker.changes(self.model),diagnostics,calibration,event or {})
+        self.timings['write_s']+=time.perf_counter()-t
+        return frame,obs
+
+    def finish(self,status,metrics=None):
+        """结束回合并发布 HDF5；调用后禁止继续 record。"""
+        self.writer.finish(status,{**(metrics or {}),'timings':self.timings})
+        self.cameras.close(); self.closed=True
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self,kind,value,trace):
+        if not self.closed:
+            self.writer.abort(value or '会话未显式 finish')
+            self.cameras.close()
+
+
+def collect(cfg,progress=print):
+    """采集指定数量回合，随机流与图像/力图开关无关。"""
+    root=project_path(cfg['storage']['output']); root.mkdir(parents=True,exist_ok=True)
+    results=[]
+    for episode in range(cfg['simulation']['episodes']):
+        seed=cfg['simulation']['seed']+episode
+        streams=np.random.SeedSequence(seed).spawn(2)
+        setup_start=time.perf_counter()
+        spec=load_scene(cfg,np.random.default_rng(streams[0]))
+        model=spec.compile(); data=mujoco.MjData(model)
+        advance(model,data,round(cfg['simulation']['settle_s']*cfg['simulation']['physics_hz']))
+        # 回合时间从接触稳定后归零，初始状态中保留 settle 后的 warmstart。
+        data.time=0.
+        mujoco.mj_fwdPosition(model,data); mujoco.mj_fwdVelocity(model,data)
+        policy=make_controller(cfg,np.random.default_rng(streams[1]))
+        stamp=datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S%fZ')
+        path=root/f'episode_{seed:06d}_{stamp}.h5'
+        setup_s=time.perf_counter()-setup_start
+        max_frames=round(cfg['simulation']['duration_s']*cfg['simulation']['frame_hz'])
+        steps=cfg['simulation']['physics_hz']//cfg['simulation']['frame_hz']
+        success_count=0; best=np.inf; last_progress=0.; loop_start=time.perf_counter(); physics_s=0.; policy_s=0.
+        status='timeout'
+        with RecordSession(path,cfg,spec,model,seed) as session:
+            for index in range(max_frames+1):
+                mujoco.mj_fwdPosition(model,data); mujoco.mj_fwdVelocity(model,data)
+                metrics=task_metrics(model,data,spec.task)
+                if metrics['distance'] < best-cfg['controller']['progress_minimum_m']:
+                    best=metrics['distance']; last_progress=float(data.time)
+                passed=metrics['distance'] <= cfg['controller']['success_distance'] and metrics['speed'] <= cfg['controller']['success_speed']
+                success_count=success_count+1 if passed else 0
+                if success_count >= cfg['controller']['success_frames']:
+                    status='success'
+                terminal=status == 'success' or index == max_frames
+                # 卡滞作为事件报告；仍允许规划器在剩余时限内重新接触。
+                stalled=float(data.time)-last_progress > cfg['controller']['progress_timeout_s']
+                t=time.perf_counter()
+                action='STOP' if terminal else policy.choose(model,data,spec.task)
+                policy_s+=time.perf_counter()-t
+                apply_action(model,data,spec.task,action)
+                session.record(data,action,terminal,{'metrics':metrics,'stalled':stalled,'controller_stage':getattr(policy,'mode',cfg['controller']['mode'])})
+                if terminal:
+                    break
+                t=time.perf_counter(); advance(model,data,steps); physics_s+=time.perf_counter()-t
+                if progress and index % (cfg['simulation']['frame_hz']*5) == 0:
+                    progress(f'seed={seed} frame={index}/{max_frames} distance={metrics["distance"]:.4f} m')
+            metrics.update(setup_s=setup_s,loop_s=time.perf_counter()-loop_start,physics_s=physics_s,policy_s=policy_s,
+                           frames=session.writer.count,seed=seed)
+            session.finish(status,metrics)
+        result={'path':str(path),'status':status,**metrics}; results.append(result)
+        if progress:
+            progress(f'finished seed={seed} status={status} distance={metrics["distance"]:.4f} path={path}')
+    return results

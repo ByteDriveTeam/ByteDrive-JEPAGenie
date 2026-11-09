@@ -1,0 +1,143 @@
+"""复用已存数据，缺失时用精确帧状态和保存的接触力生成模态。
+
+模块: src/reconstruction/resolver.py
+依赖: data, src.physics, src.scene, src.sensors, h5py, numpy, 标准库
+读取配置: cameras, force, modalities
+对外接口: FrameResolver, reconstruct
+"""
+
+from copy import deepcopy
+import hashlib
+import json
+from pathlib import Path
+import h5py
+import numpy as np
+from data import EpisodeReader
+from src.physics import restore,MODEL_FIELDS
+from src.scene import SurfaceSpec
+from src.sensors import CameraSuite,ForceEstimator
+
+
+class FrameResolver:
+    """请求参数不变则优先读原值；相机/力参数变化生成新派生结果。"""
+    def __init__(self,reader,cfg=None):
+        self.reader=reader
+        self.cfg=deepcopy(cfg or reader.cfg)
+        self.model=reader.model()
+        self.camera_compatible=self.cfg['cameras'] == reader.cfg['cameras']
+        self.force_compatible=self.cfg['force'] == reader.cfg['force'] and all(
+            self.cfg['modalities'][name]['resolution'] == reader.cfg['modalities'][name]['resolution'] for name in ('cube_force','table_force'))
+        self.surfaces=[SurfaceSpec(**value) for value in reader.description['surfaces']]
+        for surface in self.surfaces:
+            surface.resolution=self.cfg['modalities'][surface.modality]['resolution']
+        # 用户改变相机姿态时，只在派生模型上修改；原始资产不变。
+        if not self.camera_compatible:
+            from src.scene import camera_frame
+            for name,camera in self.cfg['cameras'].items():
+                cid=self.model.camera(name).id
+                self.model.cam_pos[cid]=camera['position']
+                import mujoco
+                mujoco.mju_mat2Quat(self.model.cam_quat[cid],camera_frame(camera['position'],camera['lookat'],camera['up']).ravel())
+                self.model.cam_fovy[cid]=camera['fovy']
+            self.model.vis.global_.offwidth=max(c['width'] for c in self.cfg['cameras'].values())
+            self.model.vis.global_.offheight=max(c['height'] for c in self.cfg['cameras'].values())
+        self.cameras=CameraSuite(self.model,self.cfg['cameras'],reader.description['entities'])
+        self.estimator=ForceEstimator(self.model,self.surfaces,self.cfg['force'],reader.description.get('sampler_plugin'))
+
+    def resolve(self,index,names=None):
+        """返回数组、逐数组来源、力诊断；names 默认请求全部相机和力模态。"""
+        wanted=set(names or ['rgb','depth','seg','cube_force','table_force'])
+        if 'seg' in wanted:
+            wanted.remove('seg')
+            wanted.update(('seg_semantic', 'seg_instance'))
+        if 'seg_class' in wanted:
+            wanted.remove('seg_class')
+            wanted.add('seg_semantic')
+        unknown = wanted - {'rgb','depth','seg_semantic','seg_instance','cube_force','table_force'}
+        if unknown:
+            raise ValueError(f'未知重建模态: {sorted(unknown)}')
+        frame=self.reader.frame(index)
+        self.calibration=frame['calibration']
+        arrays,sources={},{}
+        missing_camera=set(); missing_force=set()
+        for modality in wanted & {'rgb','depth','seg_semantic','seg_instance'}:
+            suffixes={'rgb':['rgb'],'depth':['depth','depth_valid'],
+                      'seg_semantic':['seg_class'],'seg_instance':['seg_instance']}[modality]
+            for camera in self.cfg['cameras']:
+                for suffix in suffixes:
+                    name=f'{camera}/{suffix}'
+                    stored=self.reader.modality(index,name) if self.camera_compatible else None
+                    if stored is None:
+                        missing_camera.add(modality)
+                    else:
+                        arrays[name]=stored; sources[name]='recorded'
+        for surface in self.surfaces:
+            if surface.modality not in wanted:
+                continue
+            name='force/'+surface.name
+            stored=self.reader.modality(index,name) if self.force_compatible else None
+            if stored is None:
+                missing_force.add(surface.modality)
+            else:
+                arrays[name]=stored; sources[name]='recorded'
+        diagnostics=frame['diagnostics']
+        if missing_camera or missing_force:
+            # 必须从基线恢复，避免随机读取早期帧时遗留后期的模型变更。
+            fresh=self.reader.model()
+            for field in MODEL_FIELDS:
+                getattr(self.model,field)[:] = getattr(fresh,field)
+            data=restore(self.model,frame,self.reader.patches(index))
+            if not self.camera_compatible:
+                import mujoco
+                from src.scene import camera_frame
+                for name,camera in self.cfg['cameras'].items():
+                    cid=self.model.camera(name).id
+                    self.model.cam_pos[cid]=camera['position']
+                    mujoco.mju_mat2Quat(self.model.cam_quat[cid],camera_frame(camera['position'],camera['lookat'],camera['up']).ravel())
+                    self.model.cam_fovy[cid]=camera['fovy']
+                mujoco.mj_fwdPosition(self.model,data)
+            self.calibration=self.cameras.calibration(data)
+            if missing_camera:
+                generated=self.cameras.render(data,missing_camera)
+                for name,value in generated.items():
+                    if name not in arrays:
+                        arrays[name]=value; sources[name]='reconstructed'
+            if missing_force:
+                generated,diagnostics=self.estimator.estimate(data,frame['contacts'],missing_force)
+                for name,value in generated.items():
+                    if name not in arrays:
+                        arrays[name]=value; sources[name]='reconstructed'
+        return arrays,sources,diagnostics
+
+    def close(self):
+        self.cameras.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self,*args):
+        self.close()
+
+
+def reconstruct(path,output=None,cfg=None,names=None,indices=None):
+    """向独立 HDF5 派生文件写结果；参数指纹区分不同相机与估计器。"""
+    with EpisodeReader(path) as reader,FrameResolver(reader,cfg) as resolver:
+        signature=json.dumps({'config':resolver.cfg,'names':names,'indices':indices},sort_keys=True,separators=(',',':'))
+        key=hashlib.sha256(signature.encode()).hexdigest()[:16]
+        target=Path(output) if output else Path(path).with_name(Path(path).stem+'.derived-'+key+'.h5')
+        if target.resolve() == Path(path).resolve():
+            raise ValueError('派生输出不能覆盖原始回合')
+        target.parent.mkdir(parents=True,exist_ok=True)
+        with h5py.File(target,'x') as out:
+            out.attrs.update(schema_version=1,source=str(Path(path).name),source_bundle=reader.bundle_id,
+                             parameters=signature,completed=False)
+            selected=range(reader.length) if indices is None else indices
+            for index in selected:
+                arrays,sources,diag=resolver.resolve(index,names)
+                group=out.create_group(f'frames/{index:08d}')
+                group.attrs.update(time=reader.frame(index)['time'],sources=json.dumps(sources),diagnostics=json.dumps(diag),
+                                   calibration=json.dumps(resolver.calibration))
+                for name,value in arrays.items():
+                    group.create_dataset(name,data=value,compression='gzip',compression_opts=4,shuffle=True,fletcher32=True)
+            out.attrs['completed']=True
+        return target

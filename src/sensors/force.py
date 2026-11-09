@@ -1,0 +1,120 @@
+"""将求解器合力按接触区域穿透权重分布到等距平面网格。
+
+模块: src/sensors/force.py
+依赖: numpy, mujoco, src.scene
+读取配置: force
+对外接口: ForceEstimator
+说明: 输出 N/格；局部空间分布是估计，不是独立弹性体求解。
+"""
+
+from collections import defaultdict
+import numpy as np
+import mujoco
+from src.scene.model import load_factory
+
+
+class ForceEstimator:
+    """逐几何体对分配法向和切向合力；每个接触仅归属一个传感面。"""
+    def __init__(self,model,surfaces,cfg,sampler_plugin=None):
+        self.model,self.surfaces,self.cfg = model,surfaces,cfg
+        self.custom_sampler = load_factory(sampler_plugin) if sampler_plugin else None
+        self.grids = {}
+        for surface in surfaces:
+            h,w = surface.resolution
+            u = ((np.arange(w)+.5)/w-.5)*surface.size[0]
+            v = (.5-(np.arange(h)+.5)/h)*surface.size[1]
+            uu,vv = np.meshgrid(u,v)
+            self.grids[surface.name] = np.asarray(surface.center)+uu[...,None]*surface.u+vv[...,None]*surface.v
+            axes = np.asarray([surface.u,surface.v,surface.normal],float)
+            if not np.allclose(axes@axes.T,np.eye(3),atol=1e-8) or not np.allclose(np.cross(axes[0],axes[1]),axes[2]):
+                raise ValueError(f'传感面 {surface.name}: U/V/normal 必须为右手正交单位轴')
+        if len(self.grids) != len(surfaces):
+            raise ValueError('传感面名称必须唯一')
+
+    def signed_distance(self,data,gid,points):
+        """内置常用解析形状；复杂网格由外部插件给出世界点的有符号距离。"""
+        local = (points-data.geom_xpos[gid])@data.geom_xmat[gid].reshape(3,3)
+        size = self.model.geom_size[gid]
+        kind = self.model.geom_type[gid]
+        if kind == mujoco.mjtGeom.mjGEOM_BOX:
+            q = np.abs(local)-size
+            return np.linalg.norm(np.maximum(q,0),axis=-1)+np.minimum(np.max(q,axis=-1),0)
+        if kind == mujoco.mjtGeom.mjGEOM_SPHERE:
+            return np.linalg.norm(local,axis=-1)-size[0]
+        if kind == mujoco.mjtGeom.mjGEOM_CAPSULE:
+            q = local.copy(); q[...,2] -= np.clip(q[...,2],-size[1],size[1])
+            return np.linalg.norm(q,axis=-1)-size[0]
+        if kind == mujoco.mjtGeom.mjGEOM_CYLINDER:
+            q = np.stack((np.linalg.norm(local[...,:2],axis=-1)-size[0],np.abs(local[...,2])-size[1]),axis=-1)
+            return np.linalg.norm(np.maximum(q,0),axis=-1)+np.minimum(np.max(q,axis=-1),0)
+        if kind == mujoco.mjtGeom.mjGEOM_PLANE:
+            return local[...,2]
+        if self.custom_sampler is None:
+            raise ValueError(f'几何体 {gid} 类型 {kind} 的稠密力估计需要 sampler_plugin')
+        distances = np.asarray(self.custom_sampler(self.model,data,gid,points),float)
+        if distances.shape != points.shape[:-1] or not np.isfinite(distances).all():
+            raise ValueError('距离采样器必须返回有限且与点网格对应的距离数组')
+        return distances
+
+    def estimate(self,data,contacts,modalities):
+        """返回 force/name 数组、逐面合力/退化诊断；contacts 来自保存的原始记录。"""
+        active = [s for s in self.surfaces if s.modality in modalities]
+        groups = defaultdict(list)
+        frames = {}
+        for surface in active:
+            gid = self.model.geom(surface.geom).id
+            rotation = data.geom_xmat[gid].reshape(3,3)
+            frames[surface.name] = (gid,rotation,rotation@surface.normal)
+        for contact in contacts:
+            g1,g2 = int(contact[0]),int(contact[1])
+            contact_axes = contact[6:15].reshape(3,3)
+            force_on_second = contact_axes.T@contact[15:18]
+            if not np.any(force_on_second):
+                continue
+            for own,other,sign in ((g1,g2,-1),(g2,g1,1)):
+                candidates = [s for s in active if frames[s.name][0] == own]
+                if not candidates:
+                    continue
+                # geom1 的外法线指向 geom2；相反方向用于 geom2。
+                outward = contact_axes[0] * (-sign)
+                surface = max(candidates,key=lambda s:float(frames[s.name][2]@outward))
+                if float(frames[surface.name][2]@outward) < 0.5:
+                    continue  # 例如方块底面接触不应进入四侧力图。
+                groups[(surface.name,other)].append((contact[3:6],sign*force_on_second))
+        result,diagnostics = {},{}
+        for surface in active:
+            gid,rotation,normal = frames[surface.name]
+            points = self.grids[surface.name]@rotation.T+data.geom_xpos[gid]
+            u,v = rotation@surface.u,rotation@surface.v
+            basis = np.stack((-normal,u,v))  # 压缩为正的 Fn；切向采用 U/V。
+            field = np.zeros((*surface.resolution,3),np.float64)
+            target = np.zeros(3); fallback_count = 0
+            for (name,other),records in groups.items():
+                if name != surface.name:
+                    continue
+                net = np.sum([force for _,force in records],axis=0)
+                values = basis@net
+                weights = np.maximum(-self.signed_distance(data,other,points),0)
+                if float(weights.sum()) <= self.cfg['penetration_epsilon']:
+                    weights = np.zeros(surface.resolution,np.float64)
+                    pitch = np.asarray(surface.size)/np.asarray(surface.resolution[::-1])
+                    for position,force in records:
+                        delta = points-position
+                        r2 = (np.einsum('...i,i->...',delta,u)/pitch[0])**2+(np.einsum('...i,i->...',delta,v)/pitch[1])**2
+                        sigma = self.cfg['fallback_sigma_pixels']
+                        kernel = np.exp(-.5*r2/sigma**2)
+                        kernel[r2 > (sigma*self.cfg['fallback_cutoff_sigma'])**2] = 0
+                        weights += kernel*np.linalg.norm(force)
+                    if weights.sum() == 0:
+                        raise ValueError(f'{surface.name}: 接触点不在传感面覆盖区域')
+                    fallback_count += 1
+                weights /= weights.sum()
+                field += weights[...,None]*values
+                target += values
+            output = field.astype(np.float32)
+            result[f'force/{surface.name}'] = output
+            diagnostics[surface.name] = {'target_nuv_N':target.tolist(),
+                                          'sum_nuv_N':output.sum(axis=(0,1),dtype=np.float64).tolist(),
+                                          'fallback_pairs':fallback_count,
+                                          'cell_area_m2':float(np.prod(surface.size)/np.prod(surface.resolution))}
+        return result,diagnostics

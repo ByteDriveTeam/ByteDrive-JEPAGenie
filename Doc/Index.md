@@ -1,0 +1,48 @@
+# 项目文件职责索引
+
+索引包含全部功能文件和交付文档；运行数据、缓存及虚拟环境不纳入索引。
+
+- `.gitignore` — 排除环境、缓存、模型权重和运行输出。
+- `README.md` — 提供运行、配置、随机化、重建及外部接入说明。
+- `pyproject.toml` — 声明项目打包、命令入口与测试发现配置。
+- `requirements.txt` — 声明运行依赖范围。
+- `requirements-dev.txt` — 声明开发测试依赖。
+- `requirements-lock.txt` — 固定验收环境中的精确依赖版本。
+- `config/default.yaml` — 集中维护仿真、场景、随机化、传感、存储和导出默认值。
+- `config/schema.py` — 校验统一配置的字段、范围与跨字段约束。
+- `config/__init__.py` — 提供统一加载、递归覆盖和项目路径解析。
+- `src/__init__.py` — 声明采集核心包职责。
+- `src/cli.py` — 提供 collect、inspect、reconstruct 和 export 命令。
+- `src/scene/__init__.py` — 导出场景定义、内置模板和场景加载接口。
+- `src/scene/model.py` — 构建带摩擦和颜色随机化的 Push T 及可序列化场景。
+- `src/scene/clutter.py` — 放置具有真实碰撞、独立实例和共享语义类别的球体及方块。
+- `src/scene/checks/__init__.py` — 导出场景运行检查接口。
+- `src/scene/checks/scene_checks.py` — 检查已编译场景的实体、相机和传感面。
+- `src/physics/__init__.py` — 导出同步快照、恢复及属性追踪接口。
+- `src/physics/snapshot.py` — 记录同一时刻的完整状态、加速度、实体运动与接触结果。
+- `src/control/__init__.py` — 导出动作、任务指标及控制器接口。
+- `src/control/policy.py` — 实现随机 WASD、A* 绕行及物理预测反馈控制。
+- `src/sensors/__init__.py` — 导出相机和稠密力估计接口。
+- `src/sensors/camera.py` — 生成 RGB、米制深度、稳定分割及相机标定。
+- `src/sensors/force.py` — 将接触合力按穿透分布估计为规则表面力图。
+- `src/recording/__init__.py` — 导出完整采集流程和外部记录会话。
+- `src/recording/collector.py` — 协调随机初始化、控制、采样、存储和资源释放。
+- `src/reconstruction/__init__.py` — 导出统一帧解析和派生数据生成接口。
+- `src/reconstruction/resolver.py` — 复用已存模态并按精确输出帧补齐缺失模态。
+- `data/__init__.py` — 导出版本化读写和资产存储接口。
+- `data/storage.py` — 提供 HDF5 分块压缩、帧提交、资产包及读取器。
+- `data/checks/__init__.py` — 导出输出帧数据契约检查。
+- `data/checks/frame_checks.py` — 检查物理数组的维度、精度和有限性。
+- `vis/__init__.py` — 导出离线可视化接口。
+- `vis/export.py` — 导出数值数组、PNG、综合视频和固定色标预览。
+- `scripts/__init__.py` — 声明独立验证与外部示例脚本包。
+- `scripts/external_example.py` — 演示外部场景工厂和状态式动作插件。
+- `scripts/benchmark.py` — 测量固定种子反馈策略的真实 MuJoCo 成功率。
+- `scripts/verify_recording.py` — 逐值核对全模态与元数据重建并测量存储体积。
+- `tests/test_system.py` — 验证配置、随机化、加速度、接触力、存储及重建契约。
+- `tests/test_clutter_segmentation.py` — 验证杂物物理、同类多实例和两种 Seg 独立采集及重建。
+- `tools/check_index.py` — 检查文件索引的完整性、失效项与重复项。
+- `Doc/开发规范.md` — 规定项目开发、数据契约、测试和交付要求。
+- `Doc/Index.md` — 完整登记全部功能文件与交付文档的职责。
+- `Doc/架构与数据契约.md` — 定义物理时刻、字段、坐标、力模型和公开接口。
+- `Doc/验收记录.md` — 记录实际验证证据、产物位置和已知限制。

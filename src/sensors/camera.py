@@ -1,0 +1,90 @@
+"""生成对齐的 RGB、米制深度和稳定实例/类别分割。
+
+模块: src/sensors/camera.py
+依赖: mujoco, numpy
+读取配置: cameras
+对外接口: CameraSuite
+"""
+
+import numpy as np
+import mujoco
+
+
+class CameraSuite:
+    """按需创建离屏上下文；无图像需求时不会实例化 renderer。"""
+    def __init__(self,model,cameras,entities):
+        self.model, self.cameras = model,cameras
+        self.renderers = {}
+        self.ids = np.zeros(model.nbody,np.int32)
+        self.classes = np.zeros(model.nbody,np.int32)
+        for name,entity in entities.items():
+            self.ids[model.body(name).id] = entity['id']
+            self.classes[model.body(name).id] = entity['class_id']
+        # 子 body 若未显式注册，则继承最近父实体。
+        for bid in range(1,model.nbody):
+            if self.ids[bid] == 0:
+                self.ids[bid] = self.ids[model.body_parentid[bid]]
+                self.classes[bid] = self.classes[model.body_parentid[bid]]
+
+    def calibration(self,data):
+        """给出 OpenGL 相机坐标架的外参及 +Z 向前、+Y 向下的图像内参。"""
+        result = {}
+        for name,camera in self.cameras.items():
+            cid = self.model.camera(name).id
+            fy = camera['height']/(2*np.tan(np.deg2rad(self.model.cam_fovy[cid])/2))
+            result[name] = {'K':[[fy,0,(camera['width']-1)/2],[0,fy,(camera['height']-1)/2],[0,0,1]],
+                            'camera_to_world_R':data.cam_xmat[cid].reshape(3,3).tolist(),
+                            'camera_to_world_t':data.cam_xpos[cid].tolist(),
+                            'opencv_to_opengl_R':[[1,0,0],[0,-1,0],[0,0,-1]],
+                            'width':camera['width'],'height':camera['height'],
+                            'near':camera['near'],'far':camera['far']}
+        return result
+
+    def render(self,data,names):
+        """支持 rgb/depth/seg_semantic/seg_instance；seg 为两种分割的联合别名。"""
+        result = {}
+        for name,camera in self.cameras.items():
+            if name not in self.renderers:
+                self.renderers[name] = mujoco.Renderer(self.model,height=camera['height'],width=camera['width'])
+            renderer = self.renderers[name]
+            # MuJoCo 的裁剪面是模型级；每台相机单独设置后再更新场景。
+            self.model.vis.map.znear = camera['near']/self.model.stat.extent
+            self.model.vis.map.zfar = camera['far']/self.model.stat.extent
+            renderer.update_scene(data,camera=name)
+            if 'rgb' in names:
+                renderer.disable_depth_rendering(); renderer.disable_segmentation_rendering()
+                result[f'{name}/rgb'] = renderer.render().copy()
+            if 'depth' in names:
+                renderer.enable_depth_rendering()
+                depth = renderer.render().copy()
+                mask = np.isfinite(depth) & (depth >= camera['near']) & (depth < camera['far']*(1-1e-5))
+                depth[~mask] = np.nan
+                result[f'{name}/depth'] = depth
+                result[f'{name}/depth_valid'] = mask
+            semantic_requested = bool({'seg', 'seg_semantic', 'seg_class'} & names)
+            instance_requested = bool({'seg', 'seg_instance'} & names)
+            if semantic_requested or instance_requested:
+                renderer.enable_segmentation_rendering()
+                raw = renderer.render()
+                valid = (raw[:,:,1] == int(mujoco.mjtObj.mjOBJ_GEOM)) & (raw[:,:,0] >= 0)
+                instance = np.zeros(raw.shape[:2],np.int32)
+                semantic = instance.copy()
+                bodies = self.model.geom_bodyid[raw[:,:,0][valid]]
+                instance[valid] = self.ids[bodies]; semantic[valid] = self.classes[bodies]
+                if instance_requested:
+                    result[f'{name}/seg_instance'] = instance
+                if semantic_requested:
+                    result[f'{name}/seg_class'] = semantic
+        return result
+
+    def close(self):
+        """释放所有 OpenGL 上下文。"""
+        for renderer in self.renderers.values():
+            renderer.close()
+        self.renderers.clear()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self,*args):
+        self.close()
