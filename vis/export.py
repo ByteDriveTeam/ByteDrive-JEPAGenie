@@ -13,7 +13,7 @@ from PIL import Image
 import imageio.v2 as imageio
 from config import project_path, load_export_config, merge_config
 from data import EpisodeReader
-from src.reconstruction import FrameResolver
+from src.reconstruction import FrameResolver, FlowResolver
 from .presentation import heatmap, labels_image, DepthDisplay, modality_images, compose_preview
 
 
@@ -32,23 +32,36 @@ def _video_description(name, image, relative, settings):
         entry.update(source_array=name.rsplit('/',1)[0]+'/seg_class', representation='semantic_palette')
     elif name.endswith('/seg_instance'):
         entry.update(source_array=name, representation='instance_palette')
+    elif name.endswith('/flow'):
+        entry.update(source_array=name, representation='forward_flow_hsv', units='pixels/recorded_frame_interval',
+                     channels=['du_right','dv_down'], max_displacement_px=settings['flow_display']['max_displacement_px'],
+                     valid_mask=name+'_valid', visible_mask=name+'_visible')
     else:
         entry.update(source_array=name, representation='rgb')
     return entry
 
 
 def export_episode(path,output=None,indices=None,video=None,save_arrays=True,derived_paths=None,
-                   cfg=None,video_mode=None,modalities=None):
+                   cfg=None,video_mode=None,modalities=None,instance_view=None):
     """导出无损数组及显示视频；separate 模式原始空间分辨率、无标题栏。
 
     原始米制深度/整数标签保存在 HDF5 或 NPY，彩色视频是显示映射。
     数据参数以记录配置为基础，显示选项读取当前默认值；cfg 为显式覆盖。
+    默认用几何光流替换实例显示，保留实例数值；显式 modalities 精确选择。
     """
     with EpisodeReader(path) as reader:
         cfg = load_export_config(reader.cfg, cfg)
         if video_mode is not None:
             cfg = merge_config(cfg, {'export': {'video_mode': video_mode}})
+        if instance_view is not None:
+            cfg = merge_config(cfg, {'export': {'instance_view': instance_view}})
         settings = cfg['export']
+        explicit_modalities = modalities is not None
+        requested = set(modalities) if explicit_modalities else {'rgb','depth','seg_semantic','seg_instance','cube_force','table_force'}
+        if not explicit_modalities and settings['instance_view'] in ('flow','both'):
+            requested.add('flow')
+        include_flow = 'flow' in requested
+        requested.discard('flow')
         enabled_video = settings['video'] if video is None else video
         mode = settings['video_mode']
         if not enabled_video and not save_arrays:
@@ -71,6 +84,16 @@ def export_episode(path,output=None,indices=None,video=None,save_arrays=True,der
                                       for value in reader.description['entities'].values()},
                   'video_mode': mode, 'videos': {}, 'layout': settings['layout'],
                   'depth_display': {**settings['depth_display'], 'ranges_m': depth_display.ranges},
+                  'instance_view':settings['instance_view'],
+                  'flow':{'direction':'i_to_i_plus_1', 'units':'pixels/recorded_frame_interval',
+                          'channels':['du_right','dv_down'], 'last_frame':'NaN with false masks',
+                          'visibility':'nearest pixel geometry and depth consistency; raster approximation',
+                          'display':settings['flow_display']} if include_flow else None,
+                  'label_coloring':{'rule':'HSV((id * 0.618033988749895) % 1, 0.75, 0.95), RGB rounded to uint8; 0 is black',
+                                    'semantic_rgb':{str(i):labels_image(np.array([[i]],np.int32))[0,0].tolist()
+                                                    for i in {0,*(entity['class_id'] for entity in reader.description['entities'].values())}},
+                                    'instance_rgb':{str(i):labels_image(np.array([[i]],np.int32))[0,0].tolist()
+                                                    for i in {0,*(entity['id'] for entity in reader.description['entities'].values())}}},
                   'camera_config': cfg['cameras'], 'completed': False}
 
         def append_video(name, image, relative):
@@ -90,20 +113,32 @@ def export_episode(path,output=None,indices=None,video=None,save_arrays=True,der
             writers[name].append_data(image)
 
         with FrameResolver(reader,cfg,derived_paths=derived_paths) as resolver:
+            flow_resolver = FlowResolver(resolver) if include_flow else None
             try:
                 for index in selected:
-                    arrays,sources,diagnostics=resolver.resolve(index,modalities)
-                    images = modality_images(arrays, depth_display, settings['force_scale_n'],
-                        tangential=enabled_video and mode in ('separate', 'both'))
-                    directory=root/f'{index:08d}'
+                    arrays,sources,diagnostics=resolver.resolve(index,requested)
                     frame=resolver.last_frame
+                    calibration = getattr(resolver,'calibration',{})
+                    flow_pair = None
+                    if flow_resolver is not None:
+                        generated,flow_pair = flow_resolver.resolve(index)
+                        arrays.update(generated)
+                        sources.update({name:'geometry' for name in generated})
+                        calibration = flow_pair['calibration']
+                    images = modality_images(arrays, depth_display, settings['force_scale_n'],
+                        tangential=enabled_video and mode in ('separate', 'both'),
+                        flow_scale=settings['flow_display']['max_displacement_px'])
+                    if not explicit_modalities and settings['instance_view'] == 'flow':
+                        images = {name:image for name,image in images.items() if not name.endswith('/seg_instance')}
+                    directory=root/f'{index:08d}'
                     if save_arrays:
                         directory.mkdir(exist_ok=False)
                         for key in ('state','qacc','qacc_warmstart','bodies','contacts'):
                             np.save(directory/(key+'.npy'),frame[key],allow_pickle=False)
                         (directory/'metadata.json').write_text(json.dumps({'time':float(frame['time']),'action':frame['action'],
-                            'terminal':bool(frame['terminal']),'event':frame['event'],'patch':frame['patch'],'calibration':resolver.calibration,
-                            'sources':sources,'force_diagnostics':diagnostics,'depth_display_ranges_m':depth_display.ranges},
+                            'terminal':bool(frame['terminal']),'event':frame['event'],'patch':frame['patch'],'calibration':calibration,
+                            'sources':sources,'force_diagnostics':diagnostics,'depth_display_ranges_m':depth_display.ranges,
+                            'flow_pair':{key:value for key,value in flow_pair.items() if key != 'calibration'} if flow_pair else None},
                             ensure_ascii=False,indent=2),encoding='utf-8')
                         for name,value in arrays.items():
                             stem=name.replace('/','_')
@@ -119,7 +154,10 @@ def export_episode(path,output=None,indices=None,video=None,save_arrays=True,der
                     if enabled_video and mode in ('separate', 'both'):
                         for name, image in images.items():
                             append_video(name, image, 'videos/'+name+'.mp4')
-                    manifest['frames'].append({'index':index,'time':float(frame['time']),'sources':sources})
+                    entry = {'index':index,'time':float(frame['time']),'sources':sources}
+                    if flow_pair is not None:
+                        entry['flow_pair'] = {key:value for key,value in flow_pair.items() if key != 'calibration'}
+                    manifest['frames'].append(entry)
             finally:
                 for writer in writers.values():
                     writer.close()

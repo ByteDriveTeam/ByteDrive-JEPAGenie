@@ -7,6 +7,7 @@
 """
 
 import argparse
+from copy import deepcopy
 import json
 import time
 import numpy as np
@@ -18,7 +19,10 @@ from src.control import make_controller,apply_action,task_metrics
 
 
 def run_benchmark(cfg,count=20):
-    """使用与 collect 相同初始化、随机流、控制和终止条件。"""
+    """评估初始单目标成功率；关闭探索混合，不执行覆盖采集的持续换目标。"""
+    cfg=deepcopy(cfg)
+    if 'exploration_probability' in cfg['controller']:
+        cfg['controller']['exploration_probability']=0
     rows=[]
     for seed in range(cfg['simulation']['seed'],cfg['simulation']['seed']+count):
         t=time.perf_counter(); streams=np.random.SeedSequence(seed).spawn(2)

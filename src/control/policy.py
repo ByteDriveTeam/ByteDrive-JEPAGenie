@@ -1,4 +1,4 @@
-"""使用绕行路径和滚动短时预测完成平面 Push T。
+"""实现反馈推动、持续随机 WASD 及反馈与探索混合动作。
 
 模块: src/control/policy.py
 依赖: numpy, mujoco, 标准库, src.scene
@@ -37,12 +37,53 @@ def task_metrics(model,data,task):
 
 
 class RandomController:
-    """每个动作帧独立等概率抽样，随机流不与场景和模态共享。"""
-    def __init__(self,rng):
+    """等概率抽样 WASD；配置持续时间为零时保持旧的逐帧采样。"""
+    def __init__(self,rng,cfg=None):
         self.rng = rng
+        self.cfg = cfg
+        self.remaining = 0
+        self.action = None
+
+    def _hold_frames(self):
+        if self.cfg is None or 'action_hold_s' not in self.cfg['controller']:
+            return 1
+        seconds = self.rng.uniform(*self.cfg['controller']['action_hold_s'])
+        return max(1,round(seconds*self.cfg['simulation']['frame_hz']))
 
     def choose(self,model,data,task):
-        return str(self.rng.choice(['W','A','S','D']))
+        if self.remaining <= 0:
+            self.action = str(self.rng.choice(['W','A','S','D']))
+            self.remaining = self._hold_frames()
+        self.remaining -= 1
+        return self.action
+
+
+class CoverageController(RandomController):
+    """按持续动作段混合反馈与探索，概率为段比例，不按每帧反复触发。"""
+    def __init__(self,rng,cfg,feedback):
+        super().__init__(rng,cfg)
+        self.feedback = feedback
+        self.exploring = False
+
+    @property
+    def mode(self):
+        return 'explore' if self.exploring else self.feedback.mode
+
+    def reset(self):
+        self.feedback.reset()
+        self.remaining = 0
+
+    def choose(self,model,data,task):
+        if self.remaining <= 0:
+            was_exploring = self.exploring
+            self.exploring = self.rng.random() < self.cfg['controller']['exploration_probability']
+            self.remaining = self._hold_frames()
+            if self.exploring:
+                self.action = str(self.rng.choice(['W','A','S','D']))
+            elif was_exploring:
+                self.feedback.reset()
+        self.remaining -= 1
+        return self.action if self.exploring else self.feedback.choose(model,data,task)
 
 
 class FeedbackController:
@@ -50,6 +91,12 @@ class FeedbackController:
     def __init__(self,cfg):
         self.cfg = cfg
         self.steps = cfg['simulation']['physics_hz']//cfg['simulation']['frame_hz']
+        self.path = []
+        self.mode = 'approach'
+        self.counter = 0
+
+    def reset(self):
+        """目标变化或探索结束后清除旧路径与推动阶段。"""
         self.path = []
         self.mode = 'approach'
         self.counter = 0
@@ -189,7 +236,8 @@ def make_controller(cfg,rng):
     """创建内置控制器或实现 choose(model,data,task) 的 Python 插件。"""
     mode=cfg['controller']['mode']
     if mode == 'random':
-        return RandomController(rng)
+        return RandomController(rng,cfg)
     if mode == 'feedback':
-        return FeedbackController(cfg)
+        feedback = FeedbackController(cfg)
+        return CoverageController(rng,cfg,feedback) if cfg['controller'].get('exploration_probability',0) > 0 else feedback
     return load_factory(cfg['controller']['plugin'])(cfg,rng)

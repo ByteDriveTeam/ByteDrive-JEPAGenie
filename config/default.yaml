@@ -3,6 +3,7 @@ simulation:
   physics_hz: 600
   frame_hz: 30
   duration_s: 20.0
+  end_on_success: false  # 世界模型采集录满时长；true 可恢复成功后结束
   settle_s: 0.5
   seed: 0
   episodes: 1
@@ -33,19 +34,30 @@ scene:
   target_radius: 0.025
   initial_jitter: 0.035
   initial_clearance: 0.001
-  # 场景杂物采用独立实体；放置时为 Push T 的直接推动通道留出空间。
+  # table 覆盖旋转后 T 的全部可放区域；legacy 使用上面的中心抖动和短距离目标。
+  sampling:
+    mode: table
+    boundary_margin: 0.015
+    minimum_goal_distance: 0.12
+    attempts: 500
+    pusher_near_probability: 0.7
+    pusher_gap: [0.015, 0.060]
+  # 交互布局仅保护初始实体不重叠，允许未来路径上有障碍。
   clutter:
     enabled: true
     dynamic: true
-    sphere_count: 3
-    box_count: 3
-    sphere_radius: [0.018, 0.030]
-    box_size: [0.035, 0.060]
+    sphere_count: 6
+    box_count: 6
+    sphere_radius: [0.025, 0.040]
+    box_size: [0.050, 0.080]
     mass_range: [0.02, 0.08]
     friction_range: [0.20, 0.60]
     colors_hsv: {h: [0.0, 1.0], s: [0.55, 0.90], v: [0.65, 0.95]}
     clearance: 0.015
     task_clearance: 0.025
+    placement: interactive  # clear 恢复完整任务通道保护
+    path_fraction: 0.4
+    path_band: 0.12
     placement_attempts: 500
 
 # MuJoCo 的 sliding friction；不额外虚构独立的静摩擦/动摩擦切换模型。
@@ -67,6 +79,9 @@ randomization:
 controller:
   mode: feedback
   plugin: null
+  action_hold_s: [0.2, 0.6]  # 随机动作的持续时间；[0,0] 为逐帧重采样
+  exploration_probability: 0.25  # 反馈模式按动作段混入探索；0 为纯反馈
+  goal_resample_s: 4.0  # 非成功终止的内置场景定期换目标；0 关闭定期切换
   success_distance: 0.02
   success_speed: 0.03
   success_frames: 10
@@ -123,6 +138,9 @@ export:
   video_fps: 30
   video: true
   video_mode: combined  # combined / separate / both
+  instance_view: flow  # 默认以光流替换实例显示；instance 恢复实例，both 同时显示
+  flow_display:
+    max_displacement_px: 12.0  # 固定饱和位移；色相表示方向，静止为白色，无效为黑色
   video_codec: libx264
   video_quality: 8
   video_pixel_format: yuv444p

@@ -3,7 +3,7 @@
 模块: vis/presentation.py
 依赖: numpy, Pillow, 标准库
 读取配置: export.layout, export.depth_display, export.depth_range_m, export.force_scale_n
-对外接口: heatmap, labels_image, DepthDisplay, modality_images, compose_preview
+对外接口: heatmap, labels_image, flow_image, DepthDisplay, modality_images, compose_preview
 说明: 显示变换不修改输入的深度、分割或力数组。
 """
 
@@ -40,6 +40,27 @@ def labels_image(labels):
     for identifier in np.unique(labels):
         rgb[labels == identifier] = _label_color(int(identifier))
     return rgb
+
+
+def flow_image(flow, max_displacement, valid=None):
+    """方向映射 HSV 色相，位移映射饱和度；静止白色、无效黑色。"""
+    mask = np.isfinite(flow).all(axis=-1)
+    if valid is not None:
+        mask &= valid
+    values = np.where(mask[...,None],flow,0)
+    hue = (np.arctan2(-values[...,1],values[...,0])/(2*np.pi)) % 1
+    saturation = np.clip(np.linalg.norm(values,axis=-1)/max_displacement,0,1)
+    position = hue*6
+    sector = position.astype(int) % 6
+    fraction = position-np.floor(position)
+    one = np.ones_like(saturation)
+    p,q,t = 1-saturation,1-saturation*fraction,1-saturation*(1-fraction)
+    rgb = np.stack((np.choose(sector,[one,q,p,p,t,one]),
+                    np.choose(sector,[t,one,one,q,p,p]),
+                    np.choose(sector,[p,p,t,one,one,q])),axis=-1)
+    result = np.rint(rgb*255).astype(np.uint8)
+    result[~mask] = 0
+    return result
 
 
 class DepthDisplay:
@@ -89,7 +110,7 @@ def _signed_force_image(values, scale):
     return (255*np.stack((np.maximum(normalized, 0), np.zeros_like(normalized), np.maximum(-normalized, 0)), axis=-1)).astype(np.uint8)
 
 
-def modality_images(arrays, depth_display, force_scale, tangential=True):
+def modality_images(arrays, depth_display, force_scale, tangential=True, flow_scale=None):
     """产生原始空间分辨率的显示图；三路力通道分别输出，均无文字叠加。"""
     images = {}
     for name, value in arrays.items():
@@ -102,6 +123,8 @@ def modality_images(arrays, depth_display, force_scale, tangential=True):
             images[name.rsplit('/', 1)[0]+'/seg_semantic'] = labels_image(value)
         elif name.endswith('/seg_instance'):
             images[name] = labels_image(value)
+        elif name.endswith('/flow'):
+            images[name] = flow_image(value,flow_scale,arrays.get(name+'_valid'))
         elif name.startswith('force/'):
             images[name+'/fn'] = heatmap(value[..., 0], 0, force_scale)
             if tangential:
@@ -158,7 +181,7 @@ def compose_preview(images, cfg, frame, surfaces):
     secondary = []
     small = main//2
     for camera in cfg['cameras']:
-        for suffix in ('seg_semantic', 'seg_instance'):
+        for suffix in ('seg_semantic', 'flow', 'seg_instance'):
             name = camera+'/'+suffix
             if name in images:
                 secondary.append(_tile(images[name], name, small, small, caption, background))

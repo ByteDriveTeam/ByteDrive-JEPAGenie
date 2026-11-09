@@ -1,0 +1,91 @@
+"""由精确几何姿态与深度计算相邻记录帧之间的前向光流。
+
+模块: src/reconstruction/flow.py
+依赖: numpy, 标准库, FrameResolver 的公开 geometry 接口
+读取配置: cameras（通过解析器提供的逐帧标定）
+对外接口: FlowResolver, project_flow
+说明: 位移单位为像素/记录帧间隔；不运行图像运动估计，不改写源回合。
+"""
+
+from collections import OrderedDict
+
+import numpy as np
+
+
+def project_flow(current, following, camera):
+    """返回 float32 H×W×2 位移、几何有效掩码和下一帧可见掩码。
+
+    通道依次为向右 du、向下 dv。遮挡或出画的点仍可有有效几何位移，
+    visible 则为 False；无表面、尺寸变化或下一帧不在相机前方为 NaN。
+    深度一致性按一个像素的世界尺度容差判断，可见掩码为栅格近似。
+    """
+    arrays = current['arrays']
+    depth = arrays[camera+'/depth']
+    geom = arrays[camera+'/seg_geom']
+    height, width = depth.shape
+    flow = np.full((height,width,2), np.nan, np.float32)
+    valid = np.zeros((height,width), bool)
+    visible = valid.copy()
+    if following is None:
+        return flow,valid,visible
+    first,second = current['calibration'][camera],following['calibration'][camera]
+    K = np.asarray(first['K'])
+    mask = np.isfinite(depth) & (geom >= 0)
+    mask &= arrays[camera+'/depth_valid']
+    y,x = np.nonzero(mask)
+    ids = geom[y,x]
+    if not len(ids):
+        return flow,valid,visible
+    z = depth[y,x]
+    points = np.column_stack(((x-K[0,2])*z/K[0,0], (y-K[1,2])*z/K[1,1], z))
+    flip = np.diag([1.,-1.,-1.])
+    world = points @ (np.asarray(first['camera_to_world_R']) @ flip).T + first['camera_to_world_t']
+    local = np.einsum('ni,nij->nj', world-current['positions'][ids], current['rotations'][ids])
+    moved = np.einsum('nij,nj->ni', following['rotations'][ids],local) + following['positions'][ids]
+    projected = (moved-second['camera_to_world_t']) @ np.asarray(second['camera_to_world_R']) @ flip
+    stable = np.all(current['sizes'][ids] == following['sizes'][ids], axis=1)
+    stable &= np.isfinite(projected).all(axis=1) & (projected[:,2] >= second['near']) & (projected[:,2] < second['far'])
+    K2 = np.asarray(second['K'])
+    denom = np.where(stable,projected[:,2],1)
+    u,v = projected[:,0]/denom*K2[0,0]+K2[0,2],projected[:,1]/denom*K2[1,1]+K2[1,2]
+    flow[y[stable],x[stable]] = np.column_stack((u-x,v-y))[stable]
+    valid[y[stable],x[stable]] = True
+    next_depth = following['arrays'][camera+'/depth']
+    next_geom = following['arrays'][camera+'/seg_geom']
+    inside = stable & (u >= 0) & (u <= next_depth.shape[1]-1) & (v >= 0) & (v <= next_depth.shape[0]-1)
+    selected = np.flatnonzero(inside)
+    px,py = np.rint(u[selected]).astype(int),np.rint(v[selected]).astype(int)
+    tolerance = projected[selected,2]/min(K2[0,0],K2[1,1]) + 1e-5
+    same_surface = (next_geom[py,px] == ids[selected]) & following['arrays'][camera+'/depth_valid'][py,px]
+    same_surface &= np.abs(next_depth[py,px]-projected[selected,2]) <= tolerance
+    visible[y[selected],x[selected]] = same_surface
+    return flow,valid,visible
+
+
+class FlowResolver:
+    """复用两个相邻几何快照；抽帧导出仍计算原始 i→i+1，而非跳帧位移。"""
+    def __init__(self, resolver):
+        self.resolver = resolver
+        self.frames = OrderedDict()
+
+    def _frame(self, index):
+        if index not in self.frames:
+            self.frames[index] = self.resolver.geometry(index)
+        self.frames.move_to_end(index)
+        while len(self.frames) > 2:
+            self.frames.popitem(last=False)
+        return self.frames[index]
+
+    def resolve(self, index):
+        """返回逐相机 flow/flow_valid/flow_visible，以及帧配对、时间与标定。"""
+        if index < 0:
+            index += self.resolver.reader.length
+        current = self._frame(index)
+        following = self._frame(index+1) if index+1 < self.resolver.reader.length else None
+        result = {}
+        for camera in current['calibration']:
+            flow,valid,visible = project_flow(current,following,camera)
+            result.update({camera+'/flow':flow,camera+'/flow_valid':valid,camera+'/flow_visible':visible})
+        return result, {'from_index':index, 'to_index':following['index'] if following else None,
+                        'dt_s':following['time']-current['time'] if following else None,
+                        'calibration':current['calibration']}

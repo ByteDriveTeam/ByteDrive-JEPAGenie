@@ -1,6 +1,6 @@
 # ByteDrive JEPAGenie
 
-基于 MuJoCo 4.0 的桌面 Push T 多模态数据采集系统。包含随机/反馈 WASD 控制、可碰撞的小球/方块杂物、语义与实例分割、逐回合摩擦和颜色随机化、无损压缩记录、仅元数据采集、按帧重建及离线导出。
+基于 MuJoCo 4.0 的桌面多模态世界模型数据采集系统，内置 Push T 任务。默认关注空间覆盖和物体交互：全桌面布局、随机/反馈 WASD、可碰撞杂物、持续采集与目标切换，并支持逐帧精确重建及离线导出。
 
 ## 运行
 
@@ -12,6 +12,14 @@ Windows 上直接使用项目虚拟环境，不需要执行 Activate.ps1。已�
 ```
 
 默认写入 `output/datasets/`。输出一个回合 HDF5 和共享 `assets/<sha256>.zip`；移动数据时一起移动资产目录。
+
+默认录满 `simulation.duration_s`，到达目标仅记录事件并换目标，不提前结束。`scene.sampling.mode: table` 根据旋转后 T 的真实轮廓和 1.5 cm 边界余量，在整个可放区域采样质心；目标独立采样到同一朝向 T 可放且标识不越界的区域，距当前 T 至少 12 cm，不要求途中无障碍。不存在固定的中心小范围限制：例如 T 朝向为 0° 时，默认质心和目标的可采样 X 约为 [-0.335,0.335]、Y 约为 [-0.282,0.388] m，其他朝向随轮廓变化。推块有 70% 概率优先尝试 T 附近位置，其余在全桌面采样，均检查初始重叠与边界。
+
+默认 `feedback` 按持续动作段混入 25% 概率的随机探索；动作段为 0.2–0.6 s。纯随机模式同样保持动作一小段时间，避免每帧换向导致位移过小。内置 table 场景每 4 s、确认到达目标或发生长期卡滞时切换目标；记录持续到时间上限。切换只移动禁碰撞的目标标识，不重置物体状态。`frames/event` 保存生效目标、目标序号、切换原因和原目标指标，模型位置补丁同步保存标识位置，重建时不会重新抽样。
+
+相关选项都在统一 YAML 中：`simulation.end_on_success: true` 恢复成功后结束；`controller.exploration_probability: 0` 为纯反馈；`controller.action_hold_s: [0,0]` 为逐帧随机动作；`controller.goal_resample_s: 0` 关闭定期切换（持续采集仍会在成功/卡滞后换目标）。`scene.sampling.mode: legacy` 使用原来的 `initial_jitter` / `initial_distance` 中心短路径采样；table 模式不使用这两个旧字段。历史数据始终按保存的模型、配置和补丁重建，不会套用新的布局默认值。
+
+目标切换是已记录的外部场景事件；构建世界模型训练样本时，可将目标及切换事件作为场景上下文。采集结果额外给出 `goals_reached`、`goal_changes` 和 `clutter_contact_frames`，最后一项统计 T/推块与杂物有正法向力的记录帧数。固定时长正常完成的 status 为 duration，单目标模式仍为 success/timeout。外部场景工厂由自身定义目标，不自动套用内置换目标逻辑。
 
 ```powershell
 $episode = (Get-ChildItem output\datasets\*.h5 | Where-Object Name -notlike '*.derived-*' | Sort-Object LastWriteTime | Select-Object -Last 1).FullName
@@ -25,17 +33,20 @@ $episode = (Get-ChildItem output\datasets\*.h5 | Where-Object Name -notlike '*.d
 
 ## 可视化和独立模态视频
 
-组合布局将 RGB 和 Depth 各以 512×512 放在上方，原来各为 256×256，显示面积各增加到 4 倍；下方紧凑排列语义/实例 Seg、桌面力及四侧力图。标题放在大图外，相机位置、视场角、取景及原始帧均保持不变。主图宽度可通过 `export.layout.main_width` 调整。
+组合布局将 RGB 和 Depth 各以 512×512 放在上方，原来各为 256×256，显示面积各增加到 4 倍；下方紧凑排列语义 Seg、光流、桌面力及四侧力图。默认以光流替换实例显示，原始实例标签保留；可使用 `--instance-view instance` 恢复实例显示，或 `--instance-view both` 同时显示。标题放在大图外，相机位置、视场角、取景及原始帧均保持不变。主图宽度可通过 `export.layout.main_width` 调整。
 
 ```powershell
 # 各模态各自输出视频，不组合；$episode 为上面的原始回合路径
 .\.venv\Scripts\python.exe -m src.cli export $episode --preview-only --video-mode separate --output output/exports/separate
 
-# 仅输出 RGB、Depth 和两种 Seg；不会计算/导出不需要的力视频
-.\.venv\Scripts\python.exe -m src.cli export $episode --preview-only --video-mode separate --modalities rgb,depth,seg_semantic,seg_instance --output output/exports/cameras
+# 仅输出 RGB、Depth、语义 Seg 和光流；不会计算不需要的力视频
+.\.venv\Scripts\python.exe -m src.cli export $episode --preview-only --video-mode separate --modalities rgb,depth,seg_semantic,flow --output output/exports/cameras
 
 # 同时生成组合视频和各独立视频
 .\.venv\Scripts\python.exe -m src.cli export $episode --preview-only --video-mode both --output output/exports/both
+
+# 恢复原实例显示；也可设 both 同时显示实例和光流
+.\.venv\Scripts\python.exe -m src.cli export $episode --preview-only --instance-view instance --output output/exports/instances
 ```
 
 将输入改为数据集目录即可批量导出，使用 `--output` 指定目标目录：
@@ -50,7 +61,26 @@ $episode = (Get-ChildItem output\datasets\*.h5 | Where-Object Name -notlike '*.d
 
 终端显示逐回合进度，目标根目录的 `batch_manifest.json` 记录输入/输出映射、成功数、跳过原因及失败详情。单个损坏文件、缺失资产、帧号越界或输出冲突不会中断后续回合，但存在任何失败时 CLI 最终返回非零退出码。已有回合输出拒绝覆盖；调整配置后请使用新的目标目录。再次执行时只更新根目录的批次清单，不会覆盖已有回合清单或视频。源目录无可处理文件及输出路径映射冲突在开始导出前报错。
 
-独立相机视频位于 `videos/overhead/rgb.mp4`、`depth.mp4`、`seg_semantic.mp4`、`seg_instance.mp4`，使用原始空间分辨率，没有标题、时间或其他模态覆盖。每个力面分别输出 `videos/force/<面名>/fn.mp4`、`fu.mp4`、`fv.mp4`，保留各力图的原始空间分辨率。默认场景一共有 19 个独立视频，`both` 再加 1 个组合视频；所有视频帧数/顺序一致。
+默认独立相机视频位于 `videos/overhead/rgb.mp4`、`depth.mp4`、`seg_semantic.mp4`、`flow.mp4`，使用原始空间分辨率，没有标题、时间或其他模态覆盖。恢复实例显示后输出 `seg_instance.mp4`。每个力面分别输出 `videos/force/<面名>/fn.mp4`、`fu.mp4`、`fv.mp4`，保留各力图的原始空间分辨率。默认场景一共有 19 个独立视频，视频模式 `both` 再加 1 个组合视频；所有视频帧数/顺序一致。显式 `--modalities` 是精确选择：指定 `seg_instance` 会显示实例，指定 `flow` 才生成光流，不额外添加默认模态；`seg` 仍是两种分割的别名。
+
+光流由原始相邻记录帧的深度、逐几何姿态和逐相机标定做刚性表面投影计算，包含平移、旋转和相机运动；不使用 RGB 运动估计。数值为 `flow.npy` 中的 float32 H×W×2，通道是向右 du、向下 dv，单位为像素/原始记录帧间隔；抽帧 `0,30,60` 时仍计算 `0→1、30→31、60→61`。`flow_valid.npy` 表示几何位移可计算；遮挡/出画的点仍可有位移，`flow_visible.npy` 单独标明下一帧是否可见（几何 ID 和深度一致性的栅格近似）。末帧没有下一帧，位移为 NaN、两个掩码均为 False，不伪装成零运动。几何尺寸改变或不受支持的非刚性表面也不产生有效对应。帧配对与实际 `dt_s` 写入清单和逐帧元数据。
+
+光流显示规则整段固定：色相表示方向，右移为红色，饱和度随位移增大，静止为白色，无效为黑色；`export.flow_display.max_displacement_px` 是颜色饱和的固定像素位移，默认 12，可调低以突出小运动。`export.instance_view` 的 flow/instance/both 决定默认显示选择；两项均按当前默认值或显式覆盖读取。光流生成会复用已有深度，但旧模态缓存没有几何 ID，新增光流需要补充该渲染和投影；恢复实例模式时，原模态有效缓存仍可零重建复用。原始 HDF5、实例标签和缓存格式不变，光流在导出阶段派生；当前 `reconstruct`/采集模态开关未新增 flow。
+
+语义与实例共用固定 ID→RGB 规则：背景 0 为黑色，其余先令 `h=(id×0.618033988749895) mod 1`，再将 `HSV(h,0.75,0.95)` 转为 RGB 并四舍五入到 uint8。颜色与随机化后的物体外观无关。实例 ID 默认为桌面 1、全部挡板 2、目标 3、T 4、推块 5，之后按创建顺序给球体 6–11、杂物方块 12–17；回合内稳定，但同类杂物编号和外观没有跨回合固定关系，不能把确定的 ID 色表等同于从单张 RGB 可预测的物体身份。旧数据的实例表以其保存值为准。
+
+内置语义类别如下；同类所有实例使用相同语义色。外部程序的类别由其 `SceneSpec.entities` 定义，实际类别与两套 RGB 色表写入导出清单的 `semantic_classes` 和 `label_coloring`。
+
+| 语义 ID | 类别 | RGB / 十六进制 |
+| --- | --- | --- |
+| 0 | 背景或未注册实体 | 0, 0, 0 / #000000 |
+| 1 | table：工作台 | 61, 114, 242 / #3D72F2 |
+| 2 | walls：全部挡板 | 167, 242, 61 / #A7F23D |
+| 3 | target：目标标识 | 242, 61, 220 / #F23DDC |
+| 4 | t：T 形刚体 | 61, 242, 212 / #3DF2D4 |
+| 5 | pusher：推动方块 | 242, 159, 61 / #F29F3D |
+| 6 | sphere：杂物球体 | 106, 61, 242 / #6A3DF2 |
+| 7 | box：杂物方块 | 68, 242, 61 / #44F23D |
 
 Depth 默认采用连续彩色色带 spectrum：由远到近经过蓝紫、蓝青、青绿和黄色，在配置的 RGB 色点间逐像素插值。首帧有效深度范围两端各留 2 cm 余量，gamma=1.0，避免颜色过度饱和。同一相机整段视频保持范围和色带不变，球面、斜面上的连续深度变化不会逐帧重新拉伸。画面不添加色条或标尺；范围、色点、gamma、视频尺寸、来源通道与类别表只写入 manifest。对多个回合希望使用同一深度显示映射时，可用 YAML 固定范围，例如：
 
@@ -87,10 +117,13 @@ simulation:
 scene:
   clutter:
     enabled: true
-    sphere_count: 3
-    box_count: 3
-    sphere_radius: [0.018, 0.030]
-    box_size: [0.035, 0.060]
+    sphere_count: 6
+    box_count: 6
+    sphere_radius: [0.025, 0.040]
+    box_size: [0.050, 0.080]
+    placement: interactive
+    path_fraction: 0.4
+    path_band: 0.12
 randomization:
   friction_ranges:
     table_t: [0.25, 0.45]
@@ -106,11 +139,11 @@ modalities:
   table_force: {resolution: [256, 256]}
 ```
 
-摩擦是 MuJoCo 的滑动摩擦系数。显式接触对分别采样桌面–T、桌面–方块、方块–T 和挡板–物体；T 的两个箱体共享同组取值。颜色按对象组从 HSV 范围采样。每回合只采样一次，种子、范围、实际值和完整模型均写入记录。关闭随机化时使用各范围中点。场景随机流和动作随机流彼此独立。
+摩擦是 MuJoCo 的滑动摩擦系数。显式接触对分别采样桌面–T、桌面–方块、方块–T 和挡板–物体；T 的两个箱体共享同组取值。颜色按对象组从 HSV 范围采样。每回合只采样一次，种子、范围、实际值和完整模型均写入记录。关闭随机化时使用各范围中点。场景、动作、后续目标使用三个独立随机流，模态开关不影响轨迹。
 
-默认加入 3 个可滚动小球、3 个自由刚体小方块。数量、尺寸范围、质量范围、滑动摩擦、HSV 颜色、间距及是否可移动都在 `scene.clutter` 中配置；开启后会避开初始物体、桌边与直接推动通道。布局无法满足间距时明确报错，不会悄悄少放物体。`enabled: false` 恢复基础场景；开启杂物不会改变相同种子下 T/推动方块/目标的初始采样。反馈规划器按杂物实时位置进行绕行。
+默认加入 6 个可滚动小球、6 个自由刚体方块，球半径 2.5–4 cm、方块边长 5–8 cm。interactive 布局仅保护初始物体轮廓、桌边和杂物间距；约 40% 的物体优先尝试 T→初始目标线段附近 ±12 cm 范围，其余在桌面采样。近路径候选若因初始重叠/局部拥挤而连续失败，转为全桌面候选；总尝试次数耗尽则报错，不减少物体数量。实际候选区域写入 randomization.clutter[].placement_region。`placement: clear` 恢复整条任务通道保护；`enabled: false` 关闭杂物，两者不改变同种子基础任务的初始采样。反馈接近阶段仍绕行杂物，推动阶段和随机探索可产生真实接触，不要求每个回合都发生碰撞。
 
-语义图路径为 `相机名/seg_class`，实例图为 `相机名/seg_instance`；二者都是无损 int32 标签图。语义类别为 table=1、walls=2、target=3、t=4、pusher=5、sphere=6、box=7，背景=0。同类杂物共享语义 ID，每个刚体拥有独立实例 ID。两种 Seg 可用上述布尔值分别关闭；综合视频同时展示它们，导出清单保存实体与类别表。
+语义图路径为 `相机名/seg_class`，实例图为 `相机名/seg_instance`；二者都是无损 int32 标签图。语义类别为 table=1、walls=2、target=3、t=4、pusher=5、sphere=6、box=7，背景=0。同类杂物共享语义 ID，每个注册实体拥有独立实例 ID。两种 Seg 可用上述布尔值分别关闭；默认综合视频显示语义与光流，可切回实例。导出清单保存实体、类别及标签色表。
 
 单独补出任意一种分割：
 

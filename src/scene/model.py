@@ -1,7 +1,7 @@
 """构建带接触对随机化的工作台，并定义可序列化的场景和传感面。
 
 模块: src/scene/model.py
-依赖: numpy, mujoco, src.scene.clutter, 标准库
+依赖: numpy, mujoco, src.scene.clutter, src.scene.sampling, 标准库
 读取配置: scene, simulation, cameras, randomization, modalities
 对外接口: SceneSpec, SurfaceSpec, load_scene, build_push_t, camera_frame
 """
@@ -14,6 +14,7 @@ from xml.etree.ElementTree import Element, SubElement, tostring
 import numpy as np
 import mujoco
 from .clutter import add_clutter
+from .sampling import sample_table_layout
 
 
 def vector(values):
@@ -111,15 +112,18 @@ def build_push_t(cfg, rng):
     boxes = [([0, bar_y-com_y, 0], [size/2, bar/2, height/2]),
              ([0, stem_y-com_y, 0], [bar/2, stem_length/2, height/2])]
     yaw = float(rng.uniform(-math.pi, math.pi))
-    angle = float(rng.uniform(-math.pi, math.pi))
-    direction = np.array([math.cos(angle), math.sin(angle)])
-    start = rng.uniform(-sc['initial_jitter'], sc['initial_jitter'], 2)
-    goal = start + direction * rng.uniform(*sc['initial_distance'])
-    rot = np.array([[math.cos(yaw), -math.sin(yaw)], [math.sin(yaw), math.cos(yaw)]])
-    # 在目标反方向，沿 T 轮廓外侧放置方块，保证初始不相交。
-    local_back = rot.T @ (-direction)
-    extent = max(float(np.dot(np.array(pos[:2]), local_back) + np.dot(np.array(sz[:2]), np.abs(local_back))) for pos, sz in boxes)
-    pusher = start - direction * (extent + height/2 + cfg['controller']['approach_gap'])
+    if sc.get('sampling',{}).get('mode') == 'table':
+        start,goal,pusher,rot = sample_table_layout(rng,yaw,boxes,sc)
+    else:
+        # 历史配置和显式 legacy 模式保持原来的随机顺序与中心短路径分布。
+        angle = float(rng.uniform(-math.pi, math.pi))
+        direction = np.array([math.cos(angle), math.sin(angle)])
+        start = rng.uniform(-sc['initial_jitter'], sc['initial_jitter'], 2)
+        goal = start + direction * rng.uniform(*sc['initial_distance'])
+        rot = np.array([[math.cos(yaw), -math.sin(yaw)], [math.sin(yaw), math.cos(yaw)]])
+        local_back = rot.T @ (-direction)
+        extent = max(float(np.dot(np.array(pos[:2]), local_back) + np.dot(np.array(sz[:2]), np.abs(local_back))) for pos, sz in boxes)
+        pusher = start - direction * (extent + height/2 + cfg['controller']['approach_gap'])
 
     root = Element('mujoco', model='push_t')
     SubElement(root, 'compiler', angle='radian', autolimits='true')
@@ -176,7 +180,7 @@ def build_push_t(cfg, rng):
     for axis in ('x','y'):
         SubElement(actuators, 'velocity', name=f'move_{axis}', joint=f'pusher_{axis}', kv=str(sc['actuator_gain']),
                    ctrlrange=vector([-sc['pusher_speed'],sc['pusher_speed']]), forcerange=vector([-sc['actuator_force_limit'],sc['actuator_force_limit']]))
-    clutter_entities, clutter_objects = add_clutter(world, cfg, rng, start, goal, pusher, boxes)
+    clutter_entities, clutter_objects = add_clutter(world, cfg, rng, start, goal, pusher, boxes, rot)
     contacts = SubElement(root, 'contact')
     pairs = [('table_top',f't_{i}','table_t') for i in range(2)]
     pairs += [('table_top','pusher_geom','table_pusher')]

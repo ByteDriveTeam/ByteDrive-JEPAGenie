@@ -12,7 +12,7 @@ import time
 import numpy as np
 import mujoco
 from config import project_path
-from src.scene import load_scene
+from src.scene import load_scene,sample_goal
 from src.physics import snapshot,advance,ModelTracker
 from src.control import make_controller,apply_action,task_metrics
 from src.sensors import CameraSuite,ForceEstimator
@@ -95,7 +95,7 @@ def collect(cfg,progress=print):
     results=[]
     for episode in range(cfg['simulation']['episodes']):
         seed=cfg['simulation']['seed']+episode
-        streams=np.random.SeedSequence(seed).spawn(2)
+        streams=np.random.SeedSequence(seed).spawn(3)
         setup_start=time.perf_counter()
         spec=load_scene(cfg,np.random.default_rng(streams[0]))
         model=spec.compile(); data=mujoco.MjData(model)
@@ -104,13 +104,21 @@ def collect(cfg,progress=print):
         data.time=0.
         mujoco.mj_fwdPosition(model,data); mujoco.mj_fwdVelocity(model,data)
         policy=make_controller(cfg,np.random.default_rng(streams[1]))
+        goal_rng=np.random.default_rng(streams[2])
         stamp=datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S%fZ')
         path=root/f'episode_{seed:06d}_{stamp}.h5'
         setup_s=time.perf_counter()-setup_start
         max_frames=round(cfg['simulation']['duration_s']*cfg['simulation']['frame_hz'])
         steps=cfg['simulation']['physics_hz']//cfg['simulation']['frame_hz']
         success_count=0; best=np.inf; last_progress=0.; loop_start=time.perf_counter(); physics_s=0.; policy_s=0.
-        status='timeout'
+        end_on_success=cfg['simulation'].get('end_on_success',True)
+        status='timeout' if end_on_success else 'duration'
+        goal_index=0; goals_reached=0; last_goal_time=0.; clutter_contact_frames=0
+        resample_enabled=(not end_on_success and cfg['scene']['provider'] == 'builtin'
+                          and cfg['scene'].get('sampling',{}).get('mode') == 'table')
+        t_boxes=[(box['center'],box['half_size']) for box in spec.task.get('t_boxes',[])]
+        clutter_bodies={model.body(name).id for name,entity in spec.entities.items() if entity.get('role') == 'clutter'}
+        actors={model.body(spec.task[name]).id for name in ('t_body','pusher_body') if name in spec.task}
         with RecordSession(path,cfg,spec,model,seed) as session:
             for index in range(max_frames+1):
                 mujoco.mj_fwdPosition(model,data); mujoco.mj_fwdVelocity(model,data)
@@ -119,23 +127,54 @@ def collect(cfg,progress=print):
                     best=metrics['distance']; last_progress=float(data.time)
                 passed=metrics['distance'] <= cfg['controller']['success_distance'] and metrics['speed'] <= cfg['controller']['success_speed']
                 success_count=success_count+1 if passed else 0
-                if success_count >= cfg['controller']['success_frames']:
+                goal_reached=success_count == cfg['controller']['success_frames']
+                goals_reached+=int(goal_reached)
+                if end_on_success and success_count >= cfg['controller']['success_frames']:
                     status='success'
                 terminal=status == 'success' or index == max_frames
                 # 卡滞作为事件报告；仍允许规划器在剩余时限内重新接触。
                 stalled=float(data.time)-last_progress > cfg['controller']['progress_timeout_s']
+                goal_event={}
+                period=cfg['controller'].get('goal_resample_s',0)
+                periodic=period > 0 and float(data.time)-last_goal_time+1e-12 >= period
+                if resample_enabled and not terminal and (goal_reached or periodic or stalled):
+                    previous_goal=list(spec.task['goal']); previous_metrics=metrics.copy()
+                    t_id=model.body(spec.task['t_body']).id
+                    rotation=data.xmat[t_id].reshape(3,3)[:2,:2]
+                    goal=sample_goal(goal_rng,data.xipos[t_id,:2],rotation,t_boxes,cfg['scene'])
+                    spec.task['goal']=goal.tolist()
+                    model.body_pos[model.body('target').id,:2]=goal
+                    mujoco.mj_fwdPosition(model,data); mujoco.mj_fwdVelocity(model,data)
+                    goal_index+=1; last_goal_time=float(data.time)
+                    goal_event={'previous_goal':previous_goal,'previous_goal_metrics':previous_metrics,
+                                'goal_change_reason':'reached' if goal_reached else ('stalled' if stalled else 'periodic')}
+                    success_count=0; best=np.inf; last_progress=float(data.time)
+                    if hasattr(policy,'reset'):
+                        policy.reset()
+                    metrics=task_metrics(model,data,spec.task)
                 t=time.perf_counter()
                 action='STOP' if terminal else policy.choose(model,data,spec.task)
                 policy_s+=time.perf_counter()-t
                 apply_action(model,data,spec.task,action)
-                session.record(data,action,terminal,{'metrics':metrics,'stalled':stalled,'controller_stage':getattr(policy,'mode',cfg['controller']['mode'])})
+                event={'metrics':metrics,'stalled':stalled,'controller_stage':getattr(policy,'mode',cfg['controller']['mode']),
+                       'goal_reached':goal_reached,'goal_changed':bool(goal_event),'goal_index':goal_index,**goal_event}
+                if 'goal' in spec.task:
+                    event['goal']=list(spec.task['goal'])
+                frame,_=session.record(data,action,terminal,event)
+                for contact in frame['contacts']:
+                    first,second=model.geom_bodyid[contact[:2].astype(int)]
+                    if contact[15] > 1e-6 and ((first in clutter_bodies and second in actors) or
+                                              (second in clutter_bodies and first in actors)):
+                        clutter_contact_frames+=1
+                        break
                 if terminal:
                     break
                 t=time.perf_counter(); advance(model,data,steps); physics_s+=time.perf_counter()-t
                 if progress and index % (cfg['simulation']['frame_hz']*5) == 0:
                     progress(f'seed={seed} frame={index}/{max_frames} distance={metrics["distance"]:.4f} m')
             metrics.update(setup_s=setup_s,loop_s=time.perf_counter()-loop_start,physics_s=physics_s,policy_s=policy_s,
-                           frames=session.writer.count,seed=seed)
+                           frames=session.writer.count,seed=seed,goals_reached=goals_reached,goal_changes=goal_index,
+                           clutter_contact_frames=clutter_contact_frames)
             session.finish(status,metrics)
         result={'path':str(path),'status':status,**metrics}; results.append(result)
         if progress:

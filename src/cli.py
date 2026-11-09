@@ -45,7 +45,8 @@ def main(argv=None):
             child.add_argument('--preview-only',action='store_true',help='只生成视频及清单；组合模式另有三张综合预览')
             child.add_argument('--derived',action='append',help='显式复用指定派生 HDF5，可重复指定；默认自动查找同目录标准命名缓存')
             child.add_argument('--video-mode',choices=['combined','separate','both'],help='组合视频、独立模态视频，或同时导出')
-            child.add_argument('--modalities',help='仅导出指定模态，如 rgb,depth,seg_semantic,seg_instance')
+            child.add_argument('--instance-view',choices=['flow','instance','both'],help='默认实例显示替换为光流，也可恢复实例或同时显示')
+            child.add_argument('--modalities',help='精确选择可视化模态，如 rgb,depth,seg_semantic,flow；seg_instance 可单独指定')
     args=parser.parse_args(argv)
     if args.command == 'collect':
         from src.recording import collect
@@ -96,7 +97,7 @@ def main(argv=None):
         source = project_path(args.episode)
         options = dict(indices=_indices(args.frames), video=False if args.no_video else None,
                        save_arrays=not args.preview_only, cfg=cfg, video_mode=args.video_mode,
-                       modalities=args.modalities.split(',') if args.modalities else None)
+                       modalities=args.modalities.split(',') if args.modalities else None, instance_view=args.instance_view)
         if source.is_dir():
             if args.derived:
                 parser.error('目录批量导出不接受 --derived；各回合会自动复用其同目录匹配缓存')

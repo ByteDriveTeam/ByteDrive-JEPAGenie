@@ -35,8 +35,10 @@ def validate_config(cfg: dict) -> None:
         raise ValueError('simulation.seed: 必须为非负整数')
     if len(sim['gravity']) != 3 or not all(isinstance(v,(int,float)) and math.isfinite(v) for v in sim['gravity']):
         raise ValueError('simulation.gravity: 必须为有限三维向量')
+    if 'end_on_success' in sim and not isinstance(sim['end_on_success'],bool):
+        raise ValueError('simulation.end_on_success: 必须为布尔值')
     for key, value in cfg['scene'].items():
-        if key not in ('provider', 'initial_distance', 'contact_solref', 'contact_solimp', 'clutter'):
+        if key not in ('provider', 'initial_distance', 'contact_solref', 'contact_solimp', 'clutter', 'sampling'):
             positive(value, f'scene.{key}')
     scene = cfg['scene']
     if not 0 < scene['t_bar_width'] < scene['t_size'] < scene['table_size'] * 0.5:
@@ -44,6 +46,22 @@ def validate_config(cfg: dict) -> None:
     interval(scene['initial_distance'], 'scene.initial_distance')
     if scene['object_height'] >= scene['t_size']:
         raise ValueError('scene.object_height: 必须小于 T 尺寸')
+    if 'sampling' in scene:
+        sampling = scene['sampling']
+        if sampling['mode'] not in ('table','legacy'):
+            raise ValueError('scene.sampling.mode: 必须为 table/legacy')
+        for key in ('boundary_margin','minimum_goal_distance'):
+            positive(sampling[key],f'scene.sampling.{key}')
+        if type(sampling['attempts']) is not int or sampling['attempts'] <= 0:
+            raise ValueError('scene.sampling.attempts: 必须为正整数')
+        probability = sampling['pusher_near_probability']
+        if isinstance(probability,bool) or not isinstance(probability,(int,float)) or not 0 <= probability <= 1:
+            raise ValueError('scene.sampling.pusher_near_probability: 必须在 0..1')
+        interval(sampling['pusher_gap'],'scene.sampling.pusher_gap')
+        if sampling['boundary_margin']*2+scene['t_size']*math.sqrt(2) >= scene['table_size']:
+            raise ValueError('scene.sampling.boundary_margin: 余量过大，无法容纳全部 T 朝向')
+        if sampling['minimum_goal_distance'] >= scene['table_size']*math.sqrt(2):
+            raise ValueError('scene.sampling.minimum_goal_distance: 超过桌面最大距离')
     # 历史回合没有 clutter 配置，重建时不能注入新场景默认值。
     if 'clutter' in scene:
         _validate_clutter(scene['clutter'], scene, interval)
@@ -61,8 +79,17 @@ def validate_config(cfg: dict) -> None:
     if ctrl['mode'] == 'plugin' and not ctrl['plugin']:
         raise ValueError('controller.plugin: 插件模式必须提供 module:factory')
     for key, value in ctrl.items():
-        if key not in ('mode', 'plugin'):
+        if key not in ('mode', 'plugin', 'action_hold_s', 'exploration_probability', 'goal_resample_s'):
             positive(value, f'controller.{key}')
+    if 'action_hold_s' in ctrl:
+        interval(ctrl['action_hold_s'],'controller.action_hold_s')
+    for key in ('exploration_probability','goal_resample_s'):
+        if key in ctrl:
+            value = ctrl[key]
+            if isinstance(value,bool) or not isinstance(value,(int,float)) or not math.isfinite(value) or value < 0:
+                raise ValueError(f'controller.{key}: 必须是有限非负数')
+    if ctrl.get('exploration_probability',0) > 1:
+        raise ValueError('controller.exploration_probability: 必须在 0..1')
     for key in ('success_frames', 'prediction_frames','replan_frames'):
         if not isinstance(ctrl[key], int):
             raise ValueError(f'controller.{key}: 必须为整数')
@@ -100,6 +127,10 @@ def validate_config(cfg: dict) -> None:
         raise ValueError('export.depth_range_m: 上界必须大于下界')
     positive(export['force_scale_n'], 'export.force_scale_n')
     positive(export['video_fps'], 'export.video_fps')
+    if 'instance_view' in export and export['instance_view'] not in ('flow', 'instance', 'both'):
+        raise ValueError('export.instance_view: 必须为 flow/instance/both')
+    if 'flow_display' in export:
+        positive(export['flow_display']['max_displacement_px'], 'export.flow_display.max_displacement_px')
     if 'video_mode' in export and export['video_mode'] not in ('combined', 'separate', 'both'):
         raise ValueError('export.video_mode: 必须为 combined/separate/both')
     if 'video_quality' in export and (not isinstance(export['video_quality'], (int, float)) or not 0 <= export['video_quality'] <= 10):
@@ -146,6 +177,14 @@ def _validate_clutter(clutter, scene, interval):
     for key in ('enabled', 'dynamic'):
         if not isinstance(clutter[key], bool):
             raise ValueError(f'scene.clutter.{key}: 必须为布尔值')
+    if 'placement' in clutter and clutter['placement'] not in ('interactive','clear'):
+        raise ValueError('scene.clutter.placement: 必须为 interactive/clear')
+    if 'path_fraction' in clutter:
+        value = clutter['path_fraction']
+        if isinstance(value,bool) or not isinstance(value,(int,float)) or not 0 <= value <= 1:
+            raise ValueError('scene.clutter.path_fraction: 必须在 0..1')
+    if 'path_band' in clutter and (not isinstance(clutter['path_band'],(int,float)) or not math.isfinite(clutter['path_band']) or clutter['path_band'] <= 0):
+        raise ValueError('scene.clutter.path_band: 必须为有限正数')
     for key in ('sphere_count', 'box_count'):
         if type(clutter[key]) is not int or clutter[key] < 0:
             raise ValueError(f'scene.clutter.{key}: 必须为非负整数')

@@ -20,12 +20,13 @@ def test_clutter_layout_and_reproducibility():
     spec = load_scene(cfg, np.random.default_rng(13))
     repeated = load_scene(cfg, np.random.default_rng(13))
     assert spec.xml == repeated.xml
-    assert len(spec.randomization['clutter']) == 6
-    assert len(spec.entities) == 11
+    count = cfg['scene']['clutter']['sphere_count']+cfg['scene']['clutter']['box_count']
+    assert len(spec.randomization['clutter']) == count
+    assert len(spec.entities) == 5+count
     model = spec.compile()
     data = mujoco.MjData(model)
     mujoco.mj_forward(model, data)
-    assert model.nq == 49 and model.nv == 43
+    assert model.nq == 7+7*count and model.nv == 7+6*count
     assert not any(contact.dist < 0 for contact in data.contact[:data.ncon])
 
     objects = spec.randomization['clutter']
@@ -60,7 +61,7 @@ def test_semantic_classes_share_ids_but_instances_are_unique():
         assert np.all(semantic[mask] == entity['class_id'])
     for kind in ('sphere', 'box'):
         same_class = [spec.entities[obj['name']] for obj in spec.randomization['clutter'] if obj['kind'] == kind]
-        assert len({entity['id'] for entity in same_class}) == 3
+        assert len({entity['id'] for entity in same_class}) == cfg['scene']['clutter'][kind+'_count']
         assert len({entity['class_id'] for entity in same_class}) == 1
     assert len(np.unique(instance)) > len(np.unique(semantic))
 

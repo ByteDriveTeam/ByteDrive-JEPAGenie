@@ -41,7 +41,7 @@ class CameraSuite:
         return result
 
     def render(self,data,names):
-        """支持 rgb/depth/seg_semantic/seg_instance；seg 为两种分割的联合别名。"""
+        """生成相机模态；seg_geom 仅供几何光流使用，-1 表示无几何。"""
         result = {}
         for name,camera in self.cameras.items():
             if name not in self.renderers:
@@ -63,10 +63,12 @@ class CameraSuite:
                 result[f'{name}/depth_valid'] = mask
             semantic_requested = bool({'seg', 'seg_semantic', 'seg_class'} & names)
             instance_requested = bool({'seg', 'seg_instance'} & names)
-            if semantic_requested or instance_requested:
+            if semantic_requested or instance_requested or 'seg_geom' in names:
                 renderer.enable_segmentation_rendering()
                 raw = renderer.render()
                 valid = (raw[:,:,1] == int(mujoco.mjtObj.mjOBJ_GEOM)) & (raw[:,:,0] >= 0)
+                if 'seg_geom' in names:
+                    result[f'{name}/seg_geom'] = np.where(valid, raw[:,:,0], -1).astype(np.int32)
                 instance = np.zeros(raw.shape[:2],np.int32)
                 semantic = instance.copy()
                 bodies = self.model.geom_bodyid[raw[:,:,0][valid]]

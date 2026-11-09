@@ -52,7 +52,7 @@ class FrameResolver:
 
     def resolve(self,index,names=None):
         """返回数组、逐数组来源、力诊断；names 默认请求全部相机和力模态。"""
-        wanted=set(names or ['rgb','depth','seg','cube_force','table_force'])
+        wanted=set(['rgb','depth','seg','cube_force','table_force'] if names is None else names)
         if 'seg' in wanted:
             wanted.remove('seg')
             wanted.update(('seg_semantic', 'seg_instance'))
@@ -99,21 +99,7 @@ class FrameResolver:
             if not read_existing(name, self.force_compatible):
                 missing_force.add(surface.modality)
         if missing_camera or missing_force:
-            # 必须从基线恢复，避免随机读取早期帧时遗留后期的模型变更。
-            for field in MODEL_FIELDS:
-                getattr(self.model,field)[:] = self._base_fields[field]
-            patches = self.reader.patches(index)
-            data=restore(self.model,frame,patches,self._data,self._constants_changed)
-            self._constants_changed = any(name.startswith('body_') or name == 'geom_size'
-                                          for patch in patches for name in patch)
-            if not self.camera_compatible:
-                from src.scene import camera_frame
-                for name,camera in self.cfg['cameras'].items():
-                    cid=self.model.camera(name).id
-                    self.model.cam_pos[cid]=camera['position']
-                    mujoco.mju_mat2Quat(self.model.cam_quat[cid],camera_frame(camera['position'],camera['lookat'],camera['up']).ravel())
-                    self.model.cam_fovy[cid]=camera['fovy']
-                mujoco.mj_fwdPosition(self.model,data)
+            data=self._restore_frame(frame)
             self.calibration=self.cameras.calibration(data)
             if missing_camera:
                 generated=self.cameras.render(data,missing_camera)
@@ -127,6 +113,34 @@ class FrameResolver:
                     if name not in arrays:
                         arrays[name]=value; sources[name]='reconstructed'
         return arrays,sources,diagnostics
+
+    def _restore_frame(self, frame):
+        """从基线恢复精确几何状态，缓存命中时也可用于相邻帧投影。"""
+        for field in MODEL_FIELDS:
+            getattr(self.model,field)[:] = self._base_fields[field]
+        patches = self.reader.patches(frame['index'])
+        data=restore(self.model,frame,patches,self._data,self._constants_changed)
+        self._constants_changed = any(name.startswith('body_') or name == 'geom_size'
+                                      for patch in patches for name in patch)
+        if not self.camera_compatible:
+            from src.scene import camera_frame
+            for name,camera in self.cfg['cameras'].items():
+                cid=self.model.camera(name).id
+                self.model.cam_pos[cid]=camera['position']
+                mujoco.mju_mat2Quat(self.model.cam_quat[cid],camera_frame(camera['position'],camera['lookat'],camera['up']).ravel())
+                self.model.cam_fovy[cid]=camera['fovy']
+            mujoco.mj_fwdPosition(self.model,data)
+        return data
+
+    def geometry(self, index):
+        """返回深度、几何 ID、几何姿态与相机标定的独立快照，供光流投影。"""
+        arrays,_,_=self.resolve(index, {'depth'})
+        data=self._restore_frame(self.last_frame)
+        arrays.update(self.cameras.render(data, {'seg_geom'}))
+        return {'arrays':arrays, 'calibration':self.cameras.calibration(data),
+                'positions':data.geom_xpos.copy(), 'rotations':data.geom_xmat.reshape(-1,3,3).copy(),
+                'sizes':self.model.geom_size.copy(), 'index':self.last_frame['index'],
+                'time':float(self.last_frame['time'])}
 
     def close(self):
         self.cameras.close()
