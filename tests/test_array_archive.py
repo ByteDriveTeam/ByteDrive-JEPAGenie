@@ -144,7 +144,7 @@ def test_baseline_cache_tracks_camera_and_preserves_normal_render():
 def test_default_compact_export_and_cli_npy_compatibility(tmp_path,capsys):
     cfg=load_config(overrides={'simulation':{'duration_s':.1},'controller':{'mode':'random'},
         'storage':{'output':str(tmp_path/'source')},'cameras':{'overhead':{'width':64,'height':64}},
-        'modalities':{name:{'enabled':False} for name in ('rgb','depth','seg','cube_force','table_force')}})
+        'modalities':{name:{'enabled':False} for name in ('rgb','depth','flow','seg','cube_force','table_force')}})
     source=collect(cfg,progress=None)[0]['path'];before=hashlib.sha256(Path(source).read_bytes()).hexdigest()
     output=export_episode(source,tmp_path/'compact',indices=[0,-1],video=False)
     manifest=json.loads((output/'manifest.json').read_text(encoding='utf-8'))
@@ -223,13 +223,16 @@ def test_rgb_archive_freezes_bitwidth_and_reads_old_lossless_version(tmp_path):
         writer.write(0,{'camera/rgb':image},{},{'time':0})
     settings['rgb_bits']=3
     with ArrayArchiveReader(path) as reader:
-        assert reader.file.attrs['array_archive_version'] == 2
+        assert reader.file.attrs['array_archive_version'] == 3
         assert reader.settings['rgb_bits'] == 6
         expected=np.rint(np.rint(image.astype(float)*63/255)*255/63).astype(np.uint8)
         np.testing.assert_array_equal(reader.array(0,'camera/rgb'),expected)
     old_settings=deepcopy(settings);del old_settings['rgb_bits']
     with ArrayArchiveWriter(tmp_path/'old.h5',old_settings) as writer:
         writer.write(0,{'camera/rgb':image},{},{})
+    import h5py
+    with h5py.File(tmp_path/'old.h5','r+') as file:
+        file.attrs['array_archive_version']=1  # 旧包的无损编码仍可读取。
     with ArrayArchiveReader(tmp_path/'old.h5') as reader:
         assert reader.file.attrs['array_archive_version'] == 1
         np.testing.assert_array_equal(reader.array(0,'camera/rgb'),image)

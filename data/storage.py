@@ -1,9 +1,9 @@
-"""使用 HDF5 分块压缩保存快照，并共享内容寻址的完整模型资产包。
+"""在线采集统一紧凑回合，并兼容读取旧版无损 HDF5。
 
 模块: data/storage.py
-依赖: h5py, numpy, mujoco, 标准库
+依赖: h5py, numpy, mujoco, data.array_archive, 标准库
 读取配置: storage
-对外接口: EpisodeWriter, EpisodeReader, save_bundle, SCHEMA_VERSION
+对外接口: EpisodeWriter, EpisodeReader, save_bundle, SCHEMA_VERSION, frame_metadata
 """
 
 import hashlib
@@ -20,7 +20,7 @@ import mujoco
 from src.physics import CONTACT_WIDTH
 from .checks import validate_frame
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 
 def _json(value):
@@ -53,83 +53,82 @@ def save_bundle(root,spec,model):
     return key
 
 
+def frame_metadata(frame,calibration,sources,diagnostics,flow_pair=None):
+    """统一帧元数据；来源可不同，字段和物理约定相同。"""
+    return {'time':float(frame['time']),'action':frame['action'],'terminal':bool(frame['terminal']),
+            'event':frame.get('event',{}),'patch':frame.get('patch',{}),'calibration':calibration,
+            'sources':sources,'force_diagnostics':diagnostics,'flow_pair':flow_pair}
+
+
 class EpisodeWriter:
-    """仅单写者；每次提交完整帧后才增加 committed_frames。"""
+    """在线采集适配器；与离线合成共用 ArrayArchiveWriter 编码。"""
     def __init__(self,path,cfg,bundle_id,spec,seed):
-        self.path = Path(path)
-        self.partial = self.path.with_suffix('.partial.h5')
-        self.path.parent.mkdir(parents=True,exist_ok=True)
-        if self.path.exists() or self.partial.exists():
-            raise FileExistsError(f'拒绝覆盖回合: {self.path}')
-        self.file = h5py.File(self.partial,'x')
-        self.cfg = cfg
+        from config import load_export_config
+        from .array_archive import ArrayArchiveWriter
+        self.path=Path(path)
+        self.partial=self.path.with_suffix('.partial.h5')
+        self.cfg=cfg
         self.entity_count=len(spec.entities)
-        self.filters = {'compression':cfg['storage']['compression'],'shuffle':True,'fletcher32':True}
-        if self.filters['compression'] == 'gzip':
-            self.filters['compression_opts'] = cfg['storage']['compression_level']
-        self.file.attrs.update(schema_version=SCHEMA_VERSION,bundle_id=bundle_id,
-                               config=_json(cfg),entities=_json(spec.entities),entity_order=_json(list(spec.entities)),
-                               seed=seed,mujoco_version=mujoco.__version__,python_version=platform.python_version(),
-                               completed=False,committed_frames=0,status='recording',
-                               acceleration_semantics='isolated_forward_at_state_time',
-                               cartesian_acceleration='world_inertial_kinematic_gravity_offset_removed',
-                               body_columns='com_xyz,quat_wxyz,linear_velocity_xyz,angular_velocity_xyz,linear_acceleration_xyz,angular_acceleration_xyz')
-        self.file.create_group('frames'); self.file.create_group('modalities')
-        self.file.create_dataset('contacts',shape=(0,CONTACT_WIDTH),maxshape=(None,CONTACT_WIDTH),dtype='f8',chunks=(256,CONTACT_WIDTH),**self.filters)
-        self.file.create_dataset('contact_offsets',data=np.array([0],np.int64),maxshape=(None,),chunks=True,**self.filters)
-        self.count = 0
+        self.count=0
+        self.closed=False
+        self._metadata={}
+        settings=load_export_config(cfg)['storage']['numeric_export']
+        attributes=dict(schema_version=SCHEMA_VERSION,bundle_id=bundle_id,
+                        config=_json(cfg),entities=_json(spec.entities),entity_order=_json(list(spec.entities)),
+                        seed=seed,mujoco_version=mujoco.__version__,python_version=platform.python_version(),
+                        status='recording',acceleration_semantics='isolated_forward_at_state_time',
+                        cartesian_acceleration='world_inertial_kinematic_gravity_offset_removed',
+                        body_columns='com_xyz,quat_wxyz,linear_velocity_xyz,angular_velocity_xyz,linear_acceleration_xyz,angular_acceleration_xyz')
+        bundle=(self.path.parent/'assets'/(bundle_id+'.zip')).read_bytes()
+        self.archive=ArrayArchiveWriter(self.path,settings,spec.description(),attributes,bundle,
+                                       cfg['storage'].get('write_mode','episode'),cfg['storage']['flush_every'])
 
-    def _append(self,path,value):
-        value = np.asarray(value)
-        if path not in self.file:
-            # 零自由度模型的空 qacc 也允许序列化，不能创建零宽 chunk。
-            if value.size == 0:
-                self.file.require_group('empty').attrs[path.replace('/','__')] = _json(list(value.shape))
-                return
-            if value.dtype.kind in 'UO':
-                dataset = self.file.create_dataset(path,shape=(0,),maxshape=(None,),dtype=h5py.string_dtype('utf-8'),chunks=True)
-            else:
-                shape = value.shape
-                dataset = self.file.create_dataset(path,shape=(0,*shape),maxshape=(None,*shape),dtype=value.dtype,
-                                                   chunks=(1,*shape),**self.filters)
-        dataset = self.file[path]
-        index = dataset.shape[0]
-        dataset.resize(index+1,axis=0)
-        dataset[index] = value
+    @property
+    def file(self):
+        return self.archive.file
 
-    def append(self,frame,modalities,patch,diagnostics,calibration,event):
-        """原子语义提交一帧；异常时 committed_frames 不覆盖未完整帧。"""
+    def set_attributes(self,**values):
+        """注册公共回合头，兼容缓冲和流式写入。"""
+        self.archive.set_attributes(**values)
+
+    def append(self,frame,modalities,patch,diagnostics,calibration,event,baselines=None):
+        """提交精确状态与模态，使用统一紧凑回合格式。"""
+        if self.closed:
+            raise RuntimeError('回合已经关闭，禁止继续 append')
         validate_frame(frame,self.entity_count,CONTACT_WIDTH)
-        for key in ('time','state','qacc','qacc_warmstart','bodies'):
-            self._append('frames/'+key,frame[key])
-        for key,value in [('action',frame['action']),('terminal',frame['terminal']),
-                          ('patch',_json(patch)),('diagnostics',_json(diagnostics)),
-                          ('calibration',_json(calibration)),('event',_json(event))]:
-            self._append('frames/'+key,value)
-        contacts = self.file['contacts']; offset = contacts.shape[0]
-        contacts.resize(offset+len(frame['contacts']),axis=0)
-        contacts[offset:] = frame['contacts']
-        self._append('contact_offsets',offset+len(frame['contacts']))
-        for name,value in modalities.items():
-            self._append('modalities/'+name+'/values',value)
-            self._append('modalities/'+name+'/frame_index',np.int64(self.count))
-        self.count += 1
-        if self.count % self.cfg['storage']['flush_every'] == 0:
-            self.file.flush()
-            self.file.attrs['committed_frames'] = self.count
-            self.file.flush()
+        metadata=frame_metadata(frame,calibration,{name:'recorded' for name in modalities},diagnostics)
+        metadata.update(patch=patch,event=event)
+        physics={name:frame[name] for name in ('state','qacc','qacc_warmstart','bodies','contacts')}
+        self.archive.write(self.count,modalities,physics,metadata,baselines)
+        self._metadata[self.count]=deepcopy(metadata)
+        self.count+=1
+
+    def add_modalities(self,index,arrays,flow_pair=None):
+        """补齐需要下一帧才能计算的光流，使用相同编码与掩码。"""
+        metadata=self._metadata[index]
+        metadata['sources'].update({name:'recorded' for name in arrays})
+        metadata['flow_pair']=flow_pair
+        self.archive.add_arrays(index,arrays,metadata)
 
     def finish(self,status,metrics=None):
-        """关闭成功回合并原子发布最终名称。"""
-        self.file.attrs.update(committed_frames=self.count,completed=True,status=status,metrics=_json(metrics or {}))
-        self.file.flush(); self.file.close()
-        self.partial.replace(self.path)
+        """结束回合并统一编码、压缩、原子发布。"""
+        if self.closed:
+            raise RuntimeError('回合已经关闭')
+        self.set_attributes(status=status,metrics=_json(metrics or {}))
+        try:
+            self.archive.__exit__(None,None,None)
+        finally:
+            self.closed=True;self._metadata.clear()
 
     def abort(self,message):
-        """保留可读的已提交前缀，显式记录异常。"""
-        if self.file.id.valid:
-            self.file.attrs.update(committed_frames=self.count,completed=False,status='error',error=str(message))
-            self.file.flush(); self.file.close()
+        """可捕获异常保存统一格式的未完成前缀。"""
+        if self.closed:
+            return
+        self.set_attributes(status='error',error=str(message))
+        try:
+            self.archive.__exit__(RuntimeError,message,None)
+        finally:
+            self.closed=True;self._metadata.clear()
 
 
 class EpisodeReader:
@@ -138,7 +137,8 @@ class EpisodeReader:
         self.path = Path(path).resolve()
         self.file = h5py.File(self.path,'r')
         try:
-            if self.file.attrs.get('schema_version') != SCHEMA_VERSION:
+            self.compact=self.file.attrs.get('array_archive_version') == 3
+            if self.file.attrs.get('schema_version') not in (1,SCHEMA_VERSION):
                 raise ValueError('不支持的数据格式版本')
             if 'bundle_id' not in self.file.attrs and 'source_bundle' in self.file.attrs:
                 raise ValueError('输入是派生重建文件；请使用原始回合路径，导出时可通过 --derived 指定此缓存')
@@ -148,9 +148,13 @@ class EpisodeReader:
             if len(self.bundle_id) != 64 or any(c not in '0123456789abcdef' for c in self.bundle_id):
                 raise ValueError('无效资产包 ID')
             bundle = self.path.parent/'assets'/(self.bundle_id+'.zip')
-            if not bundle.is_file():
+            if 'assets/bundle' in self.file:
+                self.bundle_bytes=self.file['assets/bundle'][:].tobytes()
+            elif bundle.is_file():
+                self.bundle_bytes=bundle.read_bytes()
+            else:
                 raise FileNotFoundError(f'缺失场景资产包: {bundle}')
-            with zipfile.ZipFile(bundle) as archive:
+            with zipfile.ZipFile(io.BytesIO(self.bundle_bytes)) as archive:
                 digest=hashlib.sha256()
                 for name in sorted(archive.namelist()):
                     content=archive.read(name)
@@ -162,7 +166,15 @@ class EpisodeReader:
             if self.file.attrs['mujoco_version'] != mujoco.__version__:
                 raise ValueError('精确回放要求与采集相同的 MuJoCo 版本')
             self.length = int(self.file.attrs['committed_frames'])
-            if len(self.file['contact_offsets']) < self.length+1:
+            self.archive=None
+            if self.compact:
+                from .array_archive import ArrayArchiveReader
+                self.archive=ArrayArchiveReader(self.path,allow_partial=True)
+                self.source_indices=self.archive.indices
+                self.length=len(self.source_indices)
+            else:
+                self.source_indices=list(range(self.length))
+            if not self.compact and len(self.file['contact_offsets']) < self.length+1:
                 raise ValueError('接触索引损坏或帧未完整提交')
             self._datasets = {}
             self._modality_indices = {}
@@ -171,6 +183,8 @@ class EpisodeReader:
             self._patch_values = []
             self._merged_patch = {}
         except BaseException:
+            if getattr(self,'archive',None) is not None:
+                self.archive.close()
             self.file.close(); raise
 
     def model(self):
@@ -192,6 +206,14 @@ class EpisodeReader:
     def frame(self,index):
         """返回原始帧数组及 JSON 属性，负索引按 Python 规则处理。"""
         index = self._index(index)
+        if self.compact:
+            source=self.source_indices[index]
+            metadata=self.archive.metadata(source)
+            result={name:self.archive.physics(source,name) for name in ('state','qacc','qacc_warmstart','bodies','contacts')}
+            result.update(time=metadata['time'],action=metadata['action'],terminal=metadata['terminal'],
+                          patch=metadata['patch'],event=metadata['event'],calibration=metadata['calibration'],
+                          diagnostics=metadata['force_diagnostics'],index=index,source_index=source)
+            return result
         result = {}
         for key in ('time','state','qacc','qacc_warmstart','bodies','terminal'):
             path = 'frames/'+key
@@ -213,7 +235,8 @@ class EpisodeReader:
         """随机访问时合并从起始到当前帧的最新模型属性。"""
         index = self._index(index)
         if index > self._patch_cursor:
-            values = self._dataset('frames/patch').asstr()[self._patch_cursor+1:index+1]
+            values=([_json(self.archive.metadata(self.source_indices[i])['patch']) for i in range(self._patch_cursor+1,index+1)]
+                    if self.compact else self._dataset('frames/patch').asstr()[self._patch_cursor+1:index+1])
             for position, value in enumerate(values, self._patch_cursor+1):
                 patch = json.loads(value)
                 if patch:
@@ -227,6 +250,10 @@ class EpisodeReader:
     def modality(self,index,name):
         """存在该帧该模态时返回数组，否则返回 None。"""
         index = self._index(index)
+        if self.compact:
+            source=self.source_indices[index]
+            path=f'frames/{source:08d}/arrays/{name}'
+            return self.archive.array(source,name) if path in self.file else None
         path = 'modalities/'+name
         dataset = self._dataset(path+'/values')
         if dataset is None:
@@ -239,12 +266,24 @@ class EpisodeReader:
 
     def modality_names(self):
         """列出实际记录的模态路径。"""
+        if self.compact:
+            return self.archive.array_names()
         names = []
         self.file['modalities'].visititems(lambda name,obj: names.append(name[:-7]) if isinstance(obj,h5py.Dataset) and name.endswith('/values') else None)
         return names
 
     def close(self):
+        if getattr(self,'archive',None) is not None:
+            self.archive.close()
         self.file.close()
+
+    def archive_context(self,cfg=None):
+        """返回统一写入器所需的原始场景头和内嵌资产，离线输出与在线一致。"""
+        attributes={key:value for key,value in self.file.attrs.items() if key not in
+                    ('array_archive_version','settings','original_array_bytes','completed','committed_frames',
+                     'parameters','source','source_bundle','source_bytes','source_mtime_ns','source_frames','cache_version')}
+        attributes.update(schema_version=SCHEMA_VERSION,config=_json(cfg or self.cfg))
+        return {'description':self.description,'attributes':attributes,'asset_bundle':self.bundle_bytes}
 
     def __enter__(self):
         return self

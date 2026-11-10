@@ -38,7 +38,7 @@ def main(argv=None):
             child.add_argument('--frames',help='逗号分隔的输出帧号')
         if command == 'reconstruct':
             child.add_argument('--config',help='覆盖相机/力图参数')
-            child.add_argument('--modalities',help='rgb,depth,seg_semantic,seg_instance,cube_force,table_force；seg 同时选择两种分割')
+            child.add_argument('--modalities',help='rgb,depth,flow,seg_semantic,seg_instance,cube_force,table_force；seg 同时选择两种分割')
         if command == 'export':
             child.add_argument('--config',help='覆盖导出布局、深度显示或显式相机参数的 YAML')
             child.add_argument('--no-video',action='store_true')
@@ -62,7 +62,7 @@ def main(argv=None):
         if args.output:
             overrides['storage']={'output':args.output}
         if args.metadata_only:
-            overrides['modalities']={name:{'enabled':False} for name in ('rgb','depth','seg','cube_force','table_force')}
+            overrides['modalities']={name:{'enabled':False} for name in ('rgb','depth','flow','seg','cube_force','table_force')}
         print(json.dumps(collect(load_config(args.config,overrides)),ensure_ascii=False,indent=2))
     elif args.command == 'inspect':
         from data import EpisodeReader
@@ -72,7 +72,7 @@ def main(argv=None):
                            entities=reader.description['entities'],
                            semantic_classes={str(value['class_id']):value.get('class_name',str(value['class_id']))
                                              for value in reader.description['entities'].values()},
-                           file_bytes=reader.path.stat().st_size,asset_bytes=(reader.path.parent/'assets'/(reader.bundle_id+'.zip')).stat().st_size)
+                           file_bytes=reader.path.stat().st_size,asset_bytes=len(reader.bundle_bytes))
             print(json.dumps(summary,ensure_ascii=False,indent=2))
     elif args.command == 'reconstruct':
         from src.reconstruction import reconstruct

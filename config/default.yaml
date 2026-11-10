@@ -114,6 +114,7 @@ cameras:
 modalities:
   rgb: {enabled: true, every: 1}
   depth: {enabled: true, every: 1}
+  flow: {enabled: true, every: 1}  # 相邻输出帧的前向光流；末帧无效
   # 两种 Seg 共享一次渲染；可分别关闭，seg_class 保持原有语义图存储路径。
   seg: {enabled: true, every: 1, semantic: true, instance: true}
   cube_force: {enabled: true, every: 1, resolution: [64, 64]}
@@ -127,9 +128,10 @@ force:
 
 storage:
   output: output/datasets
-  compression: gzip
-  compression_level: 4
-  flush_every: 32
+  write_mode: episode  # episode: 整回合内存累积后压缩写盘；stream: 逐帧追加
+  compression: gzip  # 保留旧版配置契约；统一编码使用下面 numeric_export.compression_level
+  compression_level: 4  # 旧版 HDF5 压缩参数
+  flush_every: 32  # 仅 stream 模式生效
   numeric_export:
     format: compact  # compact: arrays.h5；npy: 兼容逐帧 NPY/PNG；both: 两者
     rgb_bits: 6  # 每通道均匀量化，6=64级、最大通道误差2；8=无损

@@ -1,10 +1,10 @@
-"""保存自包含紧凑数值导出包，复用静态基准并提供按帧读取。
+"""统一保存自包含紧凑回合，复用静态基准并提供按帧读取。
 
 模块: data/array_archive.py
-依赖: h5py, numpy, config, data.array_codec, 标准库
+依赖: h5py, numpy, config, data.array_codec, data.hdf5_io, 标准库
 读取配置: storage.numeric_export（写入时传入；读取使用文件内精度）
 对外接口: ArrayArchiveWriter, ArrayArchiveReader
-说明: 原始回合格式不变；离散 RGB 使用数值包版本 2，读取兼容旧版本 1。
+说明: 在线采集和离线合成共用数值包版本 3，读取兼容旧版本 1/2。
 """
 
 from collections import OrderedDict
@@ -12,29 +12,62 @@ from copy import deepcopy
 import hashlib
 import json
 import struct
+import time
 
 import h5py
 import numpy as np
 from config import project_path
 
 from .array_codec import encode_array,decode_array,quantize
+from .hdf5_io import save_memory_hdf5
 
 
 class ArrayArchiveWriter:
-    """逐帧写入；失败保留 partial，完整关闭后原子发布，拒绝覆盖。"""
-    def __init__(self,path,settings,description=None):
+    """在线/离线统一紧凑写入器；支持整回合缓冲和同格式流式写入。"""
+    def __init__(self,path,settings,description=None,attributes=None,asset_bundle=None,write_mode='episode',flush_every=None):
         self.path=project_path(path)
         self.partial=self.path.with_suffix('.partial.h5')
         self.settings=deepcopy(settings)
         self.original_bytes=0
+        self._pending=[]
+        self._indices=set()
+        self._raw_baselines={}
+        self.closed=False
+        self.file=None
+        self.attributes=deepcopy(attributes or {})
+        self.asset_bundle=asset_bundle
+        self.write_mode=write_mode
+        self.flush_every=flush_every
         if self.path.exists() or self.partial.exists():
             raise FileExistsError(f'拒绝覆盖数值导出包: {self.path}')
         self.path.parent.mkdir(parents=True,exist_ok=True)
-        self.file=h5py.File(self.partial,'x')
-        version=2 if self.settings.get('rgb_bits',8) < 8 else 1
-        self.file.attrs.update(array_archive_version=version,completed=False,settings=json.dumps(self.settings))
-        self.file.create_dataset('description',data=json.dumps(description or {},ensure_ascii=False,allow_nan=False),dtype=h5py.string_dtype('utf-8'))
+        self.description=deepcopy(description or {})
+        if self.write_mode == 'stream':
+            self._open_file()
+
+    def _open_file(self):
+        if self.path.exists():
+            raise FileExistsError(f'拒绝覆盖数值导出包: {self.path}')
+        if self.partial.exists():
+            raise FileExistsError(f'拒绝覆盖数值导出包: {self.partial}')
+        self.file=(h5py.File(self.partial,'x') if self.write_mode == 'stream' else
+                   h5py.File(str(self.partial),'w',driver='core',backing_store=False))
+        self.file.attrs.update(self.attributes)
+        if 'config' in self.file.attrs:
+            cfg=json.loads(self.file.attrs['config'])
+            cfg['storage']['numeric_export']=deepcopy(self.settings)
+            self.file.attrs['config']=json.dumps(cfg,ensure_ascii=False,allow_nan=False)
+        self.file.attrs.update(array_archive_version=3,completed=False,committed_frames=0,settings=json.dumps(self.settings))
+        self.file.create_dataset('description',data=json.dumps(self.description,ensure_ascii=False,allow_nan=False),dtype=h5py.string_dtype('utf-8'))
         self.file.create_group('frames');self.file.create_group('baselines')
+        if self.asset_bundle is not None:
+            self.file.create_dataset('assets/bundle',data=np.frombuffer(self.asset_bundle,np.uint8))
+
+    def set_attributes(self,**values):
+        """注册公共回合头；缓冲和流式使用相同属性。"""
+        self.attributes.update(values)
+        if self.file is not None:
+            self.file.attrs.update(values)
 
     def _baseline(self,depth):
         step=self.settings['depth_step_m']
@@ -50,44 +83,113 @@ class ArrayArchiveWriter:
         return key,quantized
 
     def write(self,index,arrays,physics,metadata,baselines=None):
-        """保存一帧；RGB 按位宽量化，标签/物理/力值均无损。"""
+        """复制一帧；episode 模式收尾才编码，stream 模式立即写入相同结构。"""
+        if self.closed:
+            raise RuntimeError('数值包已经关闭')
+        if index in self._indices:
+            raise ValueError(f'重复源帧号: {index}')
+        references={}
+        for name,baseline in (baselines or {}).items():
+            baseline=np.asarray(baseline)
+            key=hashlib.sha256(str(baseline.shape).encode()+baseline.dtype.str.encode()+baseline.tobytes()).hexdigest()
+            if key not in self._raw_baselines:
+                self._raw_baselines[key]=baseline.copy()
+            references[name]=key
+        copied_arrays={name:np.array(value,copy=True) for name,value in arrays.items()}
+        copied_physics={name:np.array(value,copy=True) for name,value in physics.items()}
+        metadata_json=json.dumps(metadata,ensure_ascii=False,allow_nan=False)
+        entry=(index,copied_arrays,copied_physics,metadata_json,references)
+        if self.write_mode == 'stream':
+            self._write_frame(*entry)
+        else:
+            self._pending.append(entry)
+        self._indices.add(index)
+        self.original_bytes+=sum(value.nbytes for values in (copied_arrays,copied_physics) for value in values.values())
+        if self.write_mode == 'stream' and self.flush_every and len(self._indices)%self.flush_every == 0:
+            self.file.flush();self.file.attrs['committed_frames']=len(self._indices);self.file.flush()
+
+    def add_arrays(self,index,arrays,metadata_updates=None):
+        """为已提交帧补入需要下一帧才能计算的光流，仍使用同一编码路径。"""
+        if self.closed or index not in self._indices:
+            raise ValueError('无法补齐未提交或已关闭的帧')
+        copied={name:np.array(value,copy=True) for name,value in arrays.items()}
+        if self.write_mode == 'episode':
+            for position,entry in enumerate(self._pending):
+                if entry[0] == index:
+                    frame_index,values,physics,metadata,baselines=entry
+                    if values.keys() & copied.keys():
+                        raise ValueError('模态已存在，拒绝覆盖')
+                    values.update(copied)
+                    meta=json.loads(metadata);meta.update(metadata_updates or {})
+                    self._pending[position]=(frame_index,values,physics,json.dumps(meta,ensure_ascii=False,allow_nan=False),baselines)
+                    break
+        else:
+            group=self.file[f'frames/{index:08d}']
+            for name,value in copied.items():
+                self._encode_dataset(group,'arrays',name,value,{})
+            meta=json.loads(group['metadata'].asstr()[()]);meta.update(metadata_updates or {})
+            group['metadata'][()]=json.dumps(meta,ensure_ascii=False,allow_nan=False)
+        self.original_bytes+=sum(value.nbytes for value in copied.values())
+
+    def _write_frame(self,index,arrays,physics,metadata_json,baselines):
+        """用共享编码器压缩一帧，写入已打开的同一 HDF5 文件。"""
         group=self.file.create_group(f'frames/{index:08d}')
-        group.create_dataset('metadata',data=json.dumps(metadata,ensure_ascii=False,allow_nan=False),dtype=h5py.string_dtype('utf-8'))
+        group.create_dataset('metadata',data=metadata_json,dtype=h5py.string_dtype('utf-8'))
         for category,values in (('arrays',arrays),('physics',physics)):
             for name,array in values.items():
-                step=None;baseline=None;baseline_id=None
-                if category == 'arrays' and name.endswith('/depth'):
-                    step=self.settings['depth_step_m']
-                    if baselines and name in baselines:
-                        baseline_id,baseline=self._baseline(baselines[name])
-                elif category == 'arrays' and name.endswith('/flow'):
-                    step=self.settings['flow_step_px']
-                bits=self.settings.get('rgb_bits',8) if category == 'arrays' and name.endswith('/rgb') else None
-                packet=encode_array(array,step,baseline,baseline_id,self.settings['compression_level'],rgb_bits=bits)
-                group.create_dataset(category+'/'+name,data=np.frombuffer(packet,np.uint8))
-                self.original_bytes+=np.asarray(array).nbytes
+                self._encode_dataset(group,category,name,array,baselines)
+
+    def _encode_dataset(self,group,category,name,array,baselines):
+        step=None;baseline=None;baseline_id=None
+        if category == 'arrays' and name.endswith('/depth'):
+            step=self.settings['depth_step_m']
+            if baselines and name in baselines:
+                baseline_id,baseline=self._baseline(self._raw_baselines[baselines[name]])
+        elif category == 'arrays' and name.endswith('/flow'):
+            step=self.settings['flow_step_px']
+        bits=self.settings.get('rgb_bits',8) if category == 'arrays' and name.endswith('/rgb') else None
+        packet=encode_array(array,step,baseline,baseline_id,self.settings['compression_level'],rgb_bits=bits)
+        group.create_dataset(category+'/'+name,data=np.frombuffer(packet,np.uint8))
 
     def __enter__(self):
         return self
 
     def __exit__(self,kind,value,trace):
+        started=time.perf_counter()
         try:
-            self.file.attrs.update(completed=kind is None,original_array_bytes=self.original_bytes)
-            self.file.flush()
+            if self.file is None:
+                self._open_file()
+            for position,entry in enumerate(self._pending):
+                self._write_frame(*entry)
+                self._pending[position]=None
+            self.file.attrs.update(completed=kind is None,committed_frames=len(self._indices),original_array_bytes=self.original_bytes)
+            metrics=json.loads(self.file.attrs.get('metrics','{}'))
+            metrics['storage_build_s']=time.perf_counter()-started
+            self.file.attrs['metrics']=json.dumps(metrics)
+            if self.write_mode == 'episode':
+                save_memory_hdf5(self.file,self.partial)
+            else:
+                self.file.flush()
         finally:
-            self.file.close()
+            if self.file is not None and self.file.id.valid:
+                self.file.close()
+            self._pending.clear();self._raw_baselines.clear();self.closed=True
         if kind is None:
+            if self.path.exists():
+                raise FileExistsError(f'拒绝覆盖数值导出包: {self.path}')
             self.partial.replace(self.path)
 
 
 class ArrayArchiveReader:
-    """按源帧号随机读取原形状数值，无需 MuJoCo 或原回合资产。"""
-    def __init__(self,path):
+    """按源帧号读取统一包或旧数值包；解码不依赖 MuJoCo。"""
+    def __init__(self,path,allow_partial=False):
         self.file=h5py.File(project_path(path),'r')
         try:
-            if self.file.attrs.get('array_archive_version') not in (1,2) or not self.file.attrs.get('completed',False):
+            if self.file.attrs.get('array_archive_version') not in (1,2,3) or (not allow_partial and not self.file.attrs.get('completed',False)):
                 raise ValueError('数值包未完成或版本不受支持')
             self.indices=[int(key) for key in sorted(self.file['frames'])]
+            if allow_partial:
+                self.indices=self.indices[:int(self.file.attrs.get('committed_frames',len(self.indices)))]
             self.settings=json.loads(self.file.attrs['settings'])
             self.description=json.loads(self.file['description'].asstr()[()]) if 'description' in self.file else {}
             self._baselines=OrderedDict()
@@ -113,6 +215,15 @@ class ArrayArchiveReader:
     def metadata(self,index):
         """返回当前帧事件、动作、标定、来源和光流配对。"""
         return json.loads(self.file[f'frames/{index:08d}/metadata'].asstr()[()])
+
+    def array_names(self,index=None):
+        """列出指定源帧或所有帧拥有的模态名称。"""
+        names=set()
+        for current in self.indices if index is None else [index]:
+            path=f'frames/{current:08d}/arrays'
+            if path in self.file:
+                self.file[path].visititems(lambda name,obj:names.add(name) if isinstance(obj,h5py.Dataset) else None)
+        return sorted(names)
 
     def close(self):
         self.file.close()

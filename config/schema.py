@@ -112,6 +112,8 @@ def validate_config(cfg: dict) -> None:
             raise ValueError(f'modalities.seg.{key}: 必须为布尔值')
     if cfg['storage']['compression'] not in ('gzip', 'lzf', None):
         raise ValueError('storage.compression: 必须为 gzip/lzf/null')
+    if 'write_mode' in cfg['storage'] and cfg['storage']['write_mode'] not in ('episode','stream'):
+        raise ValueError('storage.write_mode: 必须为 episode/stream')
     if not isinstance(cfg['storage']['compression_level'], int) or not 0 <= cfg['storage']['compression_level'] <= 9:
         raise ValueError('storage.compression_level: 必须在 0..9')
     for key in ('flush_every',):

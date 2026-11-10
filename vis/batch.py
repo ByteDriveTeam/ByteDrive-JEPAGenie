@@ -56,7 +56,9 @@ def export_dataset(directory, output, indices=None, video=None, save_arrays=True
                 reason = '未完成的 partial 记录'
             else:
                 with h5py.File(source, 'r') as file:
-                    if 'bundle_id' not in file.attrs:
+                    if 'source_bundle' in file.attrs and 'parameters' in file.attrs:
+                        reason = '派生缓存'
+                    elif 'bundle_id' not in file.attrs:
                         reason = '派生缓存' if 'source_bundle' in file.attrs else '非原始回合 HDF5'
                     elif not file.attrs.get('completed', False):
                         reason = '未完成的回合'

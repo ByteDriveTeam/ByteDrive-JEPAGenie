@@ -39,7 +39,7 @@ def verify_pair(full,metadata):
             result['max_contact_count']=max(result['max_contact_count'],len(left['contacts']))
             result['side_force_nonzero_frames']+=int(any(np.any(value) for name,value in arrays.items() if name.startswith('force/') and name != 'force/table'))
         result.update(full_bytes=recorded.path.stat().st_size,metadata_bytes=compact.path.stat().st_size,
-                      asset_bytes=(recorded.path.parent/'assets'/(recorded.bundle_id+'.zip')).stat().st_size)
+                      asset_bytes=len(recorded.bundle_bytes))
     result['comparison_and_reconstruction_s']=time.perf_counter()-started
     return result
 

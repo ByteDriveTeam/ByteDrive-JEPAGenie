@@ -181,6 +181,11 @@ def test_partial_and_missing_asset(tmp_path):
         assert not reader.file.attrs['completed']
     isolated=tmp_path/'isolated'; isolated.mkdir()
     shutil.copyfile(tmp_path/'partial.partial.h5',isolated/'sample.h5')
+    # 统一格式内嵌资产可独立移动；移除内嵌资产后仍应报告缺失。
+    with EpisodeReader(isolated/'sample.h5') as reader:
+        assert reader.length == 1
+    with h5py.File(isolated/'sample.h5','r+') as file:
+        del file['assets']
     with pytest.raises(FileNotFoundError,match='缺失场景'):
         EpisodeReader(isolated/'sample.h5')
 

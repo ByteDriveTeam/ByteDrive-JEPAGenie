@@ -13,7 +13,7 @@ import numpy as np
 from PIL import Image
 import imageio.v2 as imageio
 from config import project_path, load_export_config, merge_config
-from data import EpisodeReader,ArrayArchiveWriter
+from data import EpisodeReader,ArrayArchiveWriter,frame_metadata
 from src.reconstruction import FrameResolver, FlowResolver
 from .presentation import heatmap, labels_image, DepthDisplay, modality_images, compose_preview
 
@@ -44,7 +44,7 @@ def _video_description(name, image, relative, settings):
 
 def export_episode(path,output=None,indices=None,video=None,save_arrays=True,derived_paths=None,
                    cfg=None,video_mode=None,modalities=None,instance_view=None,array_format=None):
-    """导出数值及显示视频；compact 量化 RGB/深度/光流，npy 保持原值。
+    """导出数值及显示视频；compact 按配置量化，npy 保存当前解码值。
 
     原始米制深度/整数标签保存在 HDF5 或 NPY，彩色视频是显示映射。
     数据参数以记录配置为基础，显示选项读取当前默认值；cfg 为显式覆盖。
@@ -120,8 +120,8 @@ def export_episode(path,output=None,indices=None,video=None,save_arrays=True,der
             writers[name].append_data(image)
 
         with FrameResolver(reader,cfg,derived_paths=derived_paths) as resolver,ExitStack() as numeric_stack:
-            description={key:manifest[key] for key in ('episode','bundle_id','entities','semantic_classes','label_coloring','camera_config','flow')}
-            archive=numeric_stack.enter_context(ArrayArchiveWriter(root/'arrays.h5',numeric,description)) if save_arrays and numeric['format'] in ('compact','both') else None
+            context=reader.archive_context(cfg)
+            archive=numeric_stack.enter_context(ArrayArchiveWriter(root/'arrays.h5',numeric,**context)) if save_arrays and numeric['format'] in ('compact','both') else None
             flow_resolver = FlowResolver(resolver) if include_flow else None
             try:
                 for index in selected:
@@ -132,7 +132,7 @@ def export_episode(path,output=None,indices=None,video=None,save_arrays=True,der
                     if flow_resolver is not None:
                         generated,flow_pair = flow_resolver.resolve(index)
                         arrays.update(generated)
-                        sources.update({name:'geometry' for name in generated})
+                        sources.update(flow_resolver.sources)
                         calibration = flow_pair['calibration']
                     images = modality_images(arrays, depth_display, settings['force_scale_n'],
                         tangential=enabled_video and mode in ('separate', 'both'),
@@ -141,14 +141,14 @@ def export_episode(path,output=None,indices=None,video=None,save_arrays=True,der
                         images = {name:image for name,image in images.items() if not name.endswith('/seg_instance')}
                     directory=root/f'{index:08d}'
                     if save_arrays:
-                        metadata={'time':float(frame['time']),'action':frame['action'],
-                            'terminal':bool(frame['terminal']),'event':frame['event'],'patch':frame['patch'],'calibration':calibration,
-                            'sources':sources,'force_diagnostics':diagnostics,'depth_display_ranges_m':depth_display.ranges,
-                            'flow_pair':{key:value for key,value in flow_pair.items() if key != 'calibration'} if flow_pair else None}
+                        pair={key:value for key,value in flow_pair.items() if key != 'calibration'} if flow_pair else None
+                        metadata=frame_metadata(frame,calibration,sources,diagnostics,pair)
                         physics={key:frame[key] for key in ('state','qacc','qacc_warmstart','bodies','contacts')}
                         if archive is not None:
                             baselines=resolver.depth_baselines(index,numeric['baseline_classes']) if any(name.endswith('/depth') for name in arrays) else None
-                            archive.write(index,arrays,physics,metadata,baselines)
+                            # 抽帧输出保留原始源帧号，并把其之前累计的模型变更带入本帧。
+                            cumulative=resolver.scene_patch(index)
+                            archive.write(frame.get('source_index',index),arrays,physics,{**metadata,'patch':cumulative},baselines)
                         if numeric['format'] in ('npy','both'):
                             directory.mkdir(exist_ok=False)
                             for key,value in physics.items():

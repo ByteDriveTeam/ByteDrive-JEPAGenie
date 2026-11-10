@@ -1,0 +1,109 @@
+"""验证回合内存累积、结束后统一压缩写盘、异常前缀和流式兼容。
+
+模块: tests/test_episode_buffering.py
+依赖: pytest, numpy, config, data, src, 标准库
+读取配置: storage.write_mode, storage.numeric_export
+对外接口: —
+"""
+
+from copy import deepcopy
+import json
+
+import numpy as np
+import pytest
+
+from config import load_config
+from data import EpisodeReader,ArrayArchiveReader,ArrayArchiveWriter
+from src.recording import collect,RecordSession
+from src.scene import load_scene
+import mujoco
+
+
+def test_collection_memory_and_stream_modes_have_identical_frames_and_modalities(tmp_path):
+    cfg=load_config(overrides={'simulation':{'duration_s':.1},'controller':{'mode':'random'},
+        'storage':{'output':str(tmp_path/'memory'),'flush_every':1},
+        'cameras':{'overhead':{'width':32,'height':24}},
+        'modalities':{'table_force':{'resolution':[16,16]},'cube_force':{'resolution':[8,8]},'depth':{'every':2}}})
+    first=collect(cfg,progress=None)[0]
+    cfg['storage'].update(write_mode='stream',output=str(tmp_path/'stream'))
+    second=collect(cfg,progress=None)[0]
+    with EpisodeReader(first['path']) as a,EpisodeReader(second['path']) as b:
+        assert a.length == b.length == 4
+        assert a.modality_names() == b.modality_names()
+        for index in range(a.length):
+            fa,fb=a.frame(index),b.frame(index)
+            for key in fa:
+                if isinstance(fa[key],np.ndarray):
+                    np.testing.assert_array_equal(fa[key],fb[key])
+                else:
+                    assert fa[key] == fb[key]
+            for name in a.modality_names():
+                np.testing.assert_array_equal(a.modality(index,name),b.modality(index,name))
+        assert json.loads(a.file.attrs['metrics'])['storage_build_s'] >= 0
+
+
+def test_episode_has_no_hdf5_or_compression_until_finish_and_owns_frame_arrays(tmp_path,monkeypatch):
+    import data.array_archive as storage
+    cfg=load_config(overrides={'storage':{'output':str(tmp_path),'flush_every':1},
+        'cameras':{'overhead':{'width':32,'height':24}},
+        'modalities':{name:{'enabled':False} for name in ('rgb','depth','flow','seg','cube_force','table_force')}})
+    spec=load_scene(cfg,np.random.default_rng(0));model=spec.compile();data=mujoco.MjData(model)
+    path=tmp_path/'memory.h5';saved=[];original=storage.save_memory_hdf5
+    def save(file,target):
+        assert file.driver == 'core' and file.attrs['completed']
+        assert not target.exists() and not path.exists()
+        saved.append(file.attrs['committed_frames'])
+        original(file,target)
+    monkeypatch.setattr(storage,'save_memory_hdf5',save)
+    with RecordSession(path,cfg,spec,model,0) as session:
+        frame,_=session.record(data,'D')
+        expected=frame['state'].copy()
+        frame['state'][:]=12345  # 调用方复用/修改数组不应污染已提交帧。
+        assert session.writer.file is None and session.writer.count == 1
+        assert not path.exists() and not path.with_suffix('.partial.h5').exists()
+        session.record(data,'W')
+        assert not saved
+        session.finish('external')
+    assert saved == [2]
+    with EpisodeReader(path) as reader:
+        np.testing.assert_array_equal(reader.frame(0)['state'],expected)
+    assert not path.with_suffix('.partial.h5').exists()
+
+
+def test_compact_archive_defers_compression_and_makes_one_image_write(tmp_path,monkeypatch):
+    import data.array_archive as archive
+    path=tmp_path/'arrays.h5';settings=load_config()['storage']['numeric_export']
+    calls=[];save_calls=[];original_encode=archive.encode_array;original_save=archive.save_memory_hdf5
+    def encode(*args,**kwargs):
+        calls.append(1);return original_encode(*args,**kwargs)
+    def save(file,target):
+        assert file.driver == 'core' and not target.exists()
+        save_calls.append(1);original_save(file,target)
+    monkeypatch.setattr(archive,'encode_array',encode)
+    monkeypatch.setattr(archive,'save_memory_hdf5',save)
+    image=np.full((8,8,3),100,np.uint8);state=np.array([1.,2.]);meta={'event':{'goal':[1,2]}}
+    baseline=np.full((8,8),1.3,np.float32)
+    with ArrayArchiveWriter(path,settings) as writer:
+        for i in (0,10):
+            writer.write(i,{'top/rgb':image,'top/depth':baseline},{'state':state},meta,{'top/depth':baseline})
+        assert writer.file is None and not path.exists() and not writer.partial.exists()
+        assert not calls and not save_calls and len(writer._raw_baselines) == 1
+        image[:]=0;state[:]=99;meta['event']['goal'][0]=99;baseline[:]=0
+    assert calls and save_calls == [1]
+    with ArrayArchiveReader(path) as reader:
+        np.testing.assert_array_equal(reader.physics(0,'state'),[1,2])
+        assert reader.metadata(0)['event']['goal'] == [1,2]
+        assert reader.array(0,'top/rgb').mean() > 95
+        np.testing.assert_allclose(reader.array(10,'top/depth'),1.3)
+
+
+def test_stream_remains_available_and_invalid_mode_rejected(tmp_path):
+    cfg=load_config(overrides={'storage':{'write_mode':'stream'}})
+    spec=load_scene(cfg,np.random.default_rng(0));model=spec.compile()
+    from data import EpisodeWriter,save_bundle
+    bundle_id=save_bundle(tmp_path,spec,model)
+    writer=EpisodeWriter(tmp_path/'stream.h5',cfg,bundle_id,spec,0)
+    assert writer.partial.exists() and writer.file.driver != 'core'
+    writer.abort('empty')
+    with pytest.raises(ValueError,match='write_mode'):
+        load_config(overrides={'storage':{'write_mode':'bad'}})

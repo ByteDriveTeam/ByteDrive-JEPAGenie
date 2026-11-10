@@ -11,11 +11,27 @@ Windows 上直接使用项目虚拟环境，不需要执行 Activate.ps1。已�
 .\.venv\Scripts\python.exe -m src.cli collect --mode random --metadata-only --seed 42 --episodes 5
 ```
 
-默认写入 `output/datasets/`。输出一个回合 HDF5 和共享 `assets/<sha256>.zip`；移动数据时一起移动资产目录。
+默认写入 `output/datasets/`，每个回合一个统一紧凑 HDF5。新回合内嵌场景资产，单个文件即可移动、读取和重渲染；初始化产生的共享 `assets/<sha256>.zip` 可继续复用。旧版 schema=1 回合仍需随文件保留外部 assets 目录。
+
+默认 `storage.write_mode: episode`：每帧只将原始数组和事件复制到内存，整个回合结束后才在内存 HDF5 中批量压缩、生成完整文件镜像，再用一次应用层 write 写为 partial，关闭后原子发布为正式文件。回合采集期间不创建回合 HDF5；场景资产 ZIP 在初始化时单独保存一次。操作系统仍可能把这次写入拆成多个磁盘请求，不承诺硬盘只进行一次物理写操作。紧凑 arrays.h5 导出同样先累积所选帧，结束时才量化、编码、构建内存 HDF5 并统一写盘；视频和兼容 NPY/PNG 输出仍按原流程生成。
+
+内存按未压缩数组而非最终文件大小计算：当前单相机 512×512、20 秒/30 Hz 全模态采集含光流约需 4.4 GiB 纯模态缓冲，另加物理/事件和压缩 HDF5 镜像等临时内存。批量处理逐回合释放，不把整个数据集攒在内存。`write_mode: stream` 可恢复逐帧追加方式，使用同一紧凑格式；`flush_every` 仅该模式生效。可捕获异常会尝试将已累积完整帧写为未完成 partial；进程被强制结束或断电时，内存模式没有当前回合的磁盘恢复前缀。
+
+在线采集、仅元数据后补齐、reconstruct 和紧凑 export 共用同一个 ArrayArchiveWriter：
+
+| 内容 | 所有新回合文件共同契约 |
+| --- | --- |
+| 格式 | schema_version=2、array_archive_version=3；每源帧的 arrays / physics / metadata，共享 baselines |
+| RGB / 深度 / 光流 | 相同 6-bit RGB、基准深度残差和量化稀疏光流编码 |
+| 标签、力图、物理记录 | 同样无损，保持原 dtype / shape / 单位 |
+| 场景资产 | 同样内嵌完整模型资产，支持独立精确状态恢复和重渲染 |
+| 读取 | EpisodeReader / FrameResolver 用于场景，ArrayArchiveReader 用于直接数值读取，两类接口都可打开在线与离线结果 |
+
+仅元数据采集使用相同结构，只是暂时没有模态数组；补齐后仍是相同格式。相同场景状态和精度下，在线/离线模态解码值与编码载荷一致；文件整体字节数可以因来源、配置中的采样开关、时间统计和缓存身份属性不同而不同。已保存模态优先复用，重复导出相同精度不会叠加量化误差。旧版无损回合、旧独立数值包 1/2 和旧派生缓存保留只读兼容；不改写旧文件，导出或 reconstruct 可另存统一格式。
 
 默认录满 `simulation.duration_s`，到达目标仅记录事件并换目标，不提前结束。`scene.sampling.mode: table` 根据旋转后 T 的真实轮廓和 1.5 cm 边界余量，在整个可放区域采样质心；目标独立采样到同一朝向 T 可放且标识不越界的区域，距当前 T 至少 12 cm，不要求途中无障碍。不存在固定的中心小范围限制：例如 T 朝向为 0° 时，默认质心和目标的可采样 X 约为 [-0.335,0.335]、Y 约为 [-0.282,0.388] m，其他朝向随轮廓变化。推块有 70% 概率优先尝试 T 附近位置，其余在全桌面采样，均检查初始重叠与边界。
 
-默认 `feedback` 按持续动作段混入 25% 概率的随机探索；动作段为 0.2–0.6 s。纯随机模式同样保持动作一小段时间，避免每帧换向导致位移过小。内置 table 场景每 4 s、确认到达目标或发生长期卡滞时切换目标；记录持续到时间上限。切换只移动禁碰撞的目标标识，不重置物体状态。`frames/event` 保存生效目标、目标序号、切换原因和原目标指标，模型位置补丁同步保存标识位置，重建时不会重新抽样。
+默认 `feedback` 按持续动作段混入 25% 概率的随机探索；动作段为 0.2–0.6 s。纯随机模式同样保持动作一小段时间，避免每帧换向导致位移过小。内置 table 场景每 4 s、确认到达目标或发生长期卡滞时切换目标；记录持续到时间上限。切换只移动禁碰撞的目标标识，不重置物体状态。逐帧 `metadata.event` 保存生效目标、目标序号、切换原因和原目标指标，模型位置补丁同步保存标识位置，重建时不会重新抽样。
 
 相关选项都在统一 YAML 中：`simulation.end_on_success: true` 恢复成功后结束；`controller.exploration_probability: 0` 为纯反馈；`controller.action_hold_s: [0,0]` 为逐帧随机动作；`controller.goal_resample_s: 0` 关闭定期切换（持续采集仍会在成功/卡滞后换目标）。`scene.sampling.mode: legacy` 使用原来的 `initial_jitter` / `initial_distance` 中心短路径采样；table 模式不使用这两个旧字段。历史数据始终按保存的模型、配置和补丁重建，不会套用新的布局默认值。
 
@@ -47,7 +63,7 @@ $episode = (Get-ChildItem output\datasets\*.h5 | Where-Object Name -notlike '*.d
 
 默认 RGB 每通道 6-bit 均匀离散量化，每通道 64 级，保持原空间分辨率，不做空间滤波、色度降采样或抖动。编码 q=round(x×63/255)，解码 x'=round(q×255/63)，输出仍为 uint8 RGB，原 0–255 范围内最大通道误差为 2；与已选中的 quant6 预览完全一致。桌面渐变可能出现条带，锐利边界不引入 JPEG 式压缩伪影。量化码再使用 zlib 压缩；rgb_bits 可设为 1–8，8 为无损。
 
-默认深度步长 0.0001 m（100 微米），有限值误差约不超过 50 微米加输出浮点舍入；光流步长 1/64 px，逐通道误差约不超过 1/128 px。语义/实例整数标签、力值、掩码，以及 state/qacc/qacc_warmstart/bodies/contacts 均无损。原始采集 HDF5 和既有重建缓存格式及内容保持不变，量化只发生在紧凑数值导出中；NPY 兼容导出仍保存原值，视频预览也不作为量化存储真值。改变精度通过显式配置覆盖，例如：
+默认深度步长 0.0001 m（100 微米），有限值误差约不超过 50 微米加输出浮点舍入；光流步长 1/64 px，逐通道误差约不超过 1/128 px。语义/实例整数标签、力值、掩码，以及 state/qacc/qacc_warmstart/bodies/contacts 均无损。在线与离线写入都执行相同量化；NPY 兼容导出保存读取/重建得到的数值，不会恢复已经量化丢弃的信息。视频预览不作为数值存储真值。改变精度通过显式配置覆盖，例如：
 
 ```yaml
 storage:
@@ -74,7 +90,7 @@ with ArrayArchiveReader('output/compact/回合名/arrays.h5') as reader:
     metadata = reader.metadata(frame_id)
 ```
 
-离散 RGB 使用独立 array_archive_version=2，读取兼容旧版本 1，无损 rgb_bits=8 继续使用版本 1。每个 RGB 编码包自身保存位宽和还原公式，因此旧文件不会被新默认值重新解释。完整关闭后从 partial 原子发布，已有包拒绝覆盖。manifest.numeric_export 保存实际设置、路径、原始数组字节数、完整文件大小及倍率。倍率参考原始数值数组，不包含视频/PNG；它随场景复杂度、运动比例和帧数变化。
+所有新回合统一使用 schema_version=2 / array_archive_version=3，与位宽和生成来源无关。每个 RGB 编码包自身保存位宽和还原公式，因此旧文件不会被新默认值重新解释。完整关闭后从 partial 原子发布，已有包拒绝覆盖。manifest.numeric_export 保存实际设置、路径、原始数组字节数、完整文件大小及倍率；新包大小还包括内嵌模型资产。倍率参考原始数值数组，不包含视频/PNG；它随场景复杂度、运动比例和帧数变化。
 
 ## 可视化和独立模态视频
 
@@ -110,7 +126,7 @@ with ArrayArchiveReader('output/compact/回合名/arrays.h5') as reader:
 
 光流由原始相邻记录帧的深度、逐几何姿态和逐相机标定做刚性表面投影计算，包含平移、旋转和相机运动；不使用 RGB 运动估计。解码数值为 float32 H×W×2，通道是向右 du、向下 dv，单位为像素/原始记录帧间隔；抽帧 `0,30,60` 时仍计算 `0→1、30→31、60→61`。flow_valid 表示几何位移可计算；遮挡/出画的点仍可有位移，flow_visible 单独标明下一帧是否可见（几何 ID 和深度一致性的栅格近似）。末帧没有下一帧，位移为 NaN、两个掩码均为 False，不伪装成零运动。几何尺寸改变或不受支持的非刚性表面也不产生有效对应。帧配对与实际 `dt_s` 写入清单和逐帧元数据。NPY 模式沿用对应的 flow.npy / flow_valid.npy / flow_visible.npy 文件。
 
-光流显示规则整段固定：色相表示方向，右移为红色，饱和度随位移增大，静止为白色，无效为黑色；`export.flow_display.max_displacement_px` 是颜色饱和的固定像素位移，默认 12，可调低以突出小运动。`export.instance_view` 的 flow/instance/both 决定默认显示选择；两项均按当前默认值或显式覆盖读取。光流生成会复用已有深度，但旧模态缓存没有几何 ID，新增光流需要补充该渲染和投影；恢复实例模式时，原模态有效缓存仍可零重建复用。原始 HDF5、实例标签和缓存格式不变，光流在导出阶段派生；当前 `reconstruct`/采集模态开关未新增 flow。
+光流显示规则整段固定：色相表示方向，右移为红色，饱和度随位移增大，静止为白色，无效为黑色；`export.flow_display.max_displacement_px` 是颜色饱和的固定像素位移，默认 12，可调低以突出小运动。`export.instance_view` 的 flow/instance/both 决定默认显示选择；两项均按当前默认值或显式覆盖读取。已有光流和匹配缓存直接复用；缺失时从精确帧状态渲染未量化的几何深度，避免拿已量化深度重新计算光流。`modalities.flow.enabled/every` 控制在线保存，reconstruct 和 export 支持 flow。在线前向光流在下一输出帧到达时补齐前一帧，末帧保存全无效结果。
 
 语义与实例共用固定 ID→RGB 规则：背景 0 为黑色，其余先令 `h=(id×0.618033988749895) mod 1`，再将 `HSV(h,0.75,0.95)` 转为 RGB 并四舍五入到 uint8。颜色与随机化后的物体外观无关。实例 ID 默认为桌面 1、全部挡板 2、目标 3、T 4、推块 5，之后按创建顺序给球体 6–11、杂物方块 12–17；回合内稳定，但同类杂物编号和外观没有跨回合固定关系，不能把确定的 ID 色表等同于从单张 RGB 可预测的物体身份。旧数据的实例表以其保存值为准。
 
@@ -179,6 +195,7 @@ randomization:
 modalities:
   rgb: {enabled: false}
   depth: {enabled: true, every: 2}
+  flow: {enabled: true, every: 1}
   seg: {enabled: true, every: 1, semantic: true, instance: true}
   cube_force: {resolution: [64, 64]}
   table_force: {resolution: [256, 256]}
@@ -209,7 +226,7 @@ modalities:
 
 `reconstruct` 默认生成原回合同目录下的 `原文件名.derived-参数哈希.h5`，之后 `export 原回合 --preview-only` 会自动复用其中匹配的帧和模态。重复同参数重建会直接返回已完成结果。只重建部分帧时，其余帧仍需计算。改变原文件、相机或力参数会使对应缓存失效。
 
-若重建时指定了自定义输出位置，使用 `export 原回合 --derived 自定义派生文件.h5 --preview-only` 显式复用。输入仍是原始回合，不要把派生文件作为原回合传入。`export` 保持原始数据只读，不自动向原回合写入模态。
+若重建时指定了自定义输出位置，使用 `export 原回合 --derived 自定义派生文件.h5 --preview-only` 显式复用。新的统一格式补齐结果也可直接作为回合输入，旧版只含模态的派生缓存仍不能作为原始场景输入。export 和 reconstruct 保持源文件只读，不自动向源回合写入模态。抽帧结果保留源帧号及累计模型补丁，两种读取器均支持；若未保存相邻源帧且缺少对应光流，不会把跳帧位移冒充相邻帧光流。
 
 当前经典渲染器使用 OpenGL，不要求 CUDA；力场估计为 NumPy CPU 计算，视频编码使用 CPU libx264。仅需要预览时应使用 `--preview-only`，默认完整导出还会展开全部 NPY 和 PNG。实测瓶颈与前后对比见 [重建与导出性能](Doc/重建与导出性能.md)。
 

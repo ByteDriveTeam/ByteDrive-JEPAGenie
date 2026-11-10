@@ -101,7 +101,7 @@ def moving_episode(tmp_path):
         'storage':{'output':str(tmp_path)},
         'scene':{'clutter':{'enabled':False}},
         'cameras':{'overhead':{'width':96,'height':96}},
-        'modalities':{name:{'enabled':False} for name in ('rgb','depth','seg','cube_force','table_force')},
+        'modalities':{name:{'enabled':False} for name in ('rgb','depth','flow','seg','cube_force','table_force')},
     })
     spec = load_scene(cfg,np.random.default_rng(0))
     model = spec.compile()
@@ -124,7 +124,8 @@ def test_real_scene_flow_matches_analytic_projection_and_static_background(movin
         labels = resolver.resolve(0,{'seg_instance'})[0]['overhead/seg_instance']
         mask = (labels == 5) & arrays['overhead/flow_valid']
         assert mask.any()
-        depth = resolver.resolve(0,{'depth'})[0]['overhead/depth']
+        # 解析投影使用未经量化的几何深度，不用训练格式中的有损深度计算期望。
+        depth = resolver.geometry(0)['arrays']['overhead/depth']
         expected = np.asarray(pair['calibration']['overhead']['K'])[0,0]*0.01/depth[mask]
         np.testing.assert_allclose(arrays['overhead/flow'][mask,0],expected,rtol=1e-5,atol=1e-5)
         np.testing.assert_allclose(arrays['overhead/flow'][labels == 1],0,atol=1e-5)

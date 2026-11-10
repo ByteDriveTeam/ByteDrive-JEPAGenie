@@ -120,7 +120,7 @@ def test_success_is_event_by_default_but_can_still_end_task(tmp_path):
         'simulation':{'duration_s':0.1},
         'controller':{'mode':'random','success_distance':2.,'success_speed':1000.,'success_frames':1},
         'storage':{'output':str(tmp_path/'coverage')},
-        'modalities':{name:{'enabled':False} for name in ('rgb','depth','seg','cube_force','table_force')},
+        'modalities':{name:{'enabled':False} for name in ('rgb','depth','flow','seg','cube_force','table_force')},
     })
     coverage=collect(cfg,progress=None)[0]
     assert coverage['status'] == 'duration' and coverage['frames'] == 4

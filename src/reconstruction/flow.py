@@ -3,7 +3,7 @@
 模块: src/reconstruction/flow.py
 依赖: numpy, 标准库, FrameResolver 的公开 geometry 接口
 读取配置: cameras（通过解析器提供的逐帧标定）
-对外接口: FlowResolver, project_flow
+对外接口: FlowResolver, project_flow, geometry_flow
 说明: 位移单位为像素/记录帧间隔；不运行图像运动估计，不改写源回合。
 """
 
@@ -62,11 +62,23 @@ def project_flow(current, following, camera):
     return flow,valid,visible
 
 
+def geometry_flow(current,following):
+    """在线/离线共用相邻原始帧配对、方向、单位和掩码生成。"""
+    result={}
+    for camera in current['calibration']:
+        flow,valid,visible=project_flow(current,following,camera)
+        result.update({camera+'/flow':flow,camera+'/flow_valid':valid,camera+'/flow_visible':visible})
+    return result,{'from_index':current['index'],'to_index':following['index'] if following else None,
+                   'dt_s':following['time']-current['time'] if following else None,
+                   'calibration':current['calibration']}
+
+
 class FlowResolver:
     """复用两个相邻几何快照；抽帧导出仍计算原始 i→i+1，而非跳帧位移。"""
     def __init__(self, resolver):
         self.resolver = resolver
         self.frames = OrderedDict()
+        self.sources={}
 
     def _frame(self, index):
         if index not in self.frames:
@@ -80,12 +92,34 @@ class FlowResolver:
         """返回逐相机 flow/flow_valid/flow_visible，以及帧配对、时间与标定。"""
         if index < 0:
             index += self.resolver.reader.length
+        reader=self.resolver.reader
+        recorded={};names=[];pair=None;origins={};calibration=None
+        for camera in self.resolver.cfg['cameras']:
+            names.extend(camera+'/'+suffix for suffix in ('flow','flow_valid','flow_visible'))
+        for name in names:
+            value=reader.modality(index,name) if self.resolver.camera_compatible else None
+            if value is None:
+                cached=self.resolver.cache.read(index,name)
+                if cached is None:
+                    break
+                value,metadata=cached
+                pair=metadata.get('flow_pair') or pair
+                calibration=metadata['calibration']
+                origins[name]='cached'
+            else:
+                origins[name]='recorded'
+            recorded[name]=value
+        if len(recorded) == len(names):
+            source=reader.source_indices[index]
+            if reader.compact and self.resolver.camera_compatible:
+                pair=reader.archive.metadata(source).get('flow_pair') or pair
+            if pair:
+                self.sources=origins
+                return recorded,{**pair,'calibration':calibration or reader.frame(index)['calibration']}
         current = self._frame(index)
         following = self._frame(index+1) if index+1 < self.resolver.reader.length else None
-        result = {}
-        for camera in current['calibration']:
-            flow,valid,visible = project_flow(current,following,camera)
-            result.update({camera+'/flow':flow,camera+'/flow_valid':valid,camera+'/flow_visible':visible})
-        return result, {'from_index':index, 'to_index':following['index'] if following else None,
-                        'dt_s':following['time']-current['time'] if following else None,
-                        'calibration':current['calibration']}
+        if following is not None and following['index'] != current['index']+1:
+            following=None
+        result,pair=geometry_flow(current,following)
+        self.sources={name:'geometry' for name in result}
+        return result,pair

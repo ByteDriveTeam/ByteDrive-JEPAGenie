@@ -10,6 +10,7 @@ import json
 from pathlib import Path
 
 import h5py
+from data import ArrayArchiveReader
 
 
 def source_identity(reader):
@@ -36,6 +37,8 @@ class DerivedCache:
     """只打开匹配同一源文件和参数的派生缓存；不自动创建或修改文件。"""
     def __init__(self, reader, cfg, paths=None):
         self.files = []
+        self.archives = {}
+        self.source_indices=reader.source_indices
         self._last_key = None
         self._last_metadata = None
         explicit = paths is not None
@@ -45,11 +48,17 @@ class DerivedCache:
             for path in paths:
                 file = h5py.File(Path(path), 'r')
                 try:
-                    compatible = matches_source(file, reader) and _render_parameters(json.loads(file.attrs['parameters'])['config']) == _render_parameters(cfg)
+                    parameters=json.loads(file.attrs['parameters'])['config']
+                    compatible = matches_source(file, reader) and _render_parameters(parameters) == _render_parameters(cfg)
+                    if compatible and file.attrs.get('array_archive_version') == 3:
+                        from config import load_export_config
+                        compatible=json.loads(file.attrs['settings']) == load_export_config(cfg)['storage']['numeric_export']
                 except (KeyError, ValueError, TypeError):
                     compatible = False
                 if compatible:
                     self.files.append(file)
+                    if file.attrs.get('array_archive_version') == 3:
+                        self.archives[file.filename]=ArrayArchiveReader(file.filename)
                 else:
                     file.close()
                     if explicit:
@@ -60,8 +69,16 @@ class DerivedCache:
 
     def read(self, index, name):
         """返回 (array, metadata) 或 None；同一帧的标定/诊断只解析一次。"""
+        index=self.source_indices[index]
         group_path = f'frames/{index:08d}'
         for file in self.files:
+            archive=self.archives.get(file.filename)
+            if archive is not None:
+                if index not in archive.indices or f'{group_path}/arrays/{name}' not in file:
+                    continue
+                metadata=archive.metadata(index)
+                return archive.array(index,name),{'calibration':metadata['calibration'],'diagnostics':metadata['force_diagnostics'],
+                                                 'flow_pair':metadata.get('flow_pair')}
             path = group_path+'/'+name
             if path not in file:
                 continue
@@ -74,6 +91,9 @@ class DerivedCache:
         return None
 
     def close(self):
+        for archive in self.archives.values():
+            archive.close()
+        self.archives.clear()
         for file in self.files:
             file.close()
         self.files.clear()

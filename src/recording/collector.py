@@ -37,12 +37,13 @@ class RecordSession:
             layout.append({'name':name,'bit':bit,'offset':offset,'size':size})
             offset+=size
         import json
-        self.writer.file.attrs.update(state_spec=int(mujoco.mjtState.mjSTATE_INTEGRATION),
+        self.writer.set_attributes(state_spec=int(mujoco.mjtState.mjSTATE_INTEGRATION),
                                       state_layout=json.dumps(layout),nq=model.nq,nv=model.nv)
         self.tracker=ModelTracker(model)
         self.cameras=CameraSuite(model,cfg['cameras'],spec.entities)
         self.force=ForceEstimator(model,spec.surfaces,cfg['force'],spec.sampler_plugin)
         self.timings={'snapshot_s':0.,'force_s':0.,'render_s':0.,'write_s':0.}
+        self._flow_pending=None
         self.closed=False
 
     def record(self,data,action,terminal=False,event=None):
@@ -68,25 +69,46 @@ class RecordSession:
         t=time.perf_counter()
         if enabled & {'rgb','depth','seg','seg_semantic','seg_instance'}:
             arrays.update(self.cameras.render(obs,enabled))
+        geometry=None
+        if 'flow' in enabled or self._flow_pending is not None:
+            from src.reconstruction import geometry_flow
+            geometry=self.cameras.geometry(obs,arrays,index=index,time=frame['time'])
+            if self._flow_pending is not None:
+                previous=self._flow_pending
+                values,pair=geometry_flow(previous,geometry)
+                self.writer.add_modalities(previous['index'],values,{key:value for key,value in pair.items() if key != 'calibration'})
+                self._flow_pending=None
         calibration=self.cameras.calibration(obs)
         self.timings['render_s']+=time.perf_counter()-t
         t=time.perf_counter()
-        self.writer.append(frame,arrays,self.tracker.changes(self.model),diagnostics,calibration,event or {})
+        baselines=self.cameras.depth_baselines(obs,self.writer.archive.settings['baseline_classes']) if 'depth' in enabled else None
+        self.writer.append(frame,arrays,self.tracker.changes(self.model),diagnostics,calibration,event or {},baselines)
+        if 'flow' in enabled:
+            self._flow_pending=geometry
         self.timings['write_s']+=time.perf_counter()-t
         return frame,obs
 
     def finish(self,status,metrics=None):
         """结束回合并发布 HDF5；调用后禁止继续 record。"""
-        self.writer.finish(status,{**(metrics or {}),'timings':self.timings})
-        self.cameras.close(); self.closed=True
+        try:
+            if self._flow_pending is not None:
+                from src.reconstruction import geometry_flow
+                values,pair=geometry_flow(self._flow_pending,None)
+                self.writer.add_modalities(self._flow_pending['index'],values,{key:value for key,value in pair.items() if key != 'calibration'})
+                self._flow_pending=None
+            self.writer.finish(status,{**(metrics or {}),'timings':self.timings})
+        finally:
+            self.cameras.close(); self.closed=True
 
     def __enter__(self):
         return self
 
     def __exit__(self,kind,value,trace):
         if not self.closed:
-            self.writer.abort(value or '会话未显式 finish')
-            self.cameras.close()
+            try:
+                self.writer.abort(value or '会话未显式 finish')
+            finally:
+                self.cameras.close();self.closed=True
 
 
 def collect(cfg,progress=print):

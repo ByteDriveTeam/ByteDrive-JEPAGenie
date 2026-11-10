@@ -176,3 +176,21 @@ def decode_array(packet, baseline_loader=None):
         finite=np.unpackbits(np.frombuffer(parts['finite'],np.uint8),count=count).reshape(shape).astype(bool)
         result[~finite]=np.nan
     return result
+
+
+def canonical_array(name,array,settings):
+    """将重建值规范到保存精度，使缺失后补齐与已存模态读取结果一致。"""
+    if name.endswith('/rgb'):
+        bits=settings.get('rgb_bits',8)
+        if bits < 8:
+            levels=(1 << bits)-1
+            return np.rint(np.rint(array.astype(np.float64)*levels/255)*255/levels).astype(np.uint8)
+    elif name.endswith('/depth') or name.endswith('/flow'):
+        step=settings['depth_step_m'] if name.endswith('/depth') else settings['flow_step_px']
+        result=quantize(array,step)
+        if result is not None:
+            values,finite=result
+            restored=(values.astype(np.float64)*step).astype(array.dtype)
+            restored[~finite]=np.nan
+            return restored
+    return array

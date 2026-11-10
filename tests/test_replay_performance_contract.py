@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 
 from config import load_config
-from data import EpisodeReader
+from data import EpisodeReader,ArrayArchiveReader
 from src.physics import advance, restore
 from src.recording import collect, RecordSession
 from src.reconstruction import FrameResolver, reconstruct
@@ -24,7 +24,7 @@ def _metadata_config(tmp_path):
         'simulation': {'duration_s': 0.2, 'frame_hz': 30},
         'controller': {'mode': 'random'}, 'storage': {'output': str(tmp_path)},
         'cameras': {'overhead': {'width': 48, 'height': 48}},
-        'modalities': {name: {'enabled': False} for name in ('rgb', 'depth', 'seg', 'cube_force', 'table_force')},
+        'modalities': {name: {'enabled': False} for name in ('rgb', 'depth', 'flow', 'seg', 'cube_force', 'table_force')},
     })
 
 
@@ -68,12 +68,12 @@ def test_reconstruction_cache_avoids_recomputation_and_is_idempotent(tmp_path, m
 
     monkeypatch.setattr(CameraSuite, 'render', forbidden)
     monkeypatch.setattr(ForceEstimator, 'estimate', forbidden)
-    with EpisodeReader(path) as reader, FrameResolver(reader) as resolver, h5py.File(derived) as file:
+    with EpisodeReader(path) as reader, FrameResolver(reader) as resolver, ArrayArchiveReader(derived) as file:
         arrays, sources, _ = resolver.resolve(1)
         assert set(sources.values()) == {'cached'}
         assert resolver.cameras.renderers == {}
         for name, value in arrays.items():
-            np.testing.assert_array_equal(value, file['frames/00000001/'+name][:])
+            np.testing.assert_array_equal(value, file.array(1,name))
     # 这里验证已缓存原模态零重建；新增光流需要尚未缓存的几何 ID，单独验收。
     exported = export_episode(path, tmp_path/'export', indices=[0], video=False, instance_view='instance',array_format='npy')
     assert (exported/'00000000/overhead_rgb.npy').is_file()
@@ -118,8 +118,8 @@ def test_explicit_derived_path_and_clear_reader_error(tmp_path):
     with EpisodeReader(path) as reader, FrameResolver(reader, derived_paths=[custom]) as resolver:
         _, sources, _ = resolver.resolve(0, {'table_force'})
         assert set(sources.values()) == {'cached'}
-    with pytest.raises(ValueError, match='输入是派生'):
-        EpisodeReader(custom)
+    with EpisodeReader(custom) as reader:
+        assert reader.length == 1 and reader.modality(0,'force/table') is not None
 
 
 def test_model_and_data_reuse_reset_inertial_constants_on_backward_seek(tmp_path, monkeypatch):

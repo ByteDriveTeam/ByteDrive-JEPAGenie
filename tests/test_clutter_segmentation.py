@@ -73,7 +73,7 @@ def test_segmentation_can_be_recorded_and_rebuilt_independently(tmp_path, semant
         'storage': {'output': str(tmp_path)},
         'cameras': {'overhead': {'width': 96, 'height': 96}},
         'modalities': {
-            'rgb': {'enabled': False}, 'depth': {'enabled': False},
+            'rgb': {'enabled': False}, 'depth': {'enabled': False}, 'flow': {'enabled': False},
             'cube_force': {'enabled': False}, 'table_force': {'enabled': False},
             'seg': {'semantic': semantic_enabled, 'instance': instance_enabled},
         },

@@ -97,7 +97,7 @@ def test_separate_videos_keep_native_odd_dimensions_channels_and_cache(tmp_path)
         'simulation':{'duration_s':0.1,'frame_hz':10},
         'controller':{'mode':'random'}, 'storage':{'output':str(tmp_path/'data')},
         'cameras':{'overhead':{'width':65,'height':49}},
-        'modalities':{name:{'enabled':False} for name in ('rgb','depth','seg','cube_force','table_force')},
+        'modalities':{name:{'enabled':False} for name in ('rgb','depth','flow','seg','cube_force','table_force')},
     })
     source = collect(cfg,progress=None)[0]['path']
     reconstruct(source)
@@ -132,7 +132,7 @@ def test_separate_force_videos_include_all_three_components(tmp_path):
     cfg = load_config(overrides={
         'simulation':{'duration_s':0.1,'frame_hz':10}, 'controller':{'mode':'random'},
         'storage':{'output':str(tmp_path/'data')},
-        'modalities':{name:{'enabled':False} for name in ('rgb','depth','seg','cube_force','table_force')},
+        'modalities':{name:{'enabled':False} for name in ('rgb','depth','flow','seg','cube_force','table_force')},
     })
     source = collect(cfg,progress=None)[0]['path']
     output = export_episode(source,tmp_path/'forces',video_mode='separate',save_arrays=False,modalities=['table_force'])
@@ -193,7 +193,7 @@ def test_editing_current_palette_changes_export_without_changing_record(tmp_path
         'storage':{'output':str(tmp_path/'data')},
         'cameras':{'overhead':{'width':48,'height':48}},
         'export':{'depth_display':{'palette':'gray'}},
-        'modalities':{name:{'enabled':False} for name in ('rgb','depth','seg','cube_force','table_force')},
+        'modalities':{name:{'enabled':False} for name in ('rgb','depth','flow','seg','cube_force','table_force')},
     })
     source = collect(cfg,progress=None)[0]['path']
     reconstruct(source)

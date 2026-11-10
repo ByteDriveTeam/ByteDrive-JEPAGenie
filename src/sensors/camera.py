@@ -80,6 +80,17 @@ class CameraSuite:
             result[name+'/depth']=depth
         return result
 
+    def geometry(self,data,arrays=None,index=None,time=None):
+        """在线/离线光流共用未量化几何快照，避免用有损深度二次派生。"""
+        values=dict(arrays or {})
+        needed={'seg_geom'}
+        if any(name+'/depth' not in values or name+'/depth_valid' not in values for name in self.cameras):
+            needed.add('depth')
+        values.update(self.render(data,needed))
+        return {'arrays':values,'calibration':self.calibration(data),'positions':data.geom_xpos.copy(),
+                'rotations':data.geom_xmat.reshape(-1,3,3).copy(),'sizes':self.model.geom_size.copy(),
+                'index':index,'time':float(data.time) if time is None else time}
+
     def render(self,data,names):
         """生成相机模态；seg_geom 仅供几何光流使用，-1 表示无几何。"""
         result = {}

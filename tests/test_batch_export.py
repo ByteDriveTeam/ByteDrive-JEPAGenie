@@ -33,7 +33,7 @@ def dataset(tmp_path_factory):
             'storage': {'output':str(root/group)}, 'controller': {'mode':'random'},
             'cameras': {'overhead': {'width':width, 'height':height}},
             'export': {'depth_display': {'palette':'spectrum'}},
-            'modalities': {name:{'enabled':False} for name in ('rgb','depth','seg','cube_force','table_force')},
+            'modalities': {name:{'enabled':False} for name in ('rgb','depth','flow','seg','cube_force','table_force')},
         })
         source = Path(collect(cfg, progress=None)[0]['path'])
         target = source.with_name('trial'+suffix)
@@ -92,6 +92,8 @@ def test_batch_continues_after_corrupt_file_and_missing_assets(dataset, tmp_path
     shutil.copytree(dataset, source)
     (source/'000broken.h5').write_bytes(b'broken HDF5')
     shutil.copyfile(source/'a/trial.h5', source/'missing-assets.h5')
+    with h5py.File(source/'missing-assets.h5','r+') as file:
+        del file['assets']
     report = export_dataset(source, tmp_path/'output', indices=(i for i in [0]),
                             video=False, modalities=(name for name in ['depth']), progress=None,array_format='npy')
     assert not report['completed'] and report['failed'] == 2 and report['exported'] == 2

@@ -29,13 +29,14 @@
 - `src/recording/__init__.py` — 导出完整采集流程和外部记录会话。
 - `src/recording/collector.py` — 协调持续采集、目标切换与事件记录、控制和资源释放。
 - `src/reconstruction/__init__.py` — 导出统一帧解析、派生数据及几何光流接口。
-- `src/reconstruction/resolver.py` — 复用已存模态，提供独立几何快照及深度基准。
+- `src/reconstruction/resolver.py` — 复用已存模态，提供几何快照、基准及带累计补丁的同格式补齐回合。
 - `src/reconstruction/flow.py` — 按逐几何姿态和相机标定计算相邻原始记录帧的前向光流。
 - `src/reconstruction/cache.py` — 校验源文件和参数，复用完整的独立派生重建缓存。
 - `data/__init__.py` — 导出回合读写、资产存储和紧凑数值包读写接口。
-- `data/storage.py` — 提供 HDF5 分块压缩、帧提交、资产包及读取器。
+- `data/storage.py` — 在线采集适配统一紧凑回合格式，并兼容旧版读取和场景资产。
+- `data/hdf5_io.py` — 将完整内存 HDF5 镜像单次写为新磁盘文件并拒绝覆盖。
 - `data/array_codec.py` — 编码离散 RGB、量化深度基准残差、稀疏光流和无损数值数组。
-- `data/array_archive.py` — 自包含存储紧凑数值导出、共享基准及按源帧号读取。
+- `data/array_archive.py` — 在线/离线统一紧凑回合编解码、内嵌资产与缓冲/流式写入。
 - `data/checks/__init__.py` — 导出输出帧数据契约检查。
 - `data/checks/frame_checks.py` — 检查物理数组的维度、精度和有限性。
 - `vis/__init__.py` — 导出单回合与数据集批量可视化接口。
@@ -55,6 +56,8 @@
 - `tests/test_optical_flow.py` — 验证解析光流、相机运动与可见性、默认替换、标签保留和着色契约。
 - `tests/test_scene_coverage.py` — 验证全桌面可放区域、交互布局、持续动作及动态目标精确重建。
 - `tests/test_array_archive.py` — 验证数值误差、RGB 离散量化、基准复用、物理无损及新旧格式兼容。
+- `tests/test_episode_buffering.py` — 验证整回合内存缓冲、单次镜像写盘、流式一致性及数组所有权。
+- `tests/test_unified_episode.py` — 验证在线/离线编码一致、独立资产、稀疏帧号、旧版迁移和相机/精度覆盖。
 - `tools/check_index.py` — 检查文件索引的完整性、失效项与重复项。
 - `Doc/开发规范.md` — 规定项目开发、数据契约、测试和交付要求。
 - `Doc/Index.md` — 完整登记全部功能文件与交付文档的职责。
