@@ -2,11 +2,12 @@
 
 模块: src/reconstruction/resolver.py
 依赖: data, src.physics, src.scene, src.sensors, h5py, numpy, 标准库
-读取配置: cameras, force, modalities, storage.numeric_export
+读取配置: cameras, force, modalities, storage.numeric_export, storage.encoding_workers
 对外接口: FrameResolver, reconstruct
 """
 
 from copy import deepcopy
+from collections import OrderedDict
 import hashlib
 import json
 from pathlib import Path
@@ -26,7 +27,9 @@ class FrameResolver:
         self.reader=reader
         self.cfg=deepcopy(cfg or reader.cfg)
         from config import load_export_config
-        self.numeric=load_export_config(self.cfg)['storage']['numeric_export']
+        effective=load_export_config(self.cfg)
+        self.numeric=effective['storage']['numeric_export']
+        self.encoding_workers=effective['storage']['encoding_workers']
         self.model=reader.model()
         self._base_fields = {name: getattr(self.model, name).copy() for name in MODEL_FIELDS}
         self._data = mujoco.MjData(self.model)
@@ -53,6 +56,7 @@ class FrameResolver:
         self.last_frame = None
         self._flow_resolver=None
         self.flow_pair=None
+        self._geometry_frames=OrderedDict()
 
     def resolve(self,index,names=None):
         """返回数组、逐数组来源、力诊断；names 默认请求全部相机和力模态。"""
@@ -107,8 +111,19 @@ class FrameResolver:
             data=self._restore_frame(frame)
             self.calibration=self.cameras.calibration(data)
             if missing_camera:
-                generated=self.cameras.render(data,missing_camera)
+                render_names=missing_camera.copy()
+                if 'flow' in wanted:
+                    render_names.update(('depth','seg_geom'))
+                cached_geometry=self._geometry_frames.get(index)
+                raw=cached_geometry['arrays'] if cached_geometry else None
+                generated=self.cameras.render(data,render_names,geometry=raw)
+                if 'flow' in wanted and cached_geometry is None:
+                    self._remember_geometry(index,self.cameras.geometry(data,generated,
+                        index=frame.get('source_index',index),time=frame['time']))
                 for name,value in generated.items():
+                    suffix=name.rsplit('/',1)[-1]
+                    if suffix == 'seg_geom' or (suffix.startswith('depth') and 'depth' not in missing_camera):
+                        continue
                     if name not in arrays:
                         if self.reader.compact:
                             value=canonical_array(name,value,self.numeric)
@@ -155,9 +170,22 @@ class FrameResolver:
 
     def geometry(self, index):
         """返回深度、几何 ID、几何姿态与相机标定的独立快照，供光流投影。"""
+        if index < 0:
+            index+=self.reader.length
+        if index in self._geometry_frames:
+            self._geometry_frames.move_to_end(index)
+            return self._geometry_frames[index]
         frame=self.reader.frame(index)
         data=self._restore_frame(frame)
-        return self.cameras.geometry(data,index=frame.get('source_index',frame['index']),time=float(frame['time']))
+        result=self.cameras.geometry(data,index=frame.get('source_index',frame['index']),time=float(frame['time']))
+        self._remember_geometry(index,result)
+        return result
+
+    def _remember_geometry(self,index,geometry):
+        self._geometry_frames[index]=geometry
+        self._geometry_frames.move_to_end(index)
+        while len(self._geometry_frames)>2:
+            self._geometry_frames.popitem(last=False)
 
     def depth_baselines(self,index,class_names):
         """在原帧或显式相机覆盖下生成桌面/挡板基准，不移动任何真实实体。"""
@@ -178,6 +206,10 @@ class FrameResolver:
     def close(self):
         self.cameras.close()
         self.cache.close()
+        self._geometry_frames.clear()
+        if self._flow_resolver is not None:
+            self._flow_resolver.frames.clear()
+            self._flow_resolver.projections.clear()
 
     def __enter__(self):
         return self
@@ -204,7 +236,7 @@ def reconstruct(path,output=None,cfg=None,names=None,indices=None):
         numeric=load_export_config(resolver.cfg)['storage']['numeric_export']
         context=reader.archive_context(resolver.cfg)
         context['attributes'].update(parameters=signature,**source_identity(reader))
-        with ArrayArchiveWriter(target,numeric,**context) as out:
+        with ArrayArchiveWriter(target,numeric,**context,encoding_workers=resolver.encoding_workers) as out:
             selected=range(reader.length) if indices is None else indices
             for index in selected:
                 arrays,sources,diag=resolver.resolve(index,names)

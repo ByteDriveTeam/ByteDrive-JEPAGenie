@@ -177,6 +177,10 @@ def test_saved_numeric_settings_and_legacy_defaults():
     assert result['storage']['numeric_export'] == load_config()['storage']['numeric_export']
     assert {key:value for key,value in result['storage'].items() if key != 'numeric_export'} == old['storage']
     assert 'numeric_export' not in old['storage']
+    del old['storage']['encoding_workers']
+    assert load_export_config(old)['storage']['encoding_workers'] == cfg['storage']['encoding_workers']
+    assert load_export_config(old,{'storage':{'encoding_workers':2}})['storage']['encoding_workers'] == 2
+    assert 'encoding_workers' not in old['storage']
     for override in ({'depth_step_m':0},{'flow_step_px':-1},{'format':'unknown'}):
         with pytest.raises(ValueError):
             load_config(overrides={'storage':{'numeric_export':override}})

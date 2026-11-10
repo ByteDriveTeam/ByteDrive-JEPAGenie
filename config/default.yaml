@@ -129,6 +129,7 @@ force:
 storage:
   output: output/datasets
   write_mode: episode  # episode: 整回合内存累积后压缩写盘；stream: 逐帧追加
+  encoding_workers: 4  # episode 收尾并行编码数组；HDF5 仍由主线程顺序写入，1 为串行
   compression: gzip  # 保留旧版配置契约；统一编码使用下面 numeric_export.compression_level
   compression_level: 4  # 旧版 HDF5 压缩参数
   flush_every: 32  # 仅 stream 模式生效

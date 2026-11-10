@@ -107,3 +107,61 @@ def test_stream_remains_available_and_invalid_mode_rejected(tmp_path):
     writer.abort('empty')
     with pytest.raises(ValueError,match='write_mode'):
         load_config(overrides={'storage':{'write_mode':'bad'}})
+
+
+def test_parallel_encoding_keeps_identical_packets_and_hdf5_calls_on_main_thread(tmp_path,monkeypatch):
+    import threading
+    import h5py
+    import data.array_archive as archive
+    import time
+    settings=load_config()['storage']['numeric_export']
+    rng=np.random.default_rng(42)
+    arrays={'top/rgb':rng.integers(0,256,(64,64,3),dtype=np.uint8),
+            'top/depth':rng.uniform(.5,1.5,(64,64)).astype(np.float32),
+            'top/flow':rng.normal(size=(64,64,2)).astype(np.float32)}
+    original=archive.encode_array;threads=set();main=threading.get_ident()
+
+    def encode(*args,**kwargs):
+        threads.add(threading.get_ident())
+        time.sleep(.002)  # 确保测试确实覆盖多个任务重叠，而非线程池退化为串行。
+        return original(*args,**kwargs)
+
+    create=h5py.Group.create_dataset
+    def create_dataset(self,*args,**kwargs):
+        assert threading.get_ident() == main
+        return create(self,*args,**kwargs)
+
+    monkeypatch.setattr(archive,'encode_array',encode)
+    monkeypatch.setattr(h5py.Group,'create_dataset',create_dataset)
+    for workers in (1,4):
+        with ArrayArchiveWriter(tmp_path/f'{workers}.h5',settings,encoding_workers=workers) as writer:
+            for index in range(2):
+                writer.write(index,arrays,{'state':np.arange(10,dtype=np.float64)},{})
+    assert main in threads and len(threads)>2
+    with h5py.File(tmp_path/'1.h5','r') as first,h5py.File(tmp_path/'4.h5','r') as second:
+        for index in range(2):
+            for name in arrays:
+                key=f'frames/{index:08d}/arrays/{name}'
+                np.testing.assert_array_equal(first[key][:],second[key][:])
+    for value in (0,-1,True,1.5):
+        with pytest.raises(ValueError,match='encoding_workers'):
+            load_config(overrides={'storage':{'encoding_workers':value}})
+
+
+def test_parallel_encoder_failure_releases_workers_without_publishing(tmp_path,monkeypatch):
+    import threading
+    import data.array_archive as archive
+    original=archive.encode_array
+
+    def encode(array,*args,**kwargs):
+        if array.size == 7:
+            raise RuntimeError('test encoding failure')
+        return original(array,*args,**kwargs)
+
+    monkeypatch.setattr(archive,'encode_array',encode)
+    path=tmp_path/'failed.h5'
+    with pytest.raises(RuntimeError,match='test encoding failure'):
+        with ArrayArchiveWriter(path,load_config()['storage']['numeric_export'],encoding_workers=4) as writer:
+            writer.write(0,{'force/a':np.zeros(8),'force/b':np.zeros(7)},{},{})
+    assert writer.closed and not writer.file.id.valid and not path.exists()
+    assert not any(thread.name.startswith('array-encode') for thread in threading.enumerate())

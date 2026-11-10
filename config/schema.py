@@ -114,6 +114,8 @@ def validate_config(cfg: dict) -> None:
         raise ValueError('storage.compression: 必须为 gzip/lzf/null')
     if 'write_mode' in cfg['storage'] and cfg['storage']['write_mode'] not in ('episode','stream'):
         raise ValueError('storage.write_mode: 必须为 episode/stream')
+    if 'encoding_workers' in cfg['storage'] and (type(cfg['storage']['encoding_workers']) is not int or cfg['storage']['encoding_workers'] < 1):
+        raise ValueError('storage.encoding_workers: 必须为正整数')
     if not isinstance(cfg['storage']['compression_level'], int) or not 0 <= cfg['storage']['compression_level'] <= 9:
         raise ValueError('storage.compression_level: 必须在 0..9')
     for key in ('flush_every',):

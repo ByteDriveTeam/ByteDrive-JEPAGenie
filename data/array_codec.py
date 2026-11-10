@@ -3,15 +3,27 @@
 模块: data/array_codec.py
 依赖: numpy, zlib, json, struct
 读取配置: 参数中的量化步长和压缩等级
-对外接口: encode_array, decode_array, quantize
+对外接口: encode_array, decode_array, quantize, canonical_array
 说明: 编码版本独立于原回合格式；量化越界回退无损，NaN 掩码独立保留。
 """
 
 import json
 import struct
 import zlib
+from functools import lru_cache
 
 import numpy as np
+
+
+@lru_cache(maxsize=8)
+def _rgb_tables(bits):
+    """8-bit 输入域有限，查表严格沿用原浮点舍入公式。"""
+    values=np.arange(256,dtype=np.float64)
+    levels=(1 << bits)-1
+    codes=np.rint(values*levels/255).astype(np.uint8)
+    restored=np.rint(values*255/levels).clip(0,255).astype(np.uint8)
+    codes.flags.writeable=False;restored.flags.writeable=False
+    return codes,restored
 
 
 def quantize(array, step):
@@ -82,7 +94,7 @@ def encode_array(array, step=None, baseline=None, baseline_id=None, level=6,rgb_
             raise ValueError('RGB 位宽量化不能与深度/光流量化叠加')
         if rgb_bits < 8:
             levels=(1 << rgb_bits)-1
-            codes=np.rint(values.astype(np.float64)*levels/255).astype(np.uint8)
+            codes=_rgb_tables(rgb_bits)[0][values]
             return _pack({**header,'version':2,'mode':'rgb_uniform','rgb_bits':rgb_bits,
                           'quantization':'round(x * ((1 << bits) - 1) / 255)',
                           'reconstruction':'round(code * 255 / ((1 << bits) - 1))'},
@@ -150,7 +162,7 @@ def decode_array(packet, baseline_loader=None):
         levels=(1 << bits)-1
         if codes.max(initial=0) > levels:
             raise ValueError('RGB 量化码超出保存的位宽')
-        return np.rint(codes.astype(np.float64)*255/levels).astype(np.uint8)
+        return _rgb_tables(bits)[1][codes]
     integer_dtype=np.dtype(header['integer_dtype'])
     if mode == 'dense':
         quantized=_unshuffle(parts['values'],integer_dtype,shape).astype(np.int64)
@@ -184,7 +196,8 @@ def canonical_array(name,array,settings):
         bits=settings.get('rgb_bits',8)
         if bits < 8:
             levels=(1 << bits)-1
-            return np.rint(np.rint(array.astype(np.float64)*levels/255)*255/levels).astype(np.uint8)
+            codes,restored=_rgb_tables(bits)
+            return restored[codes[array]]
     elif name.endswith('/depth') or name.endswith('/flow'):
         step=settings['depth_step_m'] if name.endswith('/depth') else settings['flow_step_px']
         result=quantize(array,step)

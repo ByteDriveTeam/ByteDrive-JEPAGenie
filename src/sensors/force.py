@@ -20,6 +20,7 @@ class ForceEstimator:
         self.custom_sampler = load_factory(sampler_plugin) if sampler_plugin else None
         self.grids = {}
         self.coordinates = {}
+        self._world_grids = {}
         for surface in surfaces:
             h,w = surface.resolution
             u = ((np.arange(w)+.5)/w-.5)*surface.size[0]
@@ -120,8 +121,14 @@ class ForceEstimator:
         result,diagnostics = {},{}
         for surface in active:
             gid,rotation,normal = frames[surface.name]
-            points = self.grids[surface.name]@rotation.T+data.geom_xpos[gid]
-            u,v = rotation@surface.u,rotation@surface.v
+            key=(data.geom_xpos[gid].tobytes(),rotation.tobytes())
+            previous=self._world_grids.get(surface.name)
+            if previous is None or previous[0] != key:
+                points = self.grids[surface.name]@rotation.T+data.geom_xpos[gid]
+                u,v = rotation@surface.u,rotation@surface.v
+                self._world_grids[surface.name]=(key,points,u,v)
+            else:
+                _,points,u,v=previous
             basis = np.stack((-normal,u,v))  # 压缩为正的 Fn；切向采用 U/V。
             field = np.zeros((*surface.resolution,3),np.float64)
             target = np.zeros(3); fallback_count = 0
@@ -145,7 +152,7 @@ class ForceEstimator:
                         raise ValueError(f'{surface.name}: 接触点不在传感面覆盖区域')
                     fallback_count += 1
                 weights /= weights.sum()
-                field += weights[...,None]*values
+                self._add_weighted(field,weights,values)
                 target += values
             output = field.astype(np.float32)
             result[f'force/{surface.name}'] = output
@@ -154,3 +161,12 @@ class ForceEstimator:
                                           'fallback_pairs':fallback_count,
                                           'cell_area_m2':float(np.prod(surface.size)/np.prod(surface.resolution))}
         return result,diagnostics
+
+    @staticmethod
+    def _add_weighted(field,weights,values):
+        """仅叠加非零权重包围区域；归一化和每格加法顺序保持原样。"""
+        rows=np.flatnonzero(weights.any(axis=1))
+        columns=np.flatnonzero(weights.any(axis=0))
+        if len(rows) and len(columns):
+            region=(slice(rows[0],rows[-1]+1),slice(columns[0],columns[-1]+1))
+            field[region] += weights[region][...,None]*values

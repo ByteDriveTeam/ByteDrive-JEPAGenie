@@ -68,6 +68,38 @@ def test_flow_invalid_and_terminal_are_not_fabricated_zero_motion():
     assert np.isnan(flow[0,0]).all() and not valid[0,0]
 
 
+def test_projection_cache_preserves_values_and_invalidates_pose_camera_depth_and_geometry():
+    current=_plane()
+    for key in ('positions','rotations','sizes'):
+        current[key]=np.concatenate((current[key],current[key].copy()))
+    current['arrays']['top/seg_geom'][2:5,2:5]=1
+    cache={}
+    for step in range(11):
+        following=deepcopy(current)
+        following['positions'][1,0]+=.01
+        if step == 2:
+            following['arrays']['top/depth'][1:3,1:3]=.5  # 静态表面前方出现遮挡。
+        elif step == 3:
+            following['calibration']['top']['camera_to_world_t'][0]+=.03
+        elif step == 4:
+            following['sizes'][0,0]*=1.1
+        elif step == 5:
+            following['arrays']['top/seg_geom'][3:6,3:6]=1
+        elif step == 6:
+            following['positions'][0,0]+=.02
+        elif step == 7:
+            following['rotations'][0]=[[0,-1,0],[1,0,0],[0,0,1]]
+        elif step == 8:
+            following['arrays']['top/depth_valid'][0,:]=False
+        elif step == 9:
+            following['arrays']['top/depth_valid'][0,:]=True
+        expected=project_flow(current,following,'top')
+        actual=project_flow(current,following,'top',cache)
+        for first,second in zip(expected,actual):
+            np.testing.assert_array_equal(first,second)
+        current=following
+
+
 def test_flow_colors_have_fixed_direction_magnitude_and_invalid_rule():
     vectors = np.array([[[12,0],[0,-12],[-12,0],[0,12],[0,0],[np.nan,np.nan]]],np.float32)
     image = flow_image(vectors,12)

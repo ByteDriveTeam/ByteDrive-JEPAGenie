@@ -44,6 +44,7 @@ class RecordSession:
         self.force=ForceEstimator(model,spec.surfaces,cfg['force'],spec.sampler_plugin)
         self.timings={'snapshot_s':0.,'force_s':0.,'render_s':0.,'write_s':0.}
         self._flow_pending=None
+        self._flow_projections={}
         self.closed=False
 
     def record(self,data,action,terminal=False,event=None):
@@ -67,15 +68,20 @@ class RecordSession:
             arrays.update(values)
         self.timings['force_s']+=time.perf_counter()-t
         t=time.perf_counter()
-        if enabled & {'rgb','depth','seg','seg_semantic','seg_instance'}:
-            arrays.update(self.cameras.render(obs,enabled))
+        camera_names=enabled & {'rgb','depth','seg','seg_semantic','seg_instance'}
+        if 'flow' in enabled or self._flow_pending is not None:
+            camera_names.update(('depth','seg_geom'))
+        raw_camera=self.cameras.render(obs,camera_names) if camera_names else {}
+        arrays.update({name:value for name,value in raw_camera.items() if
+                       name.rsplit('/',1)[-1] != 'seg_geom' and
+                       (not name.rsplit('/',1)[-1].startswith('depth') or 'depth' in enabled)})
         geometry=None
         if 'flow' in enabled or self._flow_pending is not None:
             from src.reconstruction import geometry_flow
-            geometry=self.cameras.geometry(obs,arrays,index=index,time=frame['time'])
+            geometry=self.cameras.geometry(obs,raw_camera,index=index,time=frame['time'])
             if self._flow_pending is not None:
                 previous=self._flow_pending
-                values,pair=geometry_flow(previous,geometry)
+                values,pair=geometry_flow(previous,geometry,self._flow_projections)
                 self.writer.add_modalities(previous['index'],values,{key:value for key,value in pair.items() if key != 'calibration'})
                 self._flow_pending=None
         calibration=self.cameras.calibration(obs)
@@ -98,6 +104,7 @@ class RecordSession:
                 self._flow_pending=None
             self.writer.finish(status,{**(metrics or {}),'timings':self.timings})
         finally:
+            self._flow_pending=None;self._flow_projections.clear()
             self.cameras.close(); self.closed=True
 
     def __enter__(self):
@@ -108,6 +115,7 @@ class RecordSession:
             try:
                 self.writer.abort(value or '会话未显式 finish')
             finally:
+                self._flow_pending=None;self._flow_projections.clear()
                 self.cameras.close();self.closed=True
 
 

@@ -28,6 +28,31 @@ def _metadata_config(tmp_path):
     })
 
 
+def test_online_and_cold_reconstruction_render_each_camera_pass_once(tmp_path,monkeypatch):
+    cfg=_metadata_config(tmp_path/'online')
+    for setting in cfg['modalities'].values():
+        setting['enabled']=True
+    calls=[];original=mujoco.Renderer.render
+
+    def render(self,*args,**kwargs):
+        calls.append(1)
+        return original(self,*args,**kwargs)
+
+    monkeypatch.setattr(mujoco.Renderer,'render',render)
+    online=collect(cfg,progress=None)[0]['path']
+    with EpisodeReader(online) as reader:
+        frames=reader.length
+        assert all('seg_geom' not in name for name in reader.modality_names())
+    assert len(calls) == 3*frames+1  # RGB/Depth/Seg 各一次，加一张共享深度基准。
+    cfg['storage']['output']=str(tmp_path/'metadata')
+    for setting in cfg['modalities'].values():
+        setting['enabled']=False
+    source=collect(cfg,progress=None)[0]['path']
+    calls.clear()
+    reconstruct(source)
+    assert len(calls) == 3*frames+1
+
+
 @pytest.mark.parametrize('kind,size', [('box','0.065 0.035 0.025'), ('sphere','0.06'),
                                       ('capsule','0.035 0.06'), ('cylinder','0.06 0.035')])
 def test_cropped_force_matches_full_grid_for_rotated_primitives(kind, size):
@@ -49,6 +74,7 @@ def test_cropped_force_matches_full_grid_for_rotated_primitives(kind, size):
     cfg = load_config()['force']
     reference = ForceEstimator(model, [surface], cfg)
     reference._penetration_weights = lambda surface, data, other, points, u, v: np.maximum(-reference.signed_distance(data, other, points), 0)
+    reference._add_weighted = lambda field,weights,values: np.add(field,weights[...,None]*values,out=field)
     expected, expected_diag = reference.estimate(data, contacts, {'table_force'})
     actual, actual_diag = ForceEstimator(model, [surface], cfg).estimate(data, contacts, {'table_force'})
     np.testing.assert_array_equal(actual['force/table'], expected['force/table'])

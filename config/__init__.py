@@ -63,11 +63,13 @@ def load_export_config(recorded, overrides=None):
 
     export 下的布局、色带、显示范围、编码和播放设置与采集无关，
     不应被回合中旧的 export 快照覆盖。其他节保持保存值；旧记录缺失
-    的新增 numeric_export 节单独补默认，以支持新格式的显式覆盖。
+    的新增 numeric_export 节和 encoding_workers 单独补默认，支持显式覆盖。
     """
     result = deepcopy(recorded)
     current = load_config()
     result['export'] = current['export']
+    if 'encoding_workers' not in result['storage']:
+        result['storage']['encoding_workers']=current['storage']['encoding_workers']
     # 旧记录没有此独立导出格式；仅为新增字段补默认，不覆盖已保存的精度选择。
     if 'numeric_export' not in result['storage']:
         result['storage']['numeric_export'] = deepcopy(current['storage']['numeric_export'])

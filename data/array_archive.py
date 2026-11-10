@@ -2,12 +2,13 @@
 
 模块: data/array_archive.py
 依赖: h5py, numpy, config, data.array_codec, data.hdf5_io, 标准库
-读取配置: storage.numeric_export（写入时传入；读取使用文件内精度）
+读取配置: storage.numeric_export、write_mode、encoding_workers（写入时传入；读取使用文件内精度）
 对外接口: ArrayArchiveWriter, ArrayArchiveReader
 说明: 在线采集和离线合成共用数值包版本 3，读取兼容旧版本 1/2。
 """
 
 from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 import hashlib
 import json
@@ -24,7 +25,7 @@ from .hdf5_io import save_memory_hdf5
 
 class ArrayArchiveWriter:
     """在线/离线统一紧凑写入器；支持整回合缓冲和同格式流式写入。"""
-    def __init__(self,path,settings,description=None,attributes=None,asset_bundle=None,write_mode='episode',flush_every=None):
+    def __init__(self,path,settings,description=None,attributes=None,asset_bundle=None,write_mode='episode',flush_every=None,encoding_workers=None):
         self.path=project_path(path)
         self.partial=self.path.with_suffix('.partial.h5')
         self.settings=deepcopy(settings)
@@ -32,12 +33,16 @@ class ArrayArchiveWriter:
         self._pending=[]
         self._indices=set()
         self._raw_baselines={}
+        self._encoded_baselines={}
         self.closed=False
         self.file=None
         self.attributes=deepcopy(attributes or {})
         self.asset_bundle=asset_bundle
         self.write_mode=write_mode
         self.flush_every=flush_every
+        # 数值包接口不隐式读取配置；调用方不指定时无需创建线程池。
+        self.encoding_workers=encoding_workers
+        self._executor=None
         if self.path.exists() or self.partial.exists():
             raise FileExistsError(f'拒绝覆盖数值导出包: {self.path}')
         self.path.parent.mkdir(parents=True,exist_ok=True)
@@ -135,21 +140,37 @@ class ArrayArchiveWriter:
         """用共享编码器压缩一帧，写入已打开的同一 HDF5 文件。"""
         group=self.file.create_group(f'frames/{index:08d}')
         group.create_dataset('metadata',data=metadata_json,dtype=h5py.string_dtype('utf-8'))
+        jobs=[]
         for category,values in (('arrays',arrays),('physics',physics)):
             for name,array in values.items():
-                self._encode_dataset(group,category,name,array,baselines)
+                if self._executor is None:
+                    self._encode_dataset(group,category,name,array,baselines)
+                else:
+                    future=self._executor.submit(encode_array,array,*self._encoding_arguments(category,name,baselines))
+                    jobs.append((category+'/'+name,future))
+        for path,future in jobs:
+            group.create_dataset(path,data=np.frombuffer(future.result(),np.uint8))
 
     def _encode_dataset(self,group,category,name,array,baselines):
+        packet=encode_array(array,*self._encoding_arguments(category,name,baselines))
+        group.create_dataset(category+'/'+name,data=np.frombuffer(packet,np.uint8))
+
+    def _encoding_arguments(self,category,name,baselines):
+        """基准和 HDF5 操作仅在主线程准备，工作线程只处理独立数组。"""
         step=None;baseline=None;baseline_id=None
         if category == 'arrays' and name.endswith('/depth'):
             step=self.settings['depth_step_m']
             if baselines and name in baselines:
-                baseline_id,baseline=self._baseline(self._raw_baselines[baselines[name]])
+                key=baselines[name]
+                previous=self._encoded_baselines.get(name)
+                if previous is None or previous[0] != key:
+                    previous=(key,self._baseline(self._raw_baselines[key]))
+                    self._encoded_baselines[name]=previous
+                baseline_id,baseline=previous[1]
         elif category == 'arrays' and name.endswith('/flow'):
             step=self.settings['flow_step_px']
         bits=self.settings.get('rgb_bits',8) if category == 'arrays' and name.endswith('/rgb') else None
-        packet=encode_array(array,step,baseline,baseline_id,self.settings['compression_level'],rgb_bits=bits)
-        group.create_dataset(category+'/'+name,data=np.frombuffer(packet,np.uint8))
+        return step,baseline,baseline_id,self.settings['compression_level'],bits
 
     def __enter__(self):
         return self
@@ -159,6 +180,8 @@ class ArrayArchiveWriter:
         try:
             if self.file is None:
                 self._open_file()
+            if self.write_mode == 'episode' and self.encoding_workers is not None and self.encoding_workers > 1:
+                self._executor=ThreadPoolExecutor(max_workers=self.encoding_workers,thread_name_prefix='array-encode')
             for position,entry in enumerate(self._pending):
                 self._write_frame(*entry)
                 self._pending[position]=None
@@ -171,9 +194,12 @@ class ArrayArchiveWriter:
             else:
                 self.file.flush()
         finally:
+            if self._executor is not None:
+                self._executor.shutdown(wait=True,cancel_futures=True)
+                self._executor=None
             if self.file is not None and self.file.id.valid:
                 self.file.close()
-            self._pending.clear();self._raw_baselines.clear();self.closed=True
+            self._pending.clear();self._raw_baselines.clear();self._encoded_baselines.clear();self.closed=True
         if kind is None:
             if self.path.exists():
                 raise FileExistsError(f'拒绝覆盖数值导出包: {self.path}')

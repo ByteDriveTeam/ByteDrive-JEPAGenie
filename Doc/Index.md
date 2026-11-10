@@ -24,19 +24,19 @@
 - `src/control/__init__.py` — 导出动作、任务指标及控制器接口。
 - `src/control/policy.py` — 实现持续随机 WASD、反馈规划及按动作段混合探索。
 - `src/sensors/__init__.py` — 导出相机和稠密力估计接口。
-- `src/sensors/camera.py` — 生成相机模态、标定及随相机/几何更新的桌面挡板深度基准。
-- `src/sensors/force.py` — 将接触合力按穿透分布估计为规则表面力图。
+- `src/sensors/camera.py` — 生成相机模态、标定和桌面挡板基准，复用同帧未量化几何。
+- `src/sensors/force.py` — 将接触合力按穿透权重估计为力图，复用静态网格并限制有效区域叠加。
 - `src/recording/__init__.py` — 导出完整采集流程和外部记录会话。
 - `src/recording/collector.py` — 协调持续采集、目标切换与事件记录、控制和资源释放。
 - `src/reconstruction/__init__.py` — 导出统一帧解析、派生数据及几何光流接口。
 - `src/reconstruction/resolver.py` — 复用已存模态，提供几何快照、基准及带累计补丁的同格式补齐回合。
-- `src/reconstruction/flow.py` — 按逐几何姿态和相机标定计算相邻原始记录帧的前向光流。
+- `src/reconstruction/flow.py` — 按逐几何姿态计算前向光流，精确匹配后复用静态投影并逐帧检查可见性。
 - `src/reconstruction/cache.py` — 校验源文件和参数，复用完整的独立派生重建缓存。
 - `data/__init__.py` — 导出回合读写、资产存储和紧凑数值包读写接口。
 - `data/storage.py` — 在线采集适配统一紧凑回合格式，并兼容旧版读取和场景资产。
 - `data/hdf5_io.py` — 将完整内存 HDF5 镜像单次写为新磁盘文件并拒绝覆盖。
 - `data/array_codec.py` — 编码离散 RGB、量化深度基准残差、稀疏光流和无损数值数组。
-- `data/array_archive.py` — 在线/离线统一紧凑回合编解码、内嵌资产与缓冲/流式写入。
+- `data/array_archive.py` — 统一紧凑回合读写、内嵌资产和有界并行数组编码，保持 HDF5 顺序写入。
 - `data/checks/__init__.py` — 导出输出帧数据契约检查。
 - `data/checks/frame_checks.py` — 检查物理数组的维度、精度和有限性。
 - `vis/__init__.py` — 导出单回合与数据集批量可视化接口。
@@ -48,15 +48,16 @@
 - `scripts/benchmark.py` — 关闭探索混合，测量固定种子下初始单目标反馈策略成功率。
 - `scripts/verify_recording.py` — 逐值核对全模态与元数据重建并测量存储体积。
 - `scripts/profile_replay.py` — 基于真实回合分开测量初始化、重建、导出及可选性能剖析。
+- `scripts/profile_pipeline.py` — 对真实采集、收尾编码、冷重建和已存数据读取计时，支持实现快照交替对照。
 - `tests/test_system.py` — 验证配置、随机化、加速度、接触力、存储及重建契约。
 - `tests/test_clutter_segmentation.py` — 验证杂物物理、同类多实例和两种 Seg 独立采集及重建。
-- `tests/test_replay_performance_contract.py` — 验证裁剪力图逐值一致、状态复用和派生缓存失效与命中。
+- `tests/test_replay_performance_contract.py` — 验证力图裁剪/叠加一致、相机无重复渲染和派生缓存有效性。
 - `tests/test_visual_export.py` — 验证 RGB/Depth 主视图面积、深度增强及独立视频的原始尺寸和数值契约。
 - `tests/test_batch_export.py` — 验证批量源目录映射、逐回合配置与缓存、视频解码和失败隔离。
-- `tests/test_optical_flow.py` — 验证解析光流、相机运动与可见性、默认替换、标签保留和着色契约。
+- `tests/test_optical_flow.py` — 验证光流投影、缓存失效、相机运动、可见性、标签与着色契约。
 - `tests/test_scene_coverage.py` — 验证全桌面可放区域、交互布局、持续动作及动态目标精确重建。
 - `tests/test_array_archive.py` — 验证数值误差、RGB 离散量化、基准复用、物理无损及新旧格式兼容。
-- `tests/test_episode_buffering.py` — 验证整回合内存缓冲、单次镜像写盘、流式一致性及数组所有权。
+- `tests/test_episode_buffering.py` — 验证内存缓冲、单次写盘、流式/并行编码一致和 HDF5 主线程约束。
 - `tests/test_unified_episode.py` — 验证在线/离线编码一致、独立资产、稀疏帧号、旧版迁移和相机/精度覆盖。
 - `tools/check_index.py` — 检查文件索引的完整性、失效项与重复项。
 - `Doc/开发规范.md` — 规定项目开发、数据契约、测试和交付要求。

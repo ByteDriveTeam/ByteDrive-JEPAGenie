@@ -121,7 +121,8 @@ def export_episode(path,output=None,indices=None,video=None,save_arrays=True,der
 
         with FrameResolver(reader,cfg,derived_paths=derived_paths) as resolver,ExitStack() as numeric_stack:
             context=reader.archive_context(cfg)
-            archive=numeric_stack.enter_context(ArrayArchiveWriter(root/'arrays.h5',numeric,**context)) if save_arrays and numeric['format'] in ('compact','both') else None
+            archive=numeric_stack.enter_context(ArrayArchiveWriter(root/'arrays.h5',numeric,**context,
+                encoding_workers=cfg['storage'].get('encoding_workers'))) if save_arrays and numeric['format'] in ('compact','both') else None
             flow_resolver = FlowResolver(resolver) if include_flow else None
             try:
                 for index in selected:

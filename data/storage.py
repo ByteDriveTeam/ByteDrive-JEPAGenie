@@ -72,7 +72,8 @@ class EpisodeWriter:
         self.count=0
         self.closed=False
         self._metadata={}
-        settings=load_export_config(cfg)['storage']['numeric_export']
+        effective=load_export_config(cfg)
+        settings=effective['storage']['numeric_export']
         attributes=dict(schema_version=SCHEMA_VERSION,bundle_id=bundle_id,
                         config=_json(cfg),entities=_json(spec.entities),entity_order=_json(list(spec.entities)),
                         seed=seed,mujoco_version=mujoco.__version__,python_version=platform.python_version(),
@@ -81,7 +82,8 @@ class EpisodeWriter:
                         body_columns='com_xyz,quat_wxyz,linear_velocity_xyz,angular_velocity_xyz,linear_acceleration_xyz,angular_acceleration_xyz')
         bundle=(self.path.parent/'assets'/(bundle_id+'.zip')).read_bytes()
         self.archive=ArrayArchiveWriter(self.path,settings,spec.description(),attributes,bundle,
-                                       cfg['storage'].get('write_mode','episode'),cfg['storage']['flush_every'])
+                                       cfg['storage'].get('write_mode','episode'),cfg['storage']['flush_every'],
+                                       effective['storage']['encoding_workers'])
 
     @property
     def file(self):

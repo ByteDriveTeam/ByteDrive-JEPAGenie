@@ -82,52 +82,70 @@ class CameraSuite:
 
     def geometry(self,data,arrays=None,index=None,time=None):
         """在线/离线光流共用未量化几何快照，避免用有损深度二次派生。"""
-        values=dict(arrays or {})
-        needed={'seg_geom'}
+        values={name:value for name,value in (arrays or {}).items() if name.rsplit('/',1)[-1] in ('depth','depth_valid','seg_geom')}
+        needed=set()
+        if any(name+'/seg_geom' not in values for name in self.cameras):
+            needed.add('seg_geom')
         if any(name+'/depth' not in values or name+'/depth_valid' not in values for name in self.cameras):
             needed.add('depth')
-        values.update(self.render(data,needed))
+        if needed:
+            values.update(self.render(data,needed,geometry=values))
         return {'arrays':values,'calibration':self.calibration(data),'positions':data.geom_xpos.copy(),
                 'rotations':data.geom_xmat.reshape(-1,3,3).copy(),'sizes':self.model.geom_size.copy(),
                 'index':index,'time':float(data.time) if time is None else time}
 
-    def render(self,data,names):
-        """生成相机模态；seg_geom 仅供几何光流使用，-1 表示无几何。"""
+    def render(self,data,names,geometry=None):
+        """生成模态；可复用同帧未量化几何，seg_geom 的 -1 表示无几何。"""
         result = {}
+        geometry=geometry or {}
         for name,camera in self.cameras.items():
-            if name not in self.renderers:
+            raw_geom=geometry.get(name+'/seg_geom')
+            raw_depth=geometry.get(name+'/depth')
+            semantic_requested = bool({'seg', 'seg_semantic', 'seg_class'} & names)
+            instance_requested = bool({'seg', 'seg_instance'} & names)
+            segmentation=semantic_requested or instance_requested or 'seg_geom' in names
+            needs_render=('rgb' in names or ('depth' in names and raw_depth is None) or
+                          (segmentation and raw_geom is None))
+            if needs_render and name not in self.renderers:
                 self.renderers[name] = mujoco.Renderer(self.model,height=camera['height'],width=camera['width'])
-            renderer = self.renderers[name]
+            renderer = self.renderers.get(name)
             # MuJoCo 的裁剪面是模型级；每台相机单独设置后再更新场景。
-            self.model.vis.map.znear = camera['near']/self.model.stat.extent
-            self.model.vis.map.zfar = camera['far']/self.model.stat.extent
-            renderer.update_scene(data,camera=name)
+            if needs_render:
+                self.model.vis.map.znear = camera['near']/self.model.stat.extent
+                self.model.vis.map.zfar = camera['far']/self.model.stat.extent
+                renderer.update_scene(data,camera=name)
             if 'rgb' in names:
                 renderer.disable_depth_rendering(); renderer.disable_segmentation_rendering()
                 result[f'{name}/rgb'] = renderer.render().copy()
             if 'depth' in names:
-                renderer.enable_depth_rendering()
-                depth = renderer.render().copy()
-                mask = np.isfinite(depth) & (depth >= camera['near']) & (depth < camera['far']*(1-1e-5))
-                depth[~mask] = np.nan
+                if raw_depth is None:
+                    renderer.enable_depth_rendering()
+                    depth = renderer.render().copy()
+                    mask = np.isfinite(depth) & (depth >= camera['near']) & (depth < camera['far']*(1-1e-5))
+                    depth[~mask] = np.nan
+                else:
+                    depth=raw_depth
+                    mask=geometry[name+'/depth_valid']
                 result[f'{name}/depth'] = depth
                 result[f'{name}/depth_valid'] = mask
-            semantic_requested = bool({'seg', 'seg_semantic', 'seg_class'} & names)
-            instance_requested = bool({'seg', 'seg_instance'} & names)
-            if semantic_requested or instance_requested or 'seg_geom' in names:
-                renderer.enable_segmentation_rendering()
-                raw = renderer.render()
-                valid = (raw[:,:,1] == int(mujoco.mjtObj.mjOBJ_GEOM)) & (raw[:,:,0] >= 0)
+            if segmentation:
+                if raw_geom is None:
+                    renderer.enable_segmentation_rendering()
+                    raw = renderer.render()
+                    valid = (raw[:,:,1] == int(mujoco.mjtObj.mjOBJ_GEOM)) & (raw[:,:,0] >= 0)
+                    raw_geom=np.where(valid,raw[:,:,0],-1).astype(np.int32)
+                else:
+                    valid=raw_geom >= 0
                 if 'seg_geom' in names:
-                    result[f'{name}/seg_geom'] = np.where(valid, raw[:,:,0], -1).astype(np.int32)
-                instance = np.zeros(raw.shape[:2],np.int32)
-                semantic = instance.copy()
-                bodies = self.model.geom_bodyid[raw[:,:,0][valid]]
-                instance[valid] = self.ids[bodies]; semantic[valid] = self.classes[bodies]
-                if instance_requested:
-                    result[f'{name}/seg_instance'] = instance
-                if semantic_requested:
-                    result[f'{name}/seg_class'] = semantic
+                    result[f'{name}/seg_geom'] = raw_geom
+                if instance_requested or semantic_requested:
+                    bodies = self.model.geom_bodyid[raw_geom[valid]]
+                    for requested,suffix,labels in ((instance_requested,'seg_instance',self.ids),
+                                                    (semantic_requested,'seg_class',self.classes)):
+                        if requested:
+                            image=np.zeros(raw_geom.shape,np.int32)
+                            image[valid]=labels[bodies]
+                            result[f'{name}/{suffix}']=image
         return result
 
     def close(self):

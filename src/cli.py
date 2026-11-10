@@ -81,9 +81,9 @@ def main(argv=None):
             # 基于采集配置递归覆盖，不能以当前默认值覆盖旧记录参数。
             from data import EpisodeReader
             import yaml
-            from config import merge_config
+            from config import merge_config,load_export_config
             with EpisodeReader(project_path(args.episode)) as reader:
-                cfg=reader.cfg
+                cfg=load_export_config(reader.cfg)
             cfg=merge_config(cfg,yaml.safe_load(project_path(args.config).read_text(encoding='utf-8')))
         print(reconstruct(project_path(args.episode),project_path(args.output) if args.output else None,cfg,
                           args.modalities.split(',') if args.modalities else None,_indices(args.frames)))

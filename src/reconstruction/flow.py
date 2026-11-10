@@ -8,16 +8,18 @@
 """
 
 from collections import OrderedDict
+from copy import deepcopy
 
 import numpy as np
 
 
-def project_flow(current, following, camera):
+def project_flow(current, following, camera, projection_cache=None):
     """返回 float32 H×W×2 位移、几何有效掩码和下一帧可见掩码。
 
     通道依次为向右 du、向下 dv。遮挡或出画的点仍可有有效几何位移，
     visible 则为 False；无表面、尺寸变化或下一帧不在相机前方为 NaN。
     深度一致性按一个像素的世界尺度容差判断，可见掩码为栅格近似。
+    projection_cache 为可选的最近投影字典；精确匹配输入才复用，不近似运动。
     """
     arrays = current['arrays']
     depth = arrays[camera+'/depth']
@@ -37,12 +39,40 @@ def project_flow(current, following, camera):
     if not len(ids):
         return flow,valid,visible
     z = depth[y,x]
-    points = np.column_stack(((x-K[0,2])*z/K[0,0], (y-K[1,2])*z/K[1,1], z))
-    flip = np.diag([1.,-1.,-1.])
-    world = points @ (np.asarray(first['camera_to_world_R']) @ flip).T + first['camera_to_world_t']
-    local = np.einsum('ni,nij->nj', world-current['positions'][ids], current['rotations'][ids])
-    moved = np.einsum('nij,nj->ni', following['rotations'][ids],local) + following['positions'][ids]
-    projected = (moved-second['camera_to_world_t']) @ np.asarray(second['camera_to_world_R']) @ flip
+    # 静态表面重复像素沿用此前实际计算的 float64 投影，保留浮点结果，
+    # 不把微小位移近似为零；遮挡和可见性仍逐帧重新计算。
+    previous=projection_cache.get(camera) if projection_cache is not None else None
+    reuse=np.zeros(len(ids),bool)
+    fixed=(np.all(current['positions'] == following['positions'],axis=1) &
+           np.all(current['rotations'] == following['rotations'],axis=(1,2)) &
+           np.all(current['sizes'] == following['sizes'],axis=1))
+    if (previous is not None and previous['depth'].shape == depth.shape and
+            previous['first'] == first and previous['second'] == second and
+            previous['positions'].shape == current['positions'].shape):
+        eligible=(fixed & previous['fixed'] &
+                  np.all(previous['positions'] == current['positions'],axis=1) &
+                  np.all(previous['rotations'] == current['rotations'],axis=(1,2)) &
+                  np.all(previous['sizes'] == current['sizes'],axis=1))
+        reuse=eligible[ids] & previous['valid'][y,x] & (previous['geom'][y,x] == ids) & (previous['depth'][y,x] == z)
+    projected=np.empty((len(ids),3),np.float64)
+    if reuse.any():
+        projected[reuse]=previous['projected'][y[reuse],x[reuse]]
+    fresh=~reuse
+    if fresh.any():
+        xx,yy,zz,gids=x[fresh],y[fresh],z[fresh],ids[fresh]
+        points = np.column_stack(((xx-K[0,2])*zz/K[0,0], (yy-K[1,2])*zz/K[1,1], zz))
+        flip = np.diag([1.,-1.,-1.])
+        world = points @ (np.asarray(first['camera_to_world_R']) @ flip).T + first['camera_to_world_t']
+        local = np.einsum('ni,nij->nj', world-current['positions'][gids], current['rotations'][gids])
+        moved = np.einsum('nij,nj->ni', following['rotations'][gids],local) + following['positions'][gids]
+        projected[fresh] = (moved-second['camera_to_world_t']) @ np.asarray(second['camera_to_world_R']) @ flip
+    if projection_cache is not None:
+        image=(previous['projected'] if previous is not None and previous['depth'].shape == depth.shape
+               else np.empty((*depth.shape,3),np.float64))
+        image[y,x]=projected
+        projection_cache[camera]={'projected':image,'geom':geom.copy(),'depth':depth.copy(),'valid':mask.copy(),
+            'fixed':fixed,'positions':current['positions'].copy(),'rotations':current['rotations'].copy(),
+            'sizes':current['sizes'].copy(),'first':deepcopy(first),'second':deepcopy(second)}
     stable = np.all(current['sizes'][ids] == following['sizes'][ids], axis=1)
     stable &= np.isfinite(projected).all(axis=1) & (projected[:,2] >= second['near']) & (projected[:,2] < second['far'])
     K2 = np.asarray(second['K'])
@@ -62,11 +92,11 @@ def project_flow(current, following, camera):
     return flow,valid,visible
 
 
-def geometry_flow(current,following):
+def geometry_flow(current,following,projection_cache=None):
     """在线/离线共用相邻原始帧配对、方向、单位和掩码生成。"""
     result={}
     for camera in current['calibration']:
-        flow,valid,visible=project_flow(current,following,camera)
+        flow,valid,visible=project_flow(current,following,camera,projection_cache)
         result.update({camera+'/flow':flow,camera+'/flow_valid':valid,camera+'/flow_visible':visible})
     return result,{'from_index':current['index'],'to_index':following['index'] if following else None,
                    'dt_s':following['time']-current['time'] if following else None,
@@ -79,6 +109,7 @@ class FlowResolver:
         self.resolver = resolver
         self.frames = OrderedDict()
         self.sources={}
+        self.projections={}
 
     def _frame(self, index):
         if index not in self.frames:
@@ -120,6 +151,6 @@ class FlowResolver:
         following = self._frame(index+1) if index+1 < self.resolver.reader.length else None
         if following is not None and following['index'] != current['index']+1:
             following=None
-        result,pair=geometry_flow(current,following)
+        result,pair=geometry_flow(current,following,self.projections)
         self.sources={name:'geometry' for name in result}
         return result,pair
