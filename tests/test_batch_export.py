@@ -93,7 +93,7 @@ def test_batch_continues_after_corrupt_file_and_missing_assets(dataset, tmp_path
     (source/'000broken.h5').write_bytes(b'broken HDF5')
     shutil.copyfile(source/'a/trial.h5', source/'missing-assets.h5')
     report = export_dataset(source, tmp_path/'output', indices=(i for i in [0]),
-                            video=False, modalities=(name for name in ['depth']), progress=None)
+                            video=False, modalities=(name for name in ['depth']), progress=None,array_format='npy')
     assert not report['completed'] and report['failed'] == 2 and report['exported'] == 2
     entries = {entry['source']: entry for entry in report['episodes']}
     assert entries['000broken.h5']['error'].startswith('OSError:')

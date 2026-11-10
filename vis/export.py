@@ -1,4 +1,4 @@
-"""导出原始数值、增强预览，以及组合或独立模态视频。
+"""导出紧凑数值包或兼容 NPY，以及组合或独立模态视频。
 
 模块: vis/export.py
 依赖: numpy, Pillow, imageio, data, src.reconstruction, config, vis.presentation
@@ -7,12 +7,13 @@
 """
 
 import json
+from contextlib import ExitStack
 from pathlib import Path
 import numpy as np
 from PIL import Image
 import imageio.v2 as imageio
 from config import project_path, load_export_config, merge_config
-from data import EpisodeReader
+from data import EpisodeReader,ArrayArchiveWriter
 from src.reconstruction import FrameResolver, FlowResolver
 from .presentation import heatmap, labels_image, DepthDisplay, modality_images, compose_preview
 
@@ -42,8 +43,8 @@ def _video_description(name, image, relative, settings):
 
 
 def export_episode(path,output=None,indices=None,video=None,save_arrays=True,derived_paths=None,
-                   cfg=None,video_mode=None,modalities=None,instance_view=None):
-    """导出无损数组及显示视频；separate 模式原始空间分辨率、无标题栏。
+                   cfg=None,video_mode=None,modalities=None,instance_view=None,array_format=None):
+    """导出数值及显示视频；compact 量化 RGB/深度/光流，npy 保持原值。
 
     原始米制深度/整数标签保存在 HDF5 或 NPY，彩色视频是显示映射。
     数据参数以记录配置为基础，显示选项读取当前默认值；cfg 为显式覆盖。
@@ -56,6 +57,11 @@ def export_episode(path,output=None,indices=None,video=None,save_arrays=True,der
         if instance_view is not None:
             cfg = merge_config(cfg, {'export': {'instance_view': instance_view}})
         settings = cfg['export']
+        numeric = cfg['storage']['numeric_export'].copy()
+        if array_format is not None:
+            if array_format not in ('compact','npy','both'):
+                raise ValueError('array_format 必须为 compact/npy/both')
+            numeric['format']=array_format
         explicit_modalities = modalities is not None
         requested = set(modalities) if explicit_modalities else {'rgb','depth','seg_semantic','seg_instance','cube_force','table_force'}
         if not explicit_modalities and settings['instance_view'] in ('flow','both'):
@@ -95,6 +101,7 @@ def export_episode(path,output=None,indices=None,video=None,save_arrays=True,der
                                     'instance_rgb':{str(i):labels_image(np.array([[i]],np.int32))[0,0].tolist()
                                                     for i in {0,*(entity['id'] for entity in reader.description['entities'].values())}}},
                   'camera_config': cfg['cameras'], 'completed': False}
+        manifest['numeric_export']={**numeric,'path':'arrays.h5' if save_arrays and numeric['format'] in ('compact','both') else None}
 
         def append_video(name, image, relative):
             if name not in writers:
@@ -112,7 +119,9 @@ def export_episode(path,output=None,indices=None,video=None,save_arrays=True,der
                     manifest['videos'][name].pop('source_array')
             writers[name].append_data(image)
 
-        with FrameResolver(reader,cfg,derived_paths=derived_paths) as resolver:
+        with FrameResolver(reader,cfg,derived_paths=derived_paths) as resolver,ExitStack() as numeric_stack:
+            description={key:manifest[key] for key in ('episode','bundle_id','entities','semantic_classes','label_coloring','camera_config','flow')}
+            archive=numeric_stack.enter_context(ArrayArchiveWriter(root/'arrays.h5',numeric,description)) if save_arrays and numeric['format'] in ('compact','both') else None
             flow_resolver = FlowResolver(resolver) if include_flow else None
             try:
                 for index in selected:
@@ -132,20 +141,25 @@ def export_episode(path,output=None,indices=None,video=None,save_arrays=True,der
                         images = {name:image for name,image in images.items() if not name.endswith('/seg_instance')}
                     directory=root/f'{index:08d}'
                     if save_arrays:
-                        directory.mkdir(exist_ok=False)
-                        for key in ('state','qacc','qacc_warmstart','bodies','contacts'):
-                            np.save(directory/(key+'.npy'),frame[key],allow_pickle=False)
-                        (directory/'metadata.json').write_text(json.dumps({'time':float(frame['time']),'action':frame['action'],
+                        metadata={'time':float(frame['time']),'action':frame['action'],
                             'terminal':bool(frame['terminal']),'event':frame['event'],'patch':frame['patch'],'calibration':calibration,
                             'sources':sources,'force_diagnostics':diagnostics,'depth_display_ranges_m':depth_display.ranges,
-                            'flow_pair':{key:value for key,value in flow_pair.items() if key != 'calibration'} if flow_pair else None},
-                            ensure_ascii=False,indent=2),encoding='utf-8')
-                        for name,value in arrays.items():
-                            stem=name.replace('/','_')
-                            np.save(directory/(stem+'.npy'),value,allow_pickle=False)
-                            display_name = name.rsplit('/',1)[0]+'/seg_semantic' if name.endswith('/seg_class') else name+'/fn' if name.startswith('force/') else name
-                            if display_name in images:
-                                Image.fromarray(images[display_name]).save(directory/(stem+'.png'))
+                            'flow_pair':{key:value for key,value in flow_pair.items() if key != 'calibration'} if flow_pair else None}
+                        physics={key:frame[key] for key in ('state','qacc','qacc_warmstart','bodies','contacts')}
+                        if archive is not None:
+                            baselines=resolver.depth_baselines(index,numeric['baseline_classes']) if any(name.endswith('/depth') for name in arrays) else None
+                            archive.write(index,arrays,physics,metadata,baselines)
+                        if numeric['format'] in ('npy','both'):
+                            directory.mkdir(exist_ok=False)
+                            for key,value in physics.items():
+                                np.save(directory/(key+'.npy'),value,allow_pickle=False)
+                            (directory/'metadata.json').write_text(json.dumps(metadata,ensure_ascii=False,indent=2),encoding='utf-8')
+                            for name,value in arrays.items():
+                                stem=name.replace('/','_')
+                                np.save(directory/(stem+'.npy'),value,allow_pickle=False)
+                                display_name = name.rsplit('/',1)[0]+'/seg_semantic' if name.endswith('/seg_class') else name+'/fn' if name.startswith('force/') else name
+                                if display_name in images:
+                                    Image.fromarray(images[display_name]).save(directory/(stem+'.png'))
                     if enabled_video and mode in ('combined', 'both'):
                         canvas = compose_preview(images, cfg, frame, reader.description['surfaces'])
                         if index in (selected[0],selected[len(selected)//2],selected[-1]):
@@ -162,5 +176,9 @@ def export_episode(path,output=None,indices=None,video=None,save_arrays=True,der
                 for writer in writers.values():
                     writer.close()
         manifest['completed'] = True
+        if archive is not None:
+            size=(root/'arrays.h5').stat().st_size
+            manifest['numeric_export'].update(original_array_bytes=archive.original_bytes,file_bytes=size,
+                                               compression_ratio=archive.original_bytes/size if size else None)
         (root/'manifest.json').write_text(json.dumps(manifest,ensure_ascii=False,indent=2),encoding='utf-8')
         return root

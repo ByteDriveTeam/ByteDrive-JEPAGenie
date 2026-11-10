@@ -75,7 +75,7 @@ def test_reconstruction_cache_avoids_recomputation_and_is_idempotent(tmp_path, m
         for name, value in arrays.items():
             np.testing.assert_array_equal(value, file['frames/00000001/'+name][:])
     # 这里验证已缓存原模态零重建；新增光流需要尚未缓存的几何 ID，单独验收。
-    exported = export_episode(path, tmp_path/'export', indices=[0], video=False, instance_view='instance')
+    exported = export_episode(path, tmp_path/'export', indices=[0], video=False, instance_view='instance',array_format='npy')
     assert (exported/'00000000/overhead_rgb.npy').is_file()
 
 

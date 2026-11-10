@@ -137,7 +137,7 @@ def test_real_scene_flow_matches_analytic_projection_and_static_background(movin
 
 
 def test_export_replaces_default_instance_view_but_preserves_integer_labels(moving_episode,tmp_path):
-    output = export_episode(moving_episode,tmp_path/'default',indices=[0,2],video=False)
+    output = export_episode(moving_episode,tmp_path/'default',indices=[0,2],video=False,array_format='npy')
     manifest = json.loads((output/'manifest.json').read_text(encoding='utf-8'))
     assert manifest['instance_view'] == 'flow'
     assert manifest['frames'][0]['index'] == 0 and manifest['frames'][0]['flow_pair']['to_index'] == 1
@@ -158,14 +158,14 @@ def test_export_replaces_default_instance_view_but_preserves_integer_labels(movi
     for entry in description['videos'].values():
         with imageio.get_reader(both/entry['path']) as reader:
             assert len(list(reader.iter_data())) == 2
-    instance = export_episode(moving_episode,tmp_path/'instance',indices=[0],video=False,instance_view='instance')
+    instance = export_episode(moving_episode,tmp_path/'instance',indices=[0],video=False,instance_view='instance',array_format='npy')
     assert (instance/'00000000/overhead_seg_instance.png').exists()
     assert not (instance/'00000000/overhead_flow.npy').exists()
 
 
 def test_batch_flow_only_uses_original_adjacent_frames(moving_episode,tmp_path):
     report = export_dataset(moving_episode.parent,tmp_path/'batch',indices=[0,2],video=False,
-                            modalities=['flow'],progress=None)
+                            modalities=['flow'],progress=None,array_format='npy')
     assert report['completed'] and report['exported'] == 1
     output = tmp_path/'batch/motion'
     manifest = json.loads((output/'manifest.json').read_text(encoding='utf-8'))

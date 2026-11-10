@@ -8,6 +8,8 @@
 
 import numpy as np
 import mujoco
+import hashlib
+import json
 
 
 class CameraSuite:
@@ -15,6 +17,8 @@ class CameraSuite:
     def __init__(self,model,cameras,entities):
         self.model, self.cameras = model,cameras
         self.renderers = {}
+        self.entities = entities
+        self._baseline_cache = {}
         self.ids = np.zeros(model.nbody,np.int32)
         self.classes = np.zeros(model.nbody,np.int32)
         for name,entity in entities.items():
@@ -38,6 +42,42 @@ class CameraSuite:
                             'opencv_to_opengl_R':[[1,0,0],[0,-1,0],[0,0,-1]],
                             'width':camera['width'],'height':camera['height'],
                             'near':camera['near'],'far':camera['far']}
+        return result
+
+    def depth_baselines(self,data,class_names):
+        """仅渲染指定类别的几何深度；相机/基准几何不变时复用最近基准。"""
+        classes={entity['class_id'] for entity in self.entities.values() if entity.get('class_name') in class_names}
+        included=np.isin(self.classes[self.model.geom_bodyid],list(classes))
+        calibration=self.calibration(data)
+        result={}
+        for name,camera in self.cameras.items():
+            key=hashlib.sha256(included.tobytes()+self.model.geom_size[included].tobytes()+
+                               self.model.geom_rgba[included].tobytes()+
+                               data.geom_xpos[included].tobytes()+data.geom_xmat[included].tobytes()+
+                               json.dumps(calibration[name],sort_keys=True).encode()).digest()
+            previous=self._baseline_cache.get(name)
+            if previous is not None and previous[0] == key:
+                result[name+'/depth']=previous[1]
+                continue
+            if name not in self.renderers:
+                self.renderers[name]=mujoco.Renderer(self.model,height=camera['height'],width=camera['width'])
+            renderer=self.renderers[name]
+            original=self.model.geom_group.copy()
+            option=mujoco.MjvOption()
+            option.geomgroup[:]=0;option.geomgroup[1]=1
+            try:
+                self.model.geom_group[:]=np.where(included,1,0)
+                self.model.vis.map.znear=camera['near']/self.model.stat.extent
+                self.model.vis.map.zfar=camera['far']/self.model.stat.extent
+                renderer.update_scene(data,camera=name,scene_option=option)
+                renderer.enable_depth_rendering()
+                depth=renderer.render().copy()
+                valid=np.isfinite(depth)&(depth >= camera['near'])&(depth < camera['far']*(1-1e-5))
+                depth[~valid]=np.nan
+            finally:
+                self.model.geom_group[:]=original
+            self._baseline_cache[name]=(key,depth)
+            result[name+'/depth']=depth
         return result
 
     def render(self,data,names):
@@ -84,6 +124,7 @@ class CameraSuite:
         for renderer in self.renderers.values():
             renderer.close()
         self.renderers.clear()
+        self._baseline_cache.clear()
 
     def __enter__(self):
         return self

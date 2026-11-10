@@ -24,20 +24,22 @@
 - `src/control/__init__.py` — 导出动作、任务指标及控制器接口。
 - `src/control/policy.py` — 实现持续随机 WASD、反馈规划及按动作段混合探索。
 - `src/sensors/__init__.py` — 导出相机和稠密力估计接口。
-- `src/sensors/camera.py` — 生成 RGB、米制深度、稳定分割、光流用几何 ID 及相机标定。
+- `src/sensors/camera.py` — 生成相机模态、标定及随相机/几何更新的桌面挡板深度基准。
 - `src/sensors/force.py` — 将接触合力按穿透分布估计为规则表面力图。
 - `src/recording/__init__.py` — 导出完整采集流程和外部记录会话。
 - `src/recording/collector.py` — 协调持续采集、目标切换与事件记录、控制和资源释放。
 - `src/reconstruction/__init__.py` — 导出统一帧解析、派生数据及几何光流接口。
-- `src/reconstruction/resolver.py` — 复用已存模态，补齐缺失模态并提供独立几何快照。
+- `src/reconstruction/resolver.py` — 复用已存模态，提供独立几何快照及深度基准。
 - `src/reconstruction/flow.py` — 按逐几何姿态和相机标定计算相邻原始记录帧的前向光流。
 - `src/reconstruction/cache.py` — 校验源文件和参数，复用完整的独立派生重建缓存。
-- `data/__init__.py` — 导出版本化读写和资产存储接口。
+- `data/__init__.py` — 导出回合读写、资产存储和紧凑数值包读写接口。
 - `data/storage.py` — 提供 HDF5 分块压缩、帧提交、资产包及读取器。
+- `data/array_codec.py` — 编码离散 RGB、量化深度基准残差、稀疏光流和无损数值数组。
+- `data/array_archive.py` — 自包含存储紧凑数值导出、共享基准及按源帧号读取。
 - `data/checks/__init__.py` — 导出输出帧数据契约检查。
 - `data/checks/frame_checks.py` — 检查物理数组的维度、精度和有限性。
 - `vis/__init__.py` — 导出单回合与数据集批量可视化接口。
-- `vis/export.py` — 导出原始数值、组合/独立模态视频，支持实例与光流显示选择。
+- `vis/export.py` — 导出紧凑数值包或兼容 NPY、组合/独立视频及完整清单。
 - `vis/batch.py` — 递归查找原始回合，按源路径批量导出并记录成功、跳过和失败清单。
 - `vis/presentation.py` — 生成主视图、固定深度增强、稳定标签伪色和固定方向/位移光流显示图。
 - `scripts/__init__.py` — 声明独立验证与外部示例脚本包。
@@ -52,6 +54,7 @@
 - `tests/test_batch_export.py` — 验证批量源目录映射、逐回合配置与缓存、视频解码和失败隔离。
 - `tests/test_optical_flow.py` — 验证解析光流、相机运动与可见性、默认替换、标签保留和着色契约。
 - `tests/test_scene_coverage.py` — 验证全桌面可放区域、交互布局、持续动作及动态目标精确重建。
+- `tests/test_array_archive.py` — 验证数值误差、RGB 离散量化、基准复用、物理无损及新旧格式兼容。
 - `tools/check_index.py` — 检查文件索引的完整性、失效项与重复项。
 - `Doc/开发规范.md` — 规定项目开发、数据契约、测试和交付要求。
 - `Doc/Index.md` — 完整登记全部功能文件与交付文档的职责。

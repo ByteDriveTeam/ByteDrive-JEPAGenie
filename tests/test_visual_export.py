@@ -117,7 +117,7 @@ def test_separate_videos_keep_native_odd_dimensions_channels_and_cache(tmp_path)
         assert len(frames) == 2 and frames[0].shape == (49,65,3)
     assert set(manifest['depth_display']['ranges_m']) == {'overhead'}
 
-    numeric = export_episode(source,tmp_path/'numeric',indices=[0],video=False,modalities=['depth','seg'])
+    numeric = export_episode(source,tmp_path/'numeric',indices=[0],video=False,modalities=['depth','seg'],array_format='npy')
     with EpisodeReader(source) as reader:
         cfg_export = load_export_config(reader.cfg)
         assert cfg_export['cameras'] == reader.cfg['cameras']
@@ -201,11 +201,11 @@ def test_editing_current_palette_changes_export_without_changing_record(tmp_path
     gray_defaults = deepcopy(current)
     gray_defaults['export']['depth_display']['palette'] = 'gray'
     monkeypatch.setattr(config,'load_config',lambda:deepcopy(gray_defaults))
-    gray = export_episode(source,tmp_path/'gray',indices=[0],video=False,modalities=['depth'])
+    gray = export_episode(source,tmp_path/'gray',indices=[0],video=False,modalities=['depth'],array_format='npy')
     color_defaults = deepcopy(current)
     color_defaults['export']['depth_display']['palette'] = 'spectrum'
     monkeypatch.setattr(config,'load_config',lambda:deepcopy(color_defaults))
-    color = export_episode(source,tmp_path/'color',indices=[0],video=False,modalities=['depth'])
+    color = export_episode(source,tmp_path/'color',indices=[0],video=False,modalities=['depth'],array_format='npy')
     gray_pixels = np.asarray(Image.open(gray/'00000000/overhead_depth.png'))
     color_pixels = np.asarray(Image.open(color/'00000000/overhead_depth.png'))
     np.testing.assert_array_equal(gray_pixels[...,0],gray_pixels[...,1])

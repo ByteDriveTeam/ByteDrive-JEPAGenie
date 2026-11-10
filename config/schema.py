@@ -117,6 +117,18 @@ def validate_config(cfg: dict) -> None:
     for key in ('flush_every',):
         if not isinstance(cfg['storage'][key], int) or cfg['storage'][key] <= 0:
             raise ValueError(f'storage.{key}: 必须为正整数')
+    if 'numeric_export' in cfg['storage']:
+        numeric = cfg['storage']['numeric_export']
+        if numeric['format'] not in ('compact','npy','both'):
+            raise ValueError('storage.numeric_export.format: 必须为 compact/npy/both')
+        if 'rgb_bits' in numeric and (type(numeric['rgb_bits']) is not int or not 1 <= numeric['rgb_bits'] <= 8):
+            raise ValueError('storage.numeric_export.rgb_bits: 必须为 1..8 整数，8 为无损')
+        for key in ('depth_step_m','flow_step_px'):
+            positive(numeric[key],f'storage.numeric_export.{key}')
+        if type(numeric['compression_level']) is not int or not 0 <= numeric['compression_level'] <= 9:
+            raise ValueError('storage.numeric_export.compression_level: 必须为 0..9 整数')
+        if not isinstance(numeric['baseline_classes'],list) or not all(isinstance(name,str) and name for name in numeric['baseline_classes']):
+            raise ValueError('storage.numeric_export.baseline_classes: 必须为类别名称列表')
     for key in ('fallback_sigma_pixels', 'fallback_cutoff_sigma', 'penetration_epsilon'):
         positive(cfg['force'][key], f'force.{key}')
     if cfg['force']['method'] != 'penetration_weighted_net_force_v1':

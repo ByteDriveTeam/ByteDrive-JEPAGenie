@@ -142,6 +142,11 @@ class FrameResolver:
                 'sizes':self.model.geom_size.copy(), 'index':self.last_frame['index'],
                 'time':float(self.last_frame['time'])}
 
+    def depth_baselines(self,index,class_names):
+        """在原帧或显式相机覆盖下生成桌面/挡板基准，不移动任何真实实体。"""
+        data=self._restore_frame(self.reader.frame(index))
+        return self.cameras.depth_baselines(data,class_names)
+
     def close(self):
         self.cameras.close()
         self.cache.close()

@@ -18,7 +18,7 @@ from .export import export_episode
 
 
 def export_dataset(directory, output, indices=None, video=None, save_arrays=True,
-                   cfg=None, video_mode=None, modalities=None, progress=print, instance_view=None):
+                   cfg=None, video_mode=None, modalities=None, progress=print, instance_view=None,array_format=None):
     """按相对子目录和无扩展名源文件名导出，返回批次清单字典。
 
     directory/output 为数据集与目标目录；相对路径基于项目根目录。
@@ -85,7 +85,7 @@ def export_dataset(directory, output, indices=None, video=None, save_arrays=True
         if entry.get('status') != 'failed':
             try:
                 export_episode(source, target, indices=selected, video=video, save_arrays=save_arrays,
-                               cfg=cfg, video_mode=video_mode, modalities=names, instance_view=instance_view)
+                               cfg=cfg, video_mode=video_mode, modalities=names, instance_view=instance_view,array_format=array_format)
                 entry['status'] = 'exported'
             except Exception as error:
                 entry.update(status='failed', error=f'{type(error).__name__}: {error}')

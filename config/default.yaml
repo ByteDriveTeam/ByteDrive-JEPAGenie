@@ -130,6 +130,13 @@ storage:
   compression: gzip
   compression_level: 4
   flush_every: 32
+  numeric_export:
+    format: compact  # compact: arrays.h5；npy: 兼容逐帧 NPY/PNG；both: 两者
+    rgb_bits: 6  # 每通道均匀量化，6=64级、最大通道误差2；8=无损
+    depth_step_m: 0.0001  # 100 微米量化步长，有限值最大误差约 50 微米
+    flow_step_px: 0.015625  # 1/64 像素，逐通道误差不超过约 1/128 像素
+    baseline_classes: [table, walls]
+    compression_level: 6
 
 export:
   output: output/exports

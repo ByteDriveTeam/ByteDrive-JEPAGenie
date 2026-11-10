@@ -29,7 +29,52 @@ $episode = (Get-ChildItem output\datasets\*.h5 | Where-Object Name -notlike '*.d
 .\.venv\Scripts\python.exe -m src.cli export $episode --frames 0,30,60 --no-video --output output/numeric-example
 ```
 
-`export` 默认导出全部原始数值、PNG 和组合视频，展开后的 `.npy` 文件占用会明显大于压缩数据集。`--preview-only` 只生成视频和清单；组合模式另有三张综合预览。选择不连续帧时，各视频按同一选择顺序播放，原始帧号/时间保存在清单中，组合画面另有时间标题。
+`export` 默认生成紧凑数值包 `arrays.h5`、组合视频及清单，不再展开大量 NPY/逐帧 PNG。`--preview-only` 只生成视频和清单；组合模式另有三张综合预览。选择不连续帧时，各视频按同一选择顺序播放，原始帧号/时间保存在清单中，组合画面另有时间标题。
+
+## 紧凑数值导出
+
+```powershell
+# 支持单回合或数据集目录；只导出压缩深度、光流、掩码及无损物理记录
+.\.venv\Scripts\python.exe -m src.cli export output/datasets --output output/compact --no-video --modalities depth,flow
+
+# 兼容原来的逐帧 NPY/PNG；both 同时写两种格式，适合数值比较
+.\.venv\Scripts\python.exe -m src.cli export $episode --output output/npy --array-format npy --no-video
+```
+
+深度以只含 table/walls 的真实渲染结果为基准，分别量化实际深度与基准深度后作整数差，避免两次舍入叠加误差。仅保存非零残差及 NaN 掩码；每个不同基准在包内只存一次。基准根据逐帧标定、基准几何姿态/尺寸/颜色属性识别，相机或基准变化时自动更新，支持倾斜、多相机和动态模型补丁。外部场景按 `baseline_classes` 指定类别；没有这些类别时仍可使用绝对量化编码。
+
+光流按固定像素步长量化，零运动和量化后为零的浮点小噪声不占稀疏条目，NaN、flow_valid、flow_visible 分别保留。深度残差和光流都比较稠密、稀疏坐标、连续区段三种编码的实际压缩包字节数，自动采用较小结果。包使用字节重排和 zlib，无新增依赖；带 CRC32 检测损坏。超出安全整数范围或含 Inf 时整数组回退浮点无损编码，不截断。
+
+默认 RGB 每通道 6-bit 均匀离散量化，每通道 64 级，保持原空间分辨率，不做空间滤波、色度降采样或抖动。编码 q=round(x×63/255)，解码 x'=round(q×255/63)，输出仍为 uint8 RGB，原 0–255 范围内最大通道误差为 2；与已选中的 quant6 预览完全一致。桌面渐变可能出现条带，锐利边界不引入 JPEG 式压缩伪影。量化码再使用 zlib 压缩；rgb_bits 可设为 1–8，8 为无损。
+
+默认深度步长 0.0001 m（100 微米），有限值误差约不超过 50 微米加输出浮点舍入；光流步长 1/64 px，逐通道误差约不超过 1/128 px。语义/实例整数标签、力值、掩码，以及 state/qacc/qacc_warmstart/bodies/contacts 均无损。原始采集 HDF5 和既有重建缓存格式及内容保持不变，量化只发生在紧凑数值导出中；NPY 兼容导出仍保存原值，视频预览也不作为量化存储真值。改变精度通过显式配置覆盖，例如：
+
+```yaml
+storage:
+  numeric_export:
+    format: compact
+    rgb_bits: 6  # 8 恢复无损 RGB
+    depth_step_m: 0.0001
+    flow_step_px: 0.015625
+    baseline_classes: [table, walls]
+    compression_level: 6
+```
+
+这些配置影响数据存储，默认使用回合保存值，`export --config <文件.yaml>` 和 `--array-format` 显式覆盖优先。没有 numeric_export 节的旧回合仅补充该节当前默认值；有该节但缺少新增 rgb_bits 时仅补当前默认位宽。其他保存参数及明确保存的位宽不变。解码一律读取包内精度，不受之后的默认配置变化影响。`arrays.h5` 自包含所选模态、掩码、基准、标签表、相机标定、帧事件及无损物理数组，数值读取不需要原回合资产或重新渲染：
+
+```python
+from data import ArrayArchiveReader
+
+with ArrayArchiveReader('output/compact/回合名/arrays.h5') as reader:
+    frame_id = reader.indices[0]  # 源帧号，可能是不连续选择
+    depth = reader.array(frame_id, 'overhead/depth')  # float32，单位 m
+    flow = reader.array(frame_id, 'overhead/flow')    # float32[...,2]，单位 px
+    valid = reader.array(frame_id, 'overhead/flow_valid')
+    qacc = reader.physics(frame_id, 'qacc')          # 无损
+    metadata = reader.metadata(frame_id)
+```
+
+离散 RGB 使用独立 array_archive_version=2，读取兼容旧版本 1，无损 rgb_bits=8 继续使用版本 1。每个 RGB 编码包自身保存位宽和还原公式，因此旧文件不会被新默认值重新解释。完整关闭后从 partial 原子发布，已有包拒绝覆盖。manifest.numeric_export 保存实际设置、路径、原始数组字节数、完整文件大小及倍率。倍率参考原始数值数组，不包含视频/PNG；它随场景复杂度、运动比例和帧数变化。
 
 ## 可视化和独立模态视频
 
@@ -63,7 +108,7 @@ $episode = (Get-ChildItem output\datasets\*.h5 | Where-Object Name -notlike '*.d
 
 默认独立相机视频位于 `videos/overhead/rgb.mp4`、`depth.mp4`、`seg_semantic.mp4`、`flow.mp4`，使用原始空间分辨率，没有标题、时间或其他模态覆盖。恢复实例显示后输出 `seg_instance.mp4`。每个力面分别输出 `videos/force/<面名>/fn.mp4`、`fu.mp4`、`fv.mp4`，保留各力图的原始空间分辨率。默认场景一共有 19 个独立视频，视频模式 `both` 再加 1 个组合视频；所有视频帧数/顺序一致。显式 `--modalities` 是精确选择：指定 `seg_instance` 会显示实例，指定 `flow` 才生成光流，不额外添加默认模态；`seg` 仍是两种分割的别名。
 
-光流由原始相邻记录帧的深度、逐几何姿态和逐相机标定做刚性表面投影计算，包含平移、旋转和相机运动；不使用 RGB 运动估计。数值为 `flow.npy` 中的 float32 H×W×2，通道是向右 du、向下 dv，单位为像素/原始记录帧间隔；抽帧 `0,30,60` 时仍计算 `0→1、30→31、60→61`。`flow_valid.npy` 表示几何位移可计算；遮挡/出画的点仍可有位移，`flow_visible.npy` 单独标明下一帧是否可见（几何 ID 和深度一致性的栅格近似）。末帧没有下一帧，位移为 NaN、两个掩码均为 False，不伪装成零运动。几何尺寸改变或不受支持的非刚性表面也不产生有效对应。帧配对与实际 `dt_s` 写入清单和逐帧元数据。
+光流由原始相邻记录帧的深度、逐几何姿态和逐相机标定做刚性表面投影计算，包含平移、旋转和相机运动；不使用 RGB 运动估计。解码数值为 float32 H×W×2，通道是向右 du、向下 dv，单位为像素/原始记录帧间隔；抽帧 `0,30,60` 时仍计算 `0→1、30→31、60→61`。flow_valid 表示几何位移可计算；遮挡/出画的点仍可有位移，flow_visible 单独标明下一帧是否可见（几何 ID 和深度一致性的栅格近似）。末帧没有下一帧，位移为 NaN、两个掩码均为 False，不伪装成零运动。几何尺寸改变或不受支持的非刚性表面也不产生有效对应。帧配对与实际 `dt_s` 写入清单和逐帧元数据。NPY 模式沿用对应的 flow.npy / flow_valid.npy / flow_visible.npy 文件。
 
 光流显示规则整段固定：色相表示方向，右移为红色，饱和度随位移增大，静止为白色，无效为黑色；`export.flow_display.max_displacement_px` 是颜色饱和的固定像素位移，默认 12，可调低以突出小运动。`export.instance_view` 的 flow/instance/both 决定默认显示选择；两项均按当前默认值或显式覆盖读取。光流生成会复用已有深度，但旧模态缓存没有几何 ID，新增光流需要补充该渲染和投影；恢复实例模式时，原模态有效缓存仍可零重建复用。原始 HDF5、实例标签和缓存格式不变，光流在导出阶段派生；当前 `reconstruct`/采集模态开关未新增 flow。
 
@@ -90,7 +135,7 @@ export:
   depth_display: {mode: fixed, gamma: 1.0, near_bright: true, palette: spectrum}
 ```
 
-保存为配置文件后传入 `export --config <文件.yaml>` 可进行本次显式覆盖。平时直接修改当前 `config/default.yaml` 的 `export` 节即可影响下一次导出，回合中保存的旧 palette 不再覆盖它。`color_stops` 可定制 spectrum 色带；`palette: gray` 为灰阶，`palette: heatmap` 为原热力映射。`padding_m` 越大对比越柔和。布局和调色设置不会使原始图像重建缓存失效。独立视频使用 H.264 yuv444p；Depth 视频是归一化显示图、Seg 视频是标签伪彩图。训练若需要米制深度、精确整数标签或力值，请使用原始 HDF5 或完整导出的 NPY，显示增强不修改这些原值。
+保存为配置文件后传入 `export --config <文件.yaml>` 可进行本次显式覆盖。平时直接修改当前 `config/default.yaml` 的 `export` 节即可影响下一次导出，回合中保存的旧 palette 不再覆盖它。`color_stops` 可定制 spectrum 色带；`palette: gray` 为灰阶，`palette: heatmap` 为原热力映射。`padding_m` 越大对比越柔和。布局和调色设置不会使原始图像重建缓存失效。独立视频使用 H.264 yuv444p；Depth 视频是归一化显示图、Seg 视频是标签伪彩图。训练使用原始 HDF5、NPY 或按声明精度解码的 arrays.h5；视频调色不参与数值编码。
 
 导出时配置按职责选择来源：
 
