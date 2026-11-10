@@ -1,4 +1,4 @@
-"""构建带接触对随机化的工作台，并定义可序列化的场景和传感面。
+"""构建带随机化和实心目标圆盘的工作台，并定义可序列化场景及传感面。
 
 模块: src/scene/model.py
 依赖: numpy, mujoco, src.scene.clutter, src.scene.sampling, 标准库
@@ -159,13 +159,11 @@ def build_push_t(cfg, rng):
         x,y = axis
         SubElement(walls, 'geom', name=name, type='box', pos=vector([x*(half+sc['wall_thickness']/2),y*(half+sc['wall_thickness']/2),sc['wall_height']/2]),
                    size=vector([sc['wall_thickness']/2 if x else half, half if x else sc['wall_thickness']/2,sc['wall_height']/2]), rgba=vector(colors['walls']))
-    target = SubElement(world, 'body', name='target', pos=vector([*goal, 0.0005]))
-    # 环形标识用小球组成；均禁碰撞，仍参与实例分割。
-    for i in range(32):
-        theta = 2*math.pi*i/32
-        SubElement(target, 'geom', name=f'target_{i}', type='sphere', size=str(sc['target_radius']*0.1),
-                   pos=vector([sc['target_radius']*math.cos(theta),sc['target_radius']*math.sin(theta),0]),
-                   rgba=vector(colors['target']), contype='0', conaffinity='0', group='1')
+    target = SubElement(world, 'body', name='target', pos=vector([*goal, sc['target_height']/2]))
+    # 实心薄圆盘扩大可见面积；禁碰撞，保留目标的语义和实例身份。
+    SubElement(target, 'geom', name='target_disk', type='cylinder',
+               size=vector([sc['target_radius'],sc['target_height']/2]),
+               rgba=vector(colors['target']), contype='0', conaffinity='0', group='1')
     t = SubElement(world, 'body', name='t', pos=vector([*start, height/2+sc['initial_clearance']]), euler=vector([0,0,yaw]))
     for axis, axis_name in [([1,0,0],'x'),([0,1,0],'y'),([0,0,1],'z')]:
         SubElement(t, 'joint', name=f't_{axis_name}', type='slide', axis=vector(axis))

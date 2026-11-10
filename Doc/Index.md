@@ -14,7 +14,7 @@
 - `src/__init__.py` — 声明采集核心包职责。
 - `src/cli.py` — 提供采集、检查、重建及自动识别文件/目录的导出命令。
 - `src/scene/__init__.py` — 导出场景定义、内置模板和场景加载接口。
-- `src/scene/model.py` — 构建带摩擦和颜色随机化的 Push T 及可序列化场景。
+- `src/scene/model.py` — 构建带摩擦/颜色随机化、实心目标圆盘的 Push T 及可序列化场景。
 - `src/scene/sampling.py` — 按旋转后的真实轮廓采样全桌面 T、目标和无初始重叠的推块。
 - `src/scene/clutter.py` — 按交互或清空通道布局放置具有真实碰撞的球体及方块。
 - `src/scene/checks/__init__.py` — 导出场景运行检查接口。

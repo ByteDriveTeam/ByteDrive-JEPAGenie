@@ -32,6 +32,7 @@ scene:
   contact_solimp: [0.9, 0.95, 0.001]
   initial_distance: [0.16, 0.26]
   target_radius: 0.025
+  target_height: 0.001  # 实心目标圆盘厚度；禁碰撞，贴近桌面
   initial_jitter: 0.035
   initial_clearance: 0.001
   # table 覆盖旋转后 T 的全部可放区域；legacy 使用上面的中心抖动和短距离目标。
@@ -106,8 +107,8 @@ cameras:
     lookat: [0.0, 0.0, 0.0]
     up: [0.0, 1.0, 0.0]
     fovy: 50.0
-    width: 512
-    height: 512
+    width: 256
+    height: 256
     near: 0.01
     far: 5.0
 
@@ -156,7 +157,7 @@ export:
   video_pixel_format: yuv444p
   video_threads: 1
   layout:
-    main_width: 512
+    main_width: 256
     caption_height: 20
     status_height: 24
     background: [16, 16, 16]

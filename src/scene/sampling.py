@@ -27,7 +27,7 @@ def placement_bounds(boxes, rotation, half_table, margin):
 
 
 def sample_goal(rng, center, rotation, boxes, scene):
-    """在全桌面可放 T 且目标环不越界的区域独立采样目标点。"""
+    """在全桌面可放 T 且目标标识不越界的区域独立采样目标点。"""
     settings = scene['sampling']
     half = scene['table_size']/2
     low,high = placement_bounds(boxes,rotation,half,settings['boundary_margin'])
