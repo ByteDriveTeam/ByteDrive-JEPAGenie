@@ -10,7 +10,7 @@
 - `requirements-lock.txt` — 固定验收环境中的精确依赖版本。
 - `config/default.yaml` — 集中维护仿真、场景、随机化、传感、存储和导出默认值。
 - `config/schema.py` — 校验统一配置的字段、范围与跨字段约束。
-- `config/__init__.py` — 提供统一加载、递归覆盖和项目路径解析。
+- `config/__init__.py` — 提供统一加载、递归覆盖、目标隐藏历史兼容及项目路径解析。
 - `src/__init__.py` — 声明采集核心包职责。
 - `src/cli.py` — 提供采集、检查、重建及自动识别文件/目录的导出命令。
 - `src/scene/__init__.py` — 导出场景定义、内置模板和场景加载接口。
@@ -24,10 +24,10 @@
 - `src/control/__init__.py` — 导出动作、任务指标及控制器接口。
 - `src/control/policy.py` — 实现持续随机 WASD、反馈规划及按动作段混合探索。
 - `src/sensors/__init__.py` — 导出相机和稠密力估计接口。
-- `src/sensors/camera.py` — 生成相机模态、标定和桌面挡板基准，复用同帧未量化几何。
+- `src/sensors/camera.py` — 统一目标可见性，生成相机模态、标定和深度基准并复用未量化几何。
 - `src/sensors/force.py` — 将接触合力按穿透权重估计为力图，复用静态网格并限制有效区域叠加。
 - `src/recording/__init__.py` — 导出完整采集流程和外部记录会话。
-- `src/recording/collector.py` — 协调持续采集、目标切换与事件记录、控制和资源释放。
+- `src/recording/collector.py` — 协调目标可见性、持续采集和目标事件元数据、控制及资源释放。
 - `src/reconstruction/__init__.py` — 导出统一帧解析、派生数据及几何光流接口。
 - `src/reconstruction/resolver.py` — 复用已存模态，提供几何快照、基准及带累计补丁的同格式补齐回合。
 - `src/reconstruction/flow.py` — 按逐几何姿态计算前向光流，精确匹配后复用静态投影并逐帧检查可见性。
@@ -59,6 +59,7 @@
 - `tests/test_array_archive.py` — 验证数值误差、RGB 离散量化、基准复用、物理无损及新旧格式兼容。
 - `tests/test_episode_buffering.py` — 验证内存缓冲、单次写盘、流式/并行编码一致和 HDF5 主线程约束。
 - `tests/test_unified_episode.py` — 验证在线/离线编码一致、独立资产、稀疏帧号、旧版迁移和相机/精度覆盖。
+- `tests/test_target_visibility.py` — 验证目标隐藏贯穿采集/重建/导出/缓存与外部场景，目标仅保留元数据。
 - `tools/check_index.py` — 检查文件索引的完整性、失效项与重复项。
 - `Doc/开发规范.md` — 规定项目开发、数据契约、测试和交付要求。
 - `Doc/Index.md` — 完整登记全部功能文件与交付文档的职责。

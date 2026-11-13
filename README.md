@@ -220,6 +220,27 @@ modalities:
 
 内置目标标识是贴近桌面的实心圆盘，半径由 `scene.target_radius` 控制（默认 2.5 cm），厚度由 `scene.target_height` 控制（默认 1 mm）。目标颜色继续随机化，禁碰撞，语义和实例 ID 均为 3。新采集使用圆盘，已有回合按照保存的场景资产复原原外观。
 
+如需目标只作为条件元数据，设置下面的开关（默认 false）：
+
+```yaml
+scene:
+  hide_target: true
+```
+
+开启后，在线采集、元数据补齐、reconstruct、单回合/批量 export、紧凑包、NPY/PNG 及组合/独立视频都使用隐藏目标的场景。RGB、Depth、语义/实例 Seg、几何光流和深度基准中不出现目标标识；其位置露出后方真实场景。目标坐标、目标切换事件、实体和模型属性仍保存为元数据；物理、控制和目标判定不变。外部 RecordSession 若 task 含 goal，会自动补入 event.goal；外部标识通过注册实体的 class_name=target、role=target 或 body 名 target 识别，未注册子 body 继承所属实体。
+
+hide_target 会影响实际数据生成，重建/导出读取回合保存值；缺少该字段的旧回合按 false 兼容。调整当前默认配置用于后续采集。已有数据需要显式传入同样的 YAML，例如保存为 hide-target.yaml：
+
+```powershell
+.\.venv\Scripts\python.exe -m src.cli collect --config hide-target.yaml
+.\.venv\Scripts\python.exe -m src.cli reconstruct $episode --config hide-target.yaml
+.\.venv\Scripts\python.exe -m src.cli export $episode --config hide-target.yaml --output output/exports/hidden-target
+# 批量导出同样接受 --config
+.\.venv\Scripts\python.exe -m src.cli export output/datasets --config hide-target.yaml --output output/exports/hidden-dataset
+```
+
+切换该参数会使相机模态及光流的旧记录/缓存不再适用，自动按新场景重新生成，避免目标从已有数据泄露。原文件只读，输出到新文件/目录；导出 manifest.hide_target 记录实际策略。需要恢复显示时可显式覆盖 false。
+
 ## 必存记录与重建
 
 即使关闭全部模态，也保留每个输出帧的完整 integration state、`qacc`、`qacc_warmstart`、实体运动、原始接触位置/力/力矩及模型属性变更。物理与输出频率以当前配置为准，只保存输出帧。
@@ -232,7 +253,7 @@ modalities:
 
 若重建时指定了自定义输出位置，使用 `export 原回合 --derived 自定义派生文件.h5 --preview-only` 显式复用。新的统一格式补齐结果也可直接作为回合输入，旧版只含模态的派生缓存仍不能作为原始场景输入。export 和 reconstruct 保持源文件只读，不自动向源回合写入模态。抽帧结果保留源帧号及累计模型补丁，两种读取器均支持；若未保存相邻源帧且缺少对应光流，不会把跳帧位移冒充相邻帧光流。
 
-当前经典渲染器使用 OpenGL，不要求 CUDA；力场估计为 NumPy CPU 计算，视频编码使用 CPU libx264。仅需要预览时应使用 `--preview-only`，默认完整导出还会展开全部 NPY 和 PNG。实测瓶颈与前后对比见 [重建与导出性能](Doc/重建与导出性能.md)。
+当前经典渲染器使用 OpenGL，不要求 CUDA；力场估计为 NumPy CPU 计算，视频编码使用 CPU libx264。仅需要预览时应使用 `--preview-only`；默认完整导出额外写紧凑数值包，NPY 兼容模式才展开 NPY 和 PNG。实测瓶颈与前后对比见 [重建与导出性能](Doc/重建与导出性能.md)。
 
 ## 外部 Python 程序
 

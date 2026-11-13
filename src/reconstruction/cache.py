@@ -2,7 +2,7 @@
 
 模块: src/reconstruction/cache.py
 依赖: h5py, json, pathlib
-读取配置: 已保存派生文件的 parameters.config
+读取配置: 已保存派生文件的 parameters.config（含 scene.hide_target）
 对外接口: DerivedCache, source_identity, matches_source
 """
 
@@ -11,6 +11,7 @@ from pathlib import Path
 
 import h5py
 from data import ArrayArchiveReader
+from config import target_is_hidden
 
 
 def source_identity(reader):
@@ -29,7 +30,7 @@ def matches_source(file, reader):
 
 def _render_parameters(cfg):
     """显示布局、调色和视频编码不影响已缓存的原始数组。"""
-    return {'cameras': cfg['cameras'], 'force': cfg['force'],
+    return {'cameras': cfg['cameras'], 'hide_target':target_is_hidden(cfg), 'force': cfg['force'],
             'resolutions': {name: cfg['modalities'][name]['resolution'] for name in ('cube_force', 'table_force')}}
 
 

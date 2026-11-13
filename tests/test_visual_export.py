@@ -16,7 +16,7 @@ from vis.presentation import DepthDisplay, compose_preview, heatmap
 
 
 def test_main_rgb_depth_are_four_times_the_old_panel_area_and_not_overlaid():
-    cfg = load_config()
+    cfg = load_config(overrides={'export':{'layout':{'main_width':512}}})
     rgb = np.full((512,512,3), [30,110,190], np.uint8)
     depth = np.full_like(rgb, [200,170,20])
     small = np.full((256,256,3), [80,40,100], np.uint8)

@@ -38,9 +38,11 @@ def validate_config(cfg: dict) -> None:
     if 'end_on_success' in sim and not isinstance(sim['end_on_success'],bool):
         raise ValueError('simulation.end_on_success: 必须为布尔值')
     for key, value in cfg['scene'].items():
-        if key not in ('provider', 'initial_distance', 'contact_solref', 'contact_solimp', 'clutter', 'sampling'):
+        if key not in ('provider', 'initial_distance', 'contact_solref', 'contact_solimp', 'clutter', 'sampling', 'hide_target'):
             positive(value, f'scene.{key}')
     scene = cfg['scene']
+    if 'hide_target' in scene and type(scene['hide_target']) is not bool:
+        raise ValueError('scene.hide_target: 必须为布尔值')
     if not 0 < scene['t_bar_width'] < scene['t_size'] < scene['table_size'] * 0.5:
         raise ValueError('scene: 要求 0 < t_bar_width < t_size < table_size/2')
     interval(scene['initial_distance'], 'scene.initial_distance')

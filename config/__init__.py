@@ -3,7 +3,7 @@
 模块: config/__init__.py
 依赖: PyYAML, config.schema
 读取配置: config/default.yaml 及显式覆盖
-对外接口: load_config, merge_config, load_export_config, project_path, ROOT
+对外接口: load_config, merge_config, load_export_config, target_is_hidden, project_path, ROOT
 """
 
 from copy import deepcopy
@@ -12,6 +12,11 @@ import yaml
 from .schema import validate_config
 
 ROOT = Path(__file__).resolve().parent.parent
+
+
+def target_is_hidden(cfg):
+    """读取数据生成策略；旧回合未保存开关时保留原来的可见目标。"""
+    return cfg['scene'].get('hide_target',False)
 
 
 def project_path(path) -> Path:
@@ -53,6 +58,7 @@ def load_config(path=None, overrides=None) -> dict:
 def merge_config(base, override):
     """基于已保存配置应用用户覆盖，避免新的默认值污染历史记录。"""
     result = deepcopy(base)
+    result['scene'].setdefault('hide_target',target_is_hidden(base))
     _merge(result, override)
     validate_config(result)
     return result
@@ -63,11 +69,13 @@ def load_export_config(recorded, overrides=None):
 
     export 下的布局、色带、显示范围、编码和播放设置与采集无关，
     不应被回合中旧的 export 快照覆盖。其他节保持保存值；旧记录缺失
-    的新增 numeric_export 节和 encoding_workers 单独补默认，支持显式覆盖。
+    的新增 numeric_export 节和 encoding_workers 单独补默认；缺少 hide_target
+    的历史记录保留可见目标语义，不能被当前隐藏默认值改写。
     """
     result = deepcopy(recorded)
     current = load_config()
     result['export'] = current['export']
+    result['scene'].setdefault('hide_target',target_is_hidden(recorded))
     if 'encoding_workers' not in result['storage']:
         result['storage']['encoding_workers']=current['storage']['encoding_workers']
     # 旧记录没有此独立导出格式；仅为新增字段补默认，不覆盖已保存的精度选择。

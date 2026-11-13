@@ -2,7 +2,7 @@
 
 模块: src/sensors/camera.py
 依赖: mujoco, numpy
-读取配置: cameras
+读取配置: cameras, scene.hide_target（由调用方传入；省略时遵循模型自身分组）
 对外接口: CameraSuite
 """
 
@@ -14,21 +14,40 @@ import json
 
 class CameraSuite:
     """按需创建离屏上下文；无图像需求时不会实例化 renderer。"""
-    def __init__(self,model,cameras,entities):
+    def __init__(self,model,cameras,entities,hide_target=None):
         self.model, self.cameras = model,cameras
         self.renderers = {}
         self.entities = entities
         self._baseline_cache = {}
+        self._scene_option=mujoco.MjvOption()
+        self._scene_option.geomgroup[5]=0
         self.ids = np.zeros(model.nbody,np.int32)
         self.classes = np.zeros(model.nbody,np.int32)
+        self.hide_target=hide_target
+        targets=np.zeros(model.nbody,bool)
         for name,entity in entities.items():
             self.ids[model.body(name).id] = entity['id']
             self.classes[model.body(name).id] = entity['class_id']
+            targets[model.body(name).id]=(name == 'target' or entity.get('class_name') == 'target' or entity.get('role') == 'target')
         # 子 body 若未显式注册，则继承最近父实体。
         for bid in range(1,model.nbody):
             if self.ids[bid] == 0:
                 self.ids[bid] = self.ids[model.body_parentid[bid]]
                 self.classes[bid] = self.classes[model.body_parentid[bid]]
+                targets[bid]=targets[model.body_parentid[bid]]
+        self.target_geoms=targets[model.geom_bodyid]
+        if hide_target is None and self.target_geoms.any() and np.all(model.geom_group[self.target_geoms] == 5):
+            self.hide_target=True
+
+    def _update_scene(self,renderer,data,camera):
+        """在构建渲染场景时排除目标，随后恢复模型分组，不污染物理快照。"""
+        original=self.model.geom_group[self.target_geoms].copy()
+        try:
+            if self.hide_target is not None:
+                self.model.geom_group[self.target_geoms]=5 if self.hide_target else 1
+            renderer.update_scene(data,camera=camera,scene_option=self._scene_option)
+        finally:
+            self.model.geom_group[self.target_geoms]=original
 
     def calibration(self,data):
         """给出 OpenGL 相机坐标架的外参及 +Z 向前、+Y 向下的图像内参。"""
@@ -48,6 +67,8 @@ class CameraSuite:
         """仅渲染指定类别的几何深度；相机/基准几何不变时复用最近基准。"""
         classes={entity['class_id'] for entity in self.entities.values() if entity.get('class_name') in class_names}
         included=np.isin(self.classes[self.model.geom_bodyid],list(classes))
+        if self.hide_target:
+            included &= ~self.target_geoms
         calibration=self.calibration(data)
         result={}
         for name,camera in self.cameras.items():
@@ -113,7 +134,7 @@ class CameraSuite:
             if needs_render:
                 self.model.vis.map.znear = camera['near']/self.model.stat.extent
                 self.model.vis.map.zfar = camera['far']/self.model.stat.extent
-                renderer.update_scene(data,camera=name)
+                self._update_scene(renderer,data,name)
             if 'rgb' in names:
                 renderer.disable_depth_rendering(); renderer.disable_segmentation_rendering()
                 result[f'{name}/rgb'] = renderer.render().copy()

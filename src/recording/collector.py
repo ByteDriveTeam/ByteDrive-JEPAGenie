@@ -11,7 +11,7 @@ from pathlib import Path
 import time
 import numpy as np
 import mujoco
-from config import project_path
+from config import project_path,target_is_hidden
 from src.scene import load_scene,sample_goal
 from src.physics import snapshot,advance,ModelTracker
 from src.control import make_controller,apply_action,task_metrics
@@ -40,7 +40,7 @@ class RecordSession:
         self.writer.set_attributes(state_spec=int(mujoco.mjtState.mjSTATE_INTEGRATION),
                                       state_layout=json.dumps(layout),nq=model.nq,nv=model.nv)
         self.tracker=ModelTracker(model)
-        self.cameras=CameraSuite(model,cfg['cameras'],spec.entities)
+        self.cameras=CameraSuite(model,cfg['cameras'],spec.entities,hide_target=target_is_hidden(cfg))
         self.force=ForceEstimator(model,spec.surfaces,cfg['force'],spec.sampler_plugin)
         self.timings={'snapshot_s':0.,'force_s':0.,'render_s':0.,'write_s':0.}
         self._flow_pending=None
@@ -88,7 +88,10 @@ class RecordSession:
         self.timings['render_s']+=time.perf_counter()-t
         t=time.perf_counter()
         baselines=self.cameras.depth_baselines(obs,self.writer.archive.settings['baseline_classes']) if 'depth' in enabled else None
-        self.writer.append(frame,arrays,self.tracker.changes(self.model),diagnostics,calibration,event or {},baselines)
+        recorded_event=dict(event or {})
+        if 'goal' in self.spec.task:
+            recorded_event.setdefault('goal',np.asarray(self.spec.task['goal']).tolist())
+        self.writer.append(frame,arrays,self.tracker.changes(self.model),diagnostics,calibration,recorded_event,baselines)
         if 'flow' in enabled:
             self._flow_pending=geometry
         self.timings['write_s']+=time.perf_counter()-t

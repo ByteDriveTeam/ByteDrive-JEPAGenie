@@ -37,10 +37,10 @@ def main(argv=None):
             child.add_argument('--output')
             child.add_argument('--frames',help='逗号分隔的输出帧号')
         if command == 'reconstruct':
-            child.add_argument('--config',help='覆盖相机/力图参数')
+            child.add_argument('--config',help='覆盖相机、力图或 scene.hide_target 数据生成参数')
             child.add_argument('--modalities',help='rgb,depth,flow,seg_semantic,seg_instance,cube_force,table_force；seg 同时选择两种分割')
         if command == 'export':
-            child.add_argument('--config',help='覆盖导出布局、深度显示或显式相机参数的 YAML')
+            child.add_argument('--config',help='覆盖布局、深度显示、相机或 scene.hide_target 的 YAML')
             child.add_argument('--no-video',action='store_true')
             child.add_argument('--preview-only',action='store_true',help='只生成视频及清单；组合模式另有三张综合预览')
             child.add_argument('--array-format',choices=['compact','npy','both'],help='紧凑数值包（默认）、兼容逐帧 NPY/PNG，或两者')

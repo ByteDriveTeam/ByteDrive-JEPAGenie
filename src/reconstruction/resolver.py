@@ -2,7 +2,7 @@
 
 模块: src/reconstruction/resolver.py
 依赖: data, src.physics, src.scene, src.sensors, h5py, numpy, 标准库
-读取配置: cameras, force, modalities, storage.numeric_export, storage.encoding_workers
+读取配置: cameras, scene.hide_target, force, modalities, storage.numeric_export, storage.encoding_workers
 对外接口: FrameResolver, reconstruct
 """
 
@@ -15,6 +15,7 @@ import h5py
 import numpy as np
 import mujoco
 from data import EpisodeReader,ArrayArchiveWriter,frame_metadata,canonical_array
+from config import target_is_hidden
 from src.physics import restore,MODEL_FIELDS
 from src.scene import SurfaceSpec
 from src.sensors import CameraSuite,ForceEstimator
@@ -34,14 +35,16 @@ class FrameResolver:
         self._base_fields = {name: getattr(self.model, name).copy() for name in MODEL_FIELDS}
         self._data = mujoco.MjData(self.model)
         self._constants_changed = False
-        self.camera_compatible=self.cfg['cameras'] == reader.cfg['cameras']
+        self.camera_parameters_compatible=self.cfg['cameras'] == reader.cfg['cameras']
+        self.camera_compatible=(self.camera_parameters_compatible and
+                                target_is_hidden(self.cfg) == target_is_hidden(reader.cfg))
         self.force_compatible=self.cfg['force'] == reader.cfg['force'] and all(
             self.cfg['modalities'][name]['resolution'] == reader.cfg['modalities'][name]['resolution'] for name in ('cube_force','table_force'))
         self.surfaces=[SurfaceSpec(**value) for value in reader.description['surfaces']]
         for surface in self.surfaces:
             surface.resolution=self.cfg['modalities'][surface.modality]['resolution']
         # 用户改变相机姿态时，只在派生模型上修改；原始资产不变。
-        if not self.camera_compatible:
+        if not self.camera_parameters_compatible:
             from src.scene import camera_frame
             for name,camera in self.cfg['cameras'].items():
                 cid=self.model.camera(name).id
@@ -50,7 +53,7 @@ class FrameResolver:
                 self.model.cam_fovy[cid]=camera['fovy']
         self.model.vis.global_.offwidth=max(c['width'] for c in self.cfg['cameras'].values())
         self.model.vis.global_.offheight=max(c['height'] for c in self.cfg['cameras'].values())
-        self.cameras=CameraSuite(self.model,self.cfg['cameras'],reader.description['entities'])
+        self.cameras=CameraSuite(self.model,self.cfg['cameras'],reader.description['entities'],hide_target=target_is_hidden(self.cfg))
         self.estimator=ForceEstimator(self.model,self.surfaces,self.cfg['force'],reader.description.get('sampler_plugin'))
         self.cache = DerivedCache(reader, self.cfg, derived_paths)
         self.last_frame = None
@@ -158,7 +161,7 @@ class FrameResolver:
         data=restore(self.model,frame,patches,self._data,self._constants_changed)
         self._constants_changed = any(name.startswith('body_') or name == 'geom_size'
                                       for patch in patches for name in patch)
-        if not self.camera_compatible:
+        if not self.camera_parameters_compatible:
             from src.scene import camera_frame
             for name,camera in self.cfg['cameras'].items():
                 cid=self.model.camera(name).id
@@ -197,7 +200,7 @@ class FrameResolver:
         patch={}
         for value in self.reader.patches(index):
             patch.update(value)
-        if not self.camera_compatible:
+        if not self.camera_parameters_compatible:
             self._restore_frame(self.reader.frame(index))
             for field in ('cam_pos','cam_quat','cam_fovy'):
                 patch[field]=getattr(self.model,field).tolist()

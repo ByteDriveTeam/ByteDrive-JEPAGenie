@@ -1,7 +1,7 @@
 """构建带随机化和实心目标圆盘的工作台，并定义可序列化场景及传感面。
 
 模块: src/scene/model.py
-依赖: numpy, mujoco, src.scene.clutter, src.scene.sampling, 标准库
+依赖: numpy, mujoco, config, src.scene.clutter, src.scene.sampling, 标准库
 读取配置: scene, simulation, cameras, randomization, modalities
 对外接口: SceneSpec, SurfaceSpec, load_scene, build_push_t, camera_frame
 """
@@ -12,6 +12,7 @@ import importlib
 import math
 from xml.etree.ElementTree import Element, SubElement, tostring
 import numpy as np
+from config import target_is_hidden
 import mujoco
 from .clutter import add_clutter
 from .sampling import sample_table_layout
@@ -163,7 +164,7 @@ def build_push_t(cfg, rng):
     # 实心薄圆盘扩大可见面积；禁碰撞，保留目标的语义和实例身份。
     SubElement(target, 'geom', name='target_disk', type='cylinder',
                size=vector([sc['target_radius'],sc['target_height']/2]),
-               rgba=vector(colors['target']), contype='0', conaffinity='0', group='1')
+               rgba=vector(colors['target']), contype='0', conaffinity='0', group='5' if target_is_hidden(cfg) else '1')
     t = SubElement(world, 'body', name='t', pos=vector([*start, height/2+sc['initial_clearance']]), euler=vector([0,0,yaw]))
     for axis, axis_name in [([1,0,0],'x'),([0,1,0],'y'),([0,0,1],'z')]:
         SubElement(t, 'joint', name=f't_{axis_name}', type='slide', axis=vector(axis))

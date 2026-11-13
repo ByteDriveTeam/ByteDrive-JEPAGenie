@@ -2,7 +2,7 @@
 
 模块: vis/export.py
 依赖: numpy, Pillow, imageio, data, src.reconstruction, config, vis.presentation
-读取配置: export
+读取配置: export、scene.hide_target 及记录中的数据配置
 对外接口: export_episode
 """
 
@@ -12,7 +12,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 import imageio.v2 as imageio
-from config import project_path, load_export_config, merge_config
+from config import project_path, load_export_config, merge_config, target_is_hidden
 from data import EpisodeReader,ArrayArchiveWriter,frame_metadata
 from src.reconstruction import FrameResolver, FlowResolver
 from .presentation import heatmap, labels_image, DepthDisplay, modality_images, compose_preview
@@ -100,7 +100,7 @@ def export_episode(path,output=None,indices=None,video=None,save_arrays=True,der
                                                     for i in {0,*(entity['class_id'] for entity in reader.description['entities'].values())}},
                                     'instance_rgb':{str(i):labels_image(np.array([[i]],np.int32))[0,0].tolist()
                                                     for i in {0,*(entity['id'] for entity in reader.description['entities'].values())}}},
-                  'camera_config': cfg['cameras'], 'completed': False}
+                  'camera_config': cfg['cameras'], 'hide_target':target_is_hidden(cfg), 'completed': False}
         manifest['numeric_export']={**numeric,'path':'arrays.h5' if save_arrays and numeric['format'] in ('compact','both') else None}
 
         def append_video(name, image, relative):

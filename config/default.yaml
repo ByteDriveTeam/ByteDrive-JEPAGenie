@@ -33,6 +33,7 @@ scene:
   initial_distance: [0.16, 0.26]
   target_radius: 0.025
   target_height: 0.001  # 实心目标圆盘厚度；禁碰撞，贴近桌面
+  hide_target: false  # true: 所有图像/几何模态隐藏目标标识，只保留目标元数据
   initial_jitter: 0.035
   initial_clearance: 0.001
   # table 覆盖旋转后 T 的全部可放区域；legacy 使用上面的中心抖动和短距离目标。
