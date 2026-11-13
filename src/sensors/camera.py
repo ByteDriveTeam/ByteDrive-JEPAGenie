@@ -1,7 +1,7 @@
 """生成对齐的 RGB、米制深度和稳定实例/类别分割。
 
 模块: src/sensors/camera.py
-依赖: mujoco, numpy
+依赖: mujoco, numpy, src.sensors.rendering
 读取配置: cameras, scene.hide_target（由调用方传入；省略时遵循模型自身分组）
 对外接口: CameraSuite
 """
@@ -10,6 +10,7 @@ import numpy as np
 import mujoco
 import hashlib
 import json
+from .rendering import CameraRenderer
 
 
 class CameraSuite:
@@ -81,7 +82,7 @@ class CameraSuite:
                 result[name+'/depth']=previous[1]
                 continue
             if name not in self.renderers:
-                self.renderers[name]=mujoco.Renderer(self.model,height=camera['height'],width=camera['width'])
+                self.renderers[name]=CameraRenderer(self.model,height=camera['height'],width=camera['width'])
             renderer=self.renderers[name]
             original=self.model.geom_group.copy()
             option=mujoco.MjvOption()
@@ -128,7 +129,7 @@ class CameraSuite:
             needs_render=('rgb' in names or ('depth' in names and raw_depth is None) or
                           (segmentation and raw_geom is None))
             if needs_render and name not in self.renderers:
-                self.renderers[name] = mujoco.Renderer(self.model,height=camera['height'],width=camera['width'])
+                self.renderers[name] = CameraRenderer(self.model,height=camera['height'],width=camera['width'])
             renderer = self.renderers.get(name)
             # MuJoCo 的裁剪面是模型级；每台相机单独设置后再更新场景。
             if needs_render:
@@ -138,10 +139,14 @@ class CameraSuite:
             if 'rgb' in names:
                 renderer.disable_depth_rendering(); renderer.disable_segmentation_rendering()
                 result[f'{name}/rgb'] = renderer.render().copy()
+            joint=('depth' in names and raw_depth is None and segmentation and raw_geom is None)
+            if joint:
+                depth,raw=renderer.render_depth_segmentation()
             if 'depth' in names:
                 if raw_depth is None:
-                    renderer.enable_depth_rendering()
-                    depth = renderer.render().copy()
+                    if not joint:
+                        renderer.enable_depth_rendering()
+                        depth = renderer.render().copy()
                     mask = np.isfinite(depth) & (depth >= camera['near']) & (depth < camera['far']*(1-1e-5))
                     depth[~mask] = np.nan
                 else:
@@ -151,8 +156,9 @@ class CameraSuite:
                 result[f'{name}/depth_valid'] = mask
             if segmentation:
                 if raw_geom is None:
-                    renderer.enable_segmentation_rendering()
-                    raw = renderer.render()
+                    if not joint:
+                        renderer.enable_segmentation_rendering()
+                        raw = renderer.render()
                     valid = (raw[:,:,1] == int(mujoco.mjtObj.mjOBJ_GEOM)) & (raw[:,:,0] >= 0)
                     raw_geom=np.where(valid,raw[:,:,0],-1).astype(np.int32)
                 else:

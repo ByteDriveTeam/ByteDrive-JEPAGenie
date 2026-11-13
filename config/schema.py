@@ -118,6 +118,8 @@ def validate_config(cfg: dict) -> None:
         raise ValueError('storage.write_mode: 必须为 episode/stream')
     if 'encoding_workers' in cfg['storage'] and (type(cfg['storage']['encoding_workers']) is not int or cfg['storage']['encoding_workers'] < 1):
         raise ValueError('storage.encoding_workers: 必须为正整数')
+    if 'overlap_episodes' in cfg['storage'] and type(cfg['storage']['overlap_episodes']) is not bool:
+        raise ValueError('storage.overlap_episodes: 必须为布尔值')
     if not isinstance(cfg['storage']['compression_level'], int) or not 0 <= cfg['storage']['compression_level'] <= 9:
         raise ValueError('storage.compression_level: 必须在 0..9')
     for key in ('flush_every',):
@@ -125,6 +127,9 @@ def validate_config(cfg: dict) -> None:
             raise ValueError(f'storage.{key}: 必须为正整数')
     if 'numeric_export' in cfg['storage']:
         numeric = cfg['storage']['numeric_export']
+        for key in ('depth_encoding','flow_encoding'):
+            if key in numeric and numeric[key] not in ('dense','coo','runs'):
+                raise ValueError(f'storage.numeric_export.{key}: 必须为 dense/coo/runs 固定编码')
         if numeric['format'] not in ('compact','npy','both'):
             raise ValueError('storage.numeric_export.format: 必须为 compact/npy/both')
         if 'rgb_bits' in numeric and (type(numeric['rgb_bits']) is not int or not 1 <= numeric['rgb_bits'] <= 8):

@@ -8,6 +8,8 @@
 
 from datetime import datetime,timezone
 from pathlib import Path
+from concurrent.futures import ThreadPoolExecutor
+from copy import deepcopy
 import time
 import numpy as np
 import mujoco
@@ -18,6 +20,16 @@ from src.control import make_controller,apply_action,task_metrics
 from src.sensors import CameraSuite,ForceEstimator
 from data import EpisodeWriter,save_bundle
 from src.scene.checks import validate_scene
+
+
+def _finish_writer(writer,status,metrics):
+    """接收独立写入器所有权；后台任务不引用 MuJoCo 模型或 OpenGL 上下文。"""
+    try:
+        writer.finish(status,metrics)
+    except BaseException as error:
+        if not writer.closed:
+            writer.abort(error)
+        raise
 
 
 class RecordSession:
@@ -97,15 +109,22 @@ class RecordSession:
         self.timings['write_s']+=time.perf_counter()-t
         return frame,obs
 
-    def finish(self,status,metrics=None):
-        """结束回合并发布 HDF5；调用后禁止继续 record。"""
+    def finish(self,status,metrics=None,executor=None):
+        """结束回合；可将独立写入器交给执行器，返回 Future，默认同步发布。"""
         try:
             if self._flow_pending is not None:
                 from src.reconstruction import geometry_flow
                 values,pair=geometry_flow(self._flow_pending,None)
                 self.writer.add_modalities(self._flow_pending['index'],values,{key:value for key,value in pair.items() if key != 'calibration'})
                 self._flow_pending=None
-            self.writer.finish(status,{**(metrics or {}),'timings':self.timings})
+            details=deepcopy({**(metrics or {}),'timings':self.timings})
+            if executor is None:
+                _finish_writer(self.writer,status,details)
+            else:
+                try:
+                    return executor.submit(_finish_writer,self.writer,status,details)
+                except BaseException as error:
+                    self.writer.abort(error);raise
         finally:
             self._flow_pending=None;self._flow_projections.clear()
             self.cameras.close(); self.closed=True
@@ -123,10 +142,23 @@ class RecordSession:
 
 
 def collect(cfg,progress=print):
-    """采集指定数量回合，随机流与图像/力图开关无关。"""
+    """采集完成后才返回；可重叠相邻回合的采集/编码，至多两个原始回合缓冲。"""
+    overlap=(cfg['storage'].get('overlap_episodes',False) and
+             cfg['storage'].get('write_mode','episode') == 'episode' and cfg['simulation']['episodes'] > 1)
+    if overlap:
+        with ThreadPoolExecutor(max_workers=1,thread_name_prefix='episode-save') as executor:
+            return _collect(cfg,progress,executor)
+    return _collect(cfg,progress,None)
+
+
+def _collect(cfg,progress,executor):
+    """主线程拥有物理与渲染资源，上一回合写入任务在下一回合收尾前排空。"""
     root=project_path(cfg['storage']['output']); root.mkdir(parents=True,exist_ok=True)
     results=[]
+    pending=None
     for episode in range(cfg['simulation']['episodes']):
+        if pending is not None and pending.done():
+            pending.result()  # 已经失败时不要开始额外采集。
         seed=cfg['simulation']['seed']+episode
         streams=np.random.SeedSequence(seed).spawn(3)
         setup_start=time.perf_counter()
@@ -208,8 +240,15 @@ def collect(cfg,progress=print):
             metrics.update(setup_s=setup_s,loop_s=time.perf_counter()-loop_start,physics_s=physics_s,policy_s=policy_s,
                            frames=session.writer.count,seed=seed,goals_reached=goals_reached,goal_changes=goal_index,
                            clutter_contact_frames=clutter_contact_frames)
-            session.finish(status,metrics)
+            if pending is not None:
+                pending.result()  # 当前原始缓冲 + 至多一个后台缓冲，不排队整个数据集。
+            pending=session.finish(status,metrics,executor)
         result={'path':str(path),'status':status,**metrics}; results.append(result)
         if progress:
-            progress(f'finished seed={seed} status={status} distance={metrics["distance"]:.4f} path={path}')
+            phase='encoding' if pending is not None else 'finished'
+            progress(f'{phase} seed={seed} status={status} distance={metrics["distance"]:.4f} path={path}')
+    if pending is not None:
+        pending.result()
+        if progress:
+            progress(f'finished all {len(results)} episodes; files published')
     return results

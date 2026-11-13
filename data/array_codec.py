@@ -2,7 +2,7 @@
 
 模块: data/array_codec.py
 依赖: numpy, zlib, json, struct
-读取配置: 参数中的量化步长和压缩等级
+读取配置: 参数中的量化步长、RGB 位宽、固定编码方式和压缩等级
 对外接口: encode_array, decode_array, quantize, canonical_array
 说明: 编码版本独立于原回合格式；量化越界回退无损，NaN 掩码独立保留。
 """
@@ -75,13 +75,15 @@ def _unshuffle(block,dtype,shape):
     return raw.reshape(-1).view(dtype).reshape(shape)
 
 
-def encode_array(array, step=None, baseline=None, baseline_id=None, level=6,rgb_bits=None):
-    """生成自描述压缩包；稀疏/区段/稠密三种候选按实际字节数选择。
+def encode_array(array, step=None, baseline=None, baseline_id=None, level=6,rgb_bits=None,encoding='runs'):
+    """生成自描述压缩包；按指定的固定表示仅压缩一次。
 
     baseline 是与深度同形状的 int64 绝对量化值；残差使用两个绝对
     量化结果相减，避免基准与残差两次舍入叠加误差。
     """
     values=np.asarray(array)
+    if encoding not in ('dense','coo','runs'):
+        raise ValueError('encoding 必须为 dense/coo/runs')
     if values.dtype.kind not in 'buif':
         raise ValueError('数值包仅支持 bool/整数/浮点数组')
     header={'shape':list(values.shape),'dtype':values.dtype.str}
@@ -114,7 +116,8 @@ def encode_array(array, step=None, baseline=None, baseline_id=None, level=6,rgb_
     header.update(step=float(step),integer_dtype=dtype.str,baseline=baseline_id,
                   finite_mask=not finite.all())
     common={'finite':np.packbits(finite).tobytes()} if not finite.all() else {}
-    candidates=[_pack({**header,'mode':'dense'},{**common,'values':_shuffle(quantized)},level)]
+    if encoding == 'dense':
+        return _pack({**header,'mode':'dense'},{**common,'values':_shuffle(quantized)},level)
     # 光流按像素共享索引；其他数组逐元素稀疏编码。
     channels=values.shape[-1] if values.ndim == 3 else 1
     flat=quantized.reshape(-1,channels)
@@ -123,16 +126,16 @@ def encode_array(array, step=None, baseline=None, baseline_id=None, level=6,rgb_
     index_dtype=np.dtype('<u4' if len(flat) <= np.iinfo(np.uint32).max else '<u8')
     sparse_header={**header,'channels':channels,'index_dtype':index_dtype.str,'count':len(indices)}
     selected=flat[indices]
-    candidates.append(_pack({**sparse_header,'mode':'coo'},
-                            {**common,'indices':_shuffle(indices.astype(index_dtype)),'values':_shuffle(selected)},level))
+    if encoding == 'coo':
+        return _pack({**sparse_header,'mode':'coo'},
+                     {**common,'indices':_shuffle(indices.astype(index_dtype)),'values':_shuffle(selected)},level)
     padded=np.r_[False,active,False].astype(np.int8)
     changes=np.diff(padded)
     starts=np.flatnonzero(changes == 1)
     lengths=np.flatnonzero(changes == -1)-starts
-    candidates.append(_pack({**sparse_header,'mode':'runs','runs':len(starts)},
-                            {**common,'starts':_shuffle(starts.astype(index_dtype)),
-                             'lengths':_shuffle(lengths.astype(index_dtype)),'values':_shuffle(selected)},level))
-    return min(candidates,key=len)
+    return _pack({**sparse_header,'mode':'runs','runs':len(starts)},
+                 {**common,'starts':_shuffle(starts.astype(index_dtype)),
+                  'lengths':_shuffle(lengths.astype(index_dtype)),'values':_shuffle(selected)},level)
 
 
 def decode_array(packet, baseline_loader=None):

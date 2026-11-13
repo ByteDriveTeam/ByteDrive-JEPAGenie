@@ -131,7 +131,8 @@ force:
 storage:
   output: output/datasets
   write_mode: episode  # episode: 整回合内存累积后压缩写盘；stream: 逐帧追加
-  encoding_workers: 4  # episode 收尾并行编码数组；HDF5 仍由主线程顺序写入，1 为串行
+  encoding_workers: 4  # episode 收尾并行编码数组；HDF5 由当前回合写入线程顺序操作，1 为串行
+  overlap_episodes: true  # 编码上一回合时采集下一回合；至多一个后台回合，stream 不启用
   compression: gzip  # 保留旧版配置契约；统一编码使用下面 numeric_export.compression_level
   compression_level: 4  # 旧版 HDF5 压缩参数
   flush_every: 32  # 仅 stream 模式生效
@@ -140,6 +141,8 @@ storage:
     rgb_bits: 6  # 每通道均匀量化，6=64级、最大通道误差2；8=无损
     depth_step_m: 0.0001  # 100 微米量化步长，有限值最大误差约 50 微米
     flow_step_px: 0.015625  # 1/64 像素，逐通道误差不超过约 1/128 像素
+    depth_encoding: runs  # 固定基准残差连续区段编码，不逐帧试压候选
+    flow_encoding: runs  # 固定逐像素共享区段稀疏编码，不逐帧试压候选
     baseline_classes: [table, walls]
     compression_level: 6
 

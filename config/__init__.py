@@ -69,21 +69,23 @@ def load_export_config(recorded, overrides=None):
 
     export 下的布局、色带、显示范围、编码和播放设置与采集无关，
     不应被回合中旧的 export 快照覆盖。其他节保持保存值；旧记录缺失
-    的新增 numeric_export 节和 encoding_workers 单独补默认；缺少 hide_target
+    的新增 numeric_export 节、固定编码方式和存储执行选项单独补默认；缺少 hide_target
     的历史记录保留可见目标语义，不能被当前隐藏默认值改写。
     """
     result = deepcopy(recorded)
     current = load_config()
     result['export'] = current['export']
     result['scene'].setdefault('hide_target',target_is_hidden(recorded))
-    if 'encoding_workers' not in result['storage']:
-        result['storage']['encoding_workers']=current['storage']['encoding_workers']
+    for key in ('encoding_workers','overlap_episodes'):
+        result['storage'].setdefault(key,current['storage'][key])
     # 旧记录没有此独立导出格式；仅为新增字段补默认，不覆盖已保存的精度选择。
     if 'numeric_export' not in result['storage']:
         result['storage']['numeric_export'] = deepcopy(current['storage']['numeric_export'])
     elif 'rgb_bits' not in result['storage']['numeric_export']:
         # 新增选项未被历史配置明确选择时补默认；已保存位宽不得被当前默认覆盖。
         result['storage']['numeric_export']['rgb_bits'] = current['storage']['numeric_export']['rgb_bits']
+    for key in ('depth_encoding','flow_encoding'):
+        result['storage']['numeric_export'].setdefault(key,current['storage']['numeric_export'][key])
     if overrides:
         _merge(result, deepcopy(overrides))
     validate_config(result)

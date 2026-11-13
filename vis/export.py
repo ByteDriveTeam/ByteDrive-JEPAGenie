@@ -1,4 +1,4 @@
-"""导出紧凑数值包或兼容 NPY，以及组合或独立模态视频。
+"""通过统一帧解析器导出同精度紧凑包/NPY，以及组合或独立模态视频。
 
 模块: vis/export.py
 依赖: numpy, Pillow, imageio, data, src.reconstruction, config, vis.presentation
@@ -14,7 +14,7 @@ from PIL import Image
 import imageio.v2 as imageio
 from config import project_path, load_export_config, merge_config, target_is_hidden
 from data import EpisodeReader,ArrayArchiveWriter,frame_metadata
-from src.reconstruction import FrameResolver, FlowResolver
+from src.reconstruction import FrameResolver
 from .presentation import heatmap, labels_image, DepthDisplay, modality_images, compose_preview
 
 
@@ -67,7 +67,6 @@ def export_episode(path,output=None,indices=None,video=None,save_arrays=True,der
         if not explicit_modalities and settings['instance_view'] in ('flow','both'):
             requested.add('flow')
         include_flow = 'flow' in requested
-        requested.discard('flow')
         enabled_video = settings['video'] if video is None else video
         mode = settings['video_mode']
         if not enabled_video and not save_arrays:
@@ -123,18 +122,17 @@ def export_episode(path,output=None,indices=None,video=None,save_arrays=True,der
             context=reader.archive_context(cfg)
             archive=numeric_stack.enter_context(ArrayArchiveWriter(root/'arrays.h5',numeric,**context,
                 encoding_workers=cfg['storage'].get('encoding_workers'))) if save_arrays and numeric['format'] in ('compact','both') else None
-            flow_resolver = FlowResolver(resolver) if include_flow else None
             try:
                 for index in selected:
                     arrays,sources,diagnostics=resolver.resolve(index,requested)
                     frame=resolver.last_frame
                     calibration = getattr(resolver,'calibration',{})
-                    flow_pair = None
-                    if flow_resolver is not None:
-                        generated,flow_pair = flow_resolver.resolve(index)
-                        arrays.update(generated)
-                        sources.update(flow_resolver.sources)
-                        calibration = flow_pair['calibration']
+                    flow_pair = resolver.flow_pair if include_flow else None
+                    if include_flow:
+                        # 沿用导出清单的 geometry 来源标签；数值及几何复用只走统一解析器。
+                        sources={name:('geometry' if origin == 'reconstructed' and
+                            name.rsplit('/',1)[-1] in ('flow','flow_valid','flow_visible') else origin)
+                            for name,origin in sources.items()}
                     images = modality_images(arrays, depth_display, settings['force_scale_n'],
                         tangential=enabled_video and mode in ('separate', 'both'),
                         flow_scale=settings['flow_display']['max_displacement_px'])

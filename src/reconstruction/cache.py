@@ -2,7 +2,7 @@
 
 模块: src/reconstruction/cache.py
 依赖: h5py, json, pathlib
-读取配置: 已保存派生文件的 parameters.config（含 scene.hide_target）
+读取配置: 已保存派生文件的 parameters.config（含 scene.hide_target）和编码精度（忽略包表示）
 对外接口: DerivedCache, source_identity, matches_source
 """
 
@@ -34,6 +34,11 @@ def _render_parameters(cfg):
             'resolutions': {name: cfg['modalities'][name]['resolution'] for name in ('cube_force', 'table_force')}}
 
 
+def _numeric_parameters(settings):
+    """固定包表示不改变解码值；允许复用同精度的旧包或其他固定表示缓存。"""
+    return {name:value for name,value in settings.items() if name not in ('depth_encoding','flow_encoding')}
+
+
 class DerivedCache:
     """只打开匹配同一源文件和参数的派生缓存；不自动创建或修改文件。"""
     def __init__(self, reader, cfg, paths=None):
@@ -53,7 +58,8 @@ class DerivedCache:
                     compatible = matches_source(file, reader) and _render_parameters(parameters) == _render_parameters(cfg)
                     if compatible and file.attrs.get('array_archive_version') == 3:
                         from config import load_export_config
-                        compatible=json.loads(file.attrs['settings']) == load_export_config(cfg)['storage']['numeric_export']
+                        compatible=(_numeric_parameters(json.loads(file.attrs['settings'])) ==
+                                    _numeric_parameters(load_export_config(cfg)['storage']['numeric_export']))
                 except (KeyError, ValueError, TypeError):
                     compatible = False
                 if compatible:

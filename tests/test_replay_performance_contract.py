@@ -32,25 +32,25 @@ def test_online_and_cold_reconstruction_render_each_camera_pass_once(tmp_path,mo
     cfg=_metadata_config(tmp_path/'online')
     for setting in cfg['modalities'].values():
         setting['enabled']=True
-    calls=[];original=mujoco.Renderer.render
+    calls=[];original=mujoco.mjr_render
 
     def render(self,*args,**kwargs):
         calls.append(1)
         return original(self,*args,**kwargs)
 
-    monkeypatch.setattr(mujoco.Renderer,'render',render)
+    monkeypatch.setattr(mujoco,'mjr_render',render)
     online=collect(cfg,progress=None)[0]['path']
     with EpisodeReader(online) as reader:
         frames=reader.length
         assert all('seg_geom' not in name for name in reader.modality_names())
-    assert len(calls) == 3*frames+1  # RGB/Depth/Seg 各一次，加一张共享深度基准。
+    assert len(calls) == 2*frames+1  # RGB 一次、Depth/Seg 联合一次，加共享深度基准。
     cfg['storage']['output']=str(tmp_path/'metadata')
     for setting in cfg['modalities'].values():
         setting['enabled']=False
     source=collect(cfg,progress=None)[0]['path']
     calls.clear()
     reconstruct(source)
-    assert len(calls) == 3*frames+1
+    assert len(calls) == 2*frames+1
 
 
 @pytest.mark.parametrize('kind,size', [('box','0.065 0.035 0.025'), ('sphere','0.06'),

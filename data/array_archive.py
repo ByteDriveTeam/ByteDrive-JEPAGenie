@@ -2,7 +2,7 @@
 
 模块: data/array_archive.py
 依赖: h5py, numpy, config, data.array_codec, data.hdf5_io, 标准库
-读取配置: storage.numeric_export、write_mode、encoding_workers（写入时传入；读取使用文件内精度）
+读取配置: storage.numeric_export、write_mode、encoding_workers（写入时传入；旧设置缺少编码方式时补中央默认；读取使用文件内精度）
 对外接口: ArrayArchiveWriter, ArrayArchiveReader
 说明: 在线采集和离线合成共用数值包版本 3，读取兼容旧版本 1/2。
 """
@@ -29,6 +29,11 @@ class ArrayArchiveWriter:
         self.path=project_path(path)
         self.partial=self.path.with_suffix('.partial.h5')
         self.settings=deepcopy(settings)
+        if any(key not in self.settings for key in ('depth_encoding','flow_encoding')):
+            from config import load_config
+            defaults=load_config()['storage']['numeric_export']
+            for key in ('depth_encoding','flow_encoding'):
+                self.settings.setdefault(key,defaults[key])
         self.original_bytes=0
         self._pending=[]
         self._indices=set()
@@ -40,7 +45,7 @@ class ArrayArchiveWriter:
         self.asset_bundle=asset_bundle
         self.write_mode=write_mode
         self.flush_every=flush_every
-        # 数值包接口不隐式读取配置；调用方不指定时无需创建线程池。
+        # 线程数只由调用方传入；不指定时无需创建线程池。
         self.encoding_workers=encoding_workers
         self._executor=None
         if self.path.exists() or self.partial.exists():
@@ -156,10 +161,11 @@ class ArrayArchiveWriter:
         group.create_dataset(category+'/'+name,data=np.frombuffer(packet,np.uint8))
 
     def _encoding_arguments(self,category,name,baselines):
-        """基准和 HDF5 操作仅在主线程准备，工作线程只处理独立数组。"""
-        step=None;baseline=None;baseline_id=None
+        """基准和 HDF5 操作由回合写入线程准备，编码线程只处理独立数组。"""
+        step=None;baseline=None;baseline_id=None;encoding='runs'
         if category == 'arrays' and name.endswith('/depth'):
             step=self.settings['depth_step_m']
+            encoding=self.settings['depth_encoding']
             if baselines and name in baselines:
                 key=baselines[name]
                 previous=self._encoded_baselines.get(name)
@@ -169,8 +175,9 @@ class ArrayArchiveWriter:
                 baseline_id,baseline=previous[1]
         elif category == 'arrays' and name.endswith('/flow'):
             step=self.settings['flow_step_px']
+            encoding=self.settings['flow_encoding']
         bits=self.settings.get('rgb_bits',8) if category == 'arrays' and name.endswith('/rgb') else None
-        return step,baseline,baseline_id,self.settings['compression_level'],bits
+        return step,baseline,baseline_id,self.settings['compression_level'],bits,encoding
 
     def __enter__(self):
         return self

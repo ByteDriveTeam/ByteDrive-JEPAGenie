@@ -56,7 +56,7 @@ def test_quantized_baseline_preserves_nan_without_double_rounding():
     assert len(packet) < values.nbytes/20
 
 
-def test_sparse_flow_zero_noise_and_adaptive_dense_encoding():
+def test_sparse_flow_zero_noise_and_explicit_dense_encoding():
     rng=np.random.default_rng(0)
     values=rng.uniform(-1e-7,1e-7,(512,512,2)).astype(np.float32)
     values[40:48,32:64]=[.83,-.31];values[0,0]=np.nan
@@ -66,7 +66,7 @@ def test_sparse_flow_zero_noise_and_adaptive_dense_encoding():
     np.testing.assert_array_equal(restored[1:10],0)
     np.testing.assert_array_equal(np.isnan(restored),np.isnan(values))
     dense=rng.uniform(-400,400,(128,128,2)).astype(np.float32)
-    encoded=encode_array(dense,1/64)
+    encoded=encode_array(dense,1/64,encoding='dense')
     assert header(encoded)['mode'] == 'dense'
     assert np.max(np.abs(decode_array(encoded)-dense)) <= 1/128+1e-6
 
