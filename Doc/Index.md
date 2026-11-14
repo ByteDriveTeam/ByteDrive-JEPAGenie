@@ -10,7 +10,7 @@
 - `requirements-lock.txt` — 固定验收环境中的精确依赖版本。
 - `config/default.yaml` — 集中维护仿真、场景、随机化、传感、存储和导出默认值。
 - `config/schema.py` — 校验统一配置的字段、范围与跨字段约束。
-- `config/__init__.py` — 提供统一加载、递归覆盖、目标隐藏历史兼容及项目路径解析。
+- `config/__init__.py` — 提供统一加载、递归覆盖、目标隐藏/控制策略历史兼容及项目路径解析。
 - `src/__init__.py` — 声明采集核心包职责。
 - `src/cli.py` — 提供采集、检查、重建及自动识别文件/目录的导出命令。
 - `src/scene/__init__.py` — 导出场景定义、内置模板和场景加载接口。
@@ -22,28 +22,28 @@
 - `src/physics/__init__.py` — 导出同步快照、恢复及属性追踪接口。
 - `src/physics/snapshot.py` — 记录同一时刻的完整状态、加速度、实体运动与接触结果。
 - `src/control/__init__.py` — 导出动作、任务指标及控制器接口。
-- `src/control/policy.py` — 实现持续随机 WASD、反馈规划及按动作段混合探索。
+- `src/control/policy.py` — 实现默认几何反馈、可选预测推动、持续随机 WASD 及按动作段混合探索。
 - `src/sensors/__init__.py` — 导出相机模态、联合渲染和稠密力估计接口。
 - `src/sensors/camera.py` — 统一目标可见性，生成相机模态、标定和深度基准并复用未量化几何。
 - `src/sensors/rendering.py` — 使用公开 OpenGL 接口联合绘制和读回 Depth/Seg，兼容独立相机模态。
-- `src/sensors/force.py` — 将接触合力按穿透权重估计为力图，复用静态网格并限制有效区域叠加。
+- `src/sensors/force.py` — 按穿透权重生成力图，复用网格/工作区并跳过无接触面计算。
 - `src/recording/__init__.py` — 导出完整采集流程和外部记录会话。
 - `src/recording/collector.py` — 协调持续采集、目标事件及有界跨回合编码重叠，管理物理和渲染资源。
 - `src/reconstruction/__init__.py` — 导出统一帧解析、派生数据及几何光流接口。
-- `src/reconstruction/resolver.py` — 复用已存模态，提供几何快照、基准及带累计补丁的同格式补齐回合。
+- `src/reconstruction/resolver.py` — 复用已存模态及恢复状态，准备几何/基准并生成带累计补丁的同格式回合。
 - `src/reconstruction/flow.py` — 按逐几何姿态计算前向光流，精确匹配后复用静态投影并逐帧检查可见性。
 - `src/reconstruction/cache.py` — 校验源文件、渲染参数和数值精度，跨编码表示复用完整派生缓存。
 - `data/__init__.py` — 导出回合读写、资产存储和紧凑数值包读写接口。
 - `data/storage.py` — 在线采集适配统一紧凑回合格式，并兼容旧版读取和场景资产。
 - `data/hdf5_io.py` — 将完整内存 HDF5 镜像单次写为新磁盘文件并拒绝覆盖。
-- `data/array_codec.py` — 固定表示单次编码离散 RGB、量化深度基准残差、稀疏光流和无损数值数组。
-- `data/array_archive.py` — 统一紧凑回合读写、内嵌资产和有界并行数组编码，保持 HDF5 顺序写入。
+- `data/array_codec.py` — 编解码离散 RGB、量化深度残差/光流和无损数组，并校验可复用载荷。
+- `data/array_archive.py` — 统一紧凑读写、并行编码/载荷复用、帧回填和有界元数据缓存，保持 HDF5 顺序写入。
 - `data/checks/__init__.py` — 导出输出帧数据契约检查。
 - `data/checks/frame_checks.py` — 检查物理数组的维度、精度和有限性。
 - `vis/__init__.py` — 导出单回合与数据集批量可视化接口。
-- `vis/export.py` — 统一通过帧解析器导出同精度紧凑包/NPY、组合/独立视频及完整清单。
+- `vis/export.py` — 通过统一解析器按需导出数值/视频，复用同设置载荷并跳过无消费者的显示图。
 - `vis/batch.py` — 递归查找原始回合，按源路径批量导出并记录成功、跳过和失败清单。
-- `vis/presentation.py` — 生成主视图、固定深度增强、稳定标签伪色和固定方向/位移光流显示图。
+- `vis/presentation.py` — 独立准备深度范围，生成主视图、深度增强、标签伪色和光流显示图。
 - `scripts/__init__.py` — 声明独立验证与外部示例脚本包。
 - `scripts/external_example.py` — 演示外部场景工厂和状态式动作插件。
 - `scripts/benchmark.py` — 关闭探索混合，测量固定种子下初始单目标反馈策略成功率。
@@ -52,13 +52,13 @@
 - `scripts/profile_pipeline.py` — 对单/多回合采集、冷重建和已存读取计时，支持实现快照及数值/载荷对照。
 - `tests/test_system.py` — 验证配置、随机化、加速度、接触力、存储及重建契约。
 - `tests/test_clutter_segmentation.py` — 验证杂物物理、同类多实例和两种 Seg 独立采集及重建。
-- `tests/test_replay_performance_contract.py` — 验证力图裁剪/叠加一致、相机无重复渲染和派生缓存有效性。
+- `tests/test_replay_performance_contract.py` — 验证力图/渲染/缓存契约、无重复帧读取和编码载荷复用。
 - `tests/test_visual_export.py` — 验证 RGB/Depth 主视图面积、深度增强及独立视频的原始尺寸和数值契约。
 - `tests/test_batch_export.py` — 验证批量源目录映射、逐回合配置与缓存、视频解码和失败隔离。
 - `tests/test_optical_flow.py` — 验证光流投影、缓存失效、相机运动、可见性、标签与着色契约。
-- `tests/test_scene_coverage.py` — 验证全桌面可放区域、交互布局、持续动作及动态目标精确重建。
-- `tests/test_array_archive.py` — 验证数值误差、RGB 离散量化、基准复用、物理无损及新旧格式兼容。
-- `tests/test_episode_buffering.py` — 验证内存缓冲、单次写盘、流式/并行编码一致和 HDF5 主线程约束。
+- `tests/test_scene_coverage.py` — 验证采样/探索/动态目标、无预演反馈及预测工作区隔离。
+- `tests/test_array_archive.py` — 验证数值误差、基准/载荷复用校验、物理无损及新旧格式兼容。
+- `tests/test_episode_buffering.py` — 验证内存缓冲、稀疏帧直接回填、单次写盘、并行一致和 HDF5 线程约束。
 - `tests/test_unified_episode.py` — 验证在线/离线编码一致、独立资产、稀疏帧号、旧版迁移和相机/精度覆盖。
 - `tests/test_target_visibility.py` — 验证目标隐藏贯穿采集/重建/导出/缓存与外部场景，目标仅保留元数据。
 - `tests/test_collection_pipeline.py` — 验证联合渲染精度、固定编码、回合重叠及各模态独立采集/重建/导出。

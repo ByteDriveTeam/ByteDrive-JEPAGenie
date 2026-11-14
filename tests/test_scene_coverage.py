@@ -79,6 +79,75 @@ def test_random_and_feedback_exploration_use_reproducible_sustained_actions():
     assert policy.mode == 'approach'
 
 
+def test_feedback_push_uses_no_internal_simulation_and_preserves_live_state(monkeypatch):
+    from src.control import apply_action
+    from src.physics import advance
+    cfg=load_config(overrides={'controller':{'exploration_probability':0}})
+    streams=np.random.SeedSequence(0).spawn(3)
+    spec=load_scene(cfg,np.random.default_rng(streams[0]));model=spec.compile();data=mujoco.MjData(model)
+    advance(model,data,300)
+    policy=make_controller(cfg,np.random.default_rng(streams[1]));modes=set()
+    def forbidden(*args,**kwargs):
+        raise AssertionError('反馈推动不应执行物理预演')
+    for _ in range(100):
+        mujoco.mj_fwdPosition(model,data);mujoco.mj_fwdVelocity(model,data)
+        before=(data.qpos.copy(),data.qvel.copy(),data.ctrl.copy(),data.qacc_warmstart.copy())
+        with monkeypatch.context() as patch:
+            patch.setattr(mujoco,'mj_step',forbidden)
+            action=policy.choose(model,data,spec.task)
+        for name,expected in zip(('qpos','qvel','ctrl','qacc_warmstart'),before):
+            np.testing.assert_array_equal(getattr(data,name),expected)
+        modes.add(policy.mode)
+        apply_action(model,data,spec.task,action);advance(model,data,20)
+    assert 'push' in modes
+
+
+def test_predictive_workspace_reuse_matches_fresh_controller_and_live_data():
+    from src.control import apply_action
+    from src.physics import advance
+    cfg=load_config(overrides={'controller':{'exploration_probability':0,'push_mode':'predictive','prediction_frames':1}})
+    streams=np.random.SeedSequence(0).spawn(3)
+    spec=load_scene(cfg,np.random.default_rng(streams[0]));model=spec.compile();data=mujoco.MjData(model)
+    advance(model,data,300)
+    reused=make_controller(cfg,np.random.default_rng(1))
+    direction=np.asarray(spec.task['goal'])-data.xipos[model.body('t').id,:2]
+    direction/=np.linalg.norm(direction)
+    for _ in range(4):
+        before=(data.qpos.copy(),data.qvel.copy(),data.qacc_warmstart.copy())
+        actual=reused._predict(model,data,spec.task,direction)
+        fresh=make_controller(cfg,np.random.default_rng(1))
+        assert actual == fresh._predict(model,data,spec.task,direction)
+        for name,expected in zip(('qpos','qvel','qacc_warmstart'),before):
+            np.testing.assert_array_equal(getattr(data,name),expected)
+        apply_action(model,data,spec.task,actual);advance(model,data,20)
+
+
+@pytest.mark.parametrize('override',[
+    {'controller':{'push_mode':'unknown'}},
+    {'controller':{'push_alignment_m':0}},
+])
+def test_feedback_push_config_rejects_invalid_settings(override):
+    with pytest.raises(ValueError):
+        load_config(overrides=override)
+
+
+def test_historical_controller_identity_is_preserved_without_mutating_config():
+    from config import load_export_config,merge_config
+    recorded=load_config()
+    del recorded['controller']['push_mode']
+    del recorded['controller']['push_alignment_m']
+    effective=load_export_config(recorded)
+    assert effective['controller']['push_mode'] == 'predictive'
+    assert effective['controller']['push_alignment_m'] == load_config()['controller']['push_alignment_m']
+    assert 'push_mode' not in recorded['controller']
+    selected=load_export_config(recorded,{'controller':{'push_mode':'feedback'}})
+    assert selected['controller']['push_mode'] == 'feedback'
+    selected=merge_config(recorded,{'controller':{'push_mode':'feedback','push_alignment_m':.03}})
+    assert selected['controller']['push_mode'] == 'feedback'
+    assert selected['controller']['push_alignment_m'] == .03
+    assert 'push_alignment_m' not in recorded['controller']
+
+
 def test_goal_changes_are_frame_aligned_and_reconstruct_exactly(tmp_path):
     cfg=load_config(overrides={
         'simulation':{'duration_s':0.3},'controller':{'mode':'random','goal_resample_s':0.1},

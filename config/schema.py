@@ -80,8 +80,10 @@ def validate_config(cfg: dict) -> None:
         raise ValueError('controller.mode: 必须是 random/feedback/plugin')
     if ctrl['mode'] == 'plugin' and not ctrl['plugin']:
         raise ValueError('controller.plugin: 插件模式必须提供 module:factory')
+    if ctrl.get('push_mode','predictive') not in ('feedback','predictive'):
+        raise ValueError('controller.push_mode: 必须为 feedback/predictive')
     for key, value in ctrl.items():
-        if key not in ('mode', 'plugin', 'action_hold_s', 'exploration_probability', 'goal_resample_s'):
+        if key not in ('mode', 'plugin', 'push_mode', 'action_hold_s', 'exploration_probability', 'goal_resample_s'):
             positive(value, f'controller.{key}')
     if 'action_hold_s' in ctrl:
         interval(ctrl['action_hold_s'],'controller.action_hold_s')

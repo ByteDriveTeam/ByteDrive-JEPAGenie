@@ -3,7 +3,7 @@
 模块: data/array_codec.py
 依赖: numpy, zlib, json, struct
 读取配置: 参数中的量化步长、RGB 位宽、固定编码方式和压缩等级
-对外接口: encode_array, decode_array, quantize, canonical_array
+对外接口: encode_array, decode_array, inspect_packet, quantize, canonical_array
 说明: 编码版本独立于原回合格式；量化越界回退无损，NaN 掩码独立保留。
 """
 
@@ -138,8 +138,8 @@ def encode_array(array, step=None, baseline=None, baseline_id=None, level=6,rgb_
                   'lengths':_shuffle(lengths.astype(index_dtype)),'values':_shuffle(selected)},level)
 
 
-def decode_array(packet, baseline_loader=None):
-    """恢复原形状/dtype/NaN；只读取包内精度，解码不依赖当前默认配置。"""
+def inspect_packet(packet):
+    """校验编码包并返回头及压缩载荷偏移；归档复用不需要解压数组。"""
     packet=bytes(packet)
     if len(packet)<12 or packet[:4] != b'JGA1':
         raise ValueError('无效的数值编码包')
@@ -149,7 +149,14 @@ def decode_array(packet, baseline_loader=None):
     header=json.loads(packet[12:12+size])
     if header['version'] not in (1,2):
         raise ValueError('不支持的数值编码版本')
-    payload=zlib.decompress(packet[12+size:])
+    return header,12+size
+
+
+def decode_array(packet, baseline_loader=None):
+    """恢复原形状/dtype/NaN；只读取包内精度，解码不依赖当前默认配置。"""
+    packet=bytes(packet)
+    header,offset=inspect_packet(packet)
+    payload=zlib.decompress(packet[offset:])
     parts={name:payload[offset:offset+length] for name,(offset,length) in header['parts'].items()}
     shape=tuple(header['shape']);dtype=np.dtype(header['dtype']);mode=header['mode']
     count=int(np.prod(shape,dtype=np.int64))
@@ -177,7 +184,8 @@ def decode_array(packet, baseline_loader=None):
         else:
             starts=_unshuffle(parts['starts'],ids_dtype,(header['runs'],)).astype(np.int64)
             lengths=_unshuffle(parts['lengths'],ids_dtype,(header['runs'],)).astype(np.int64)
-            indices=np.concatenate([np.arange(start,start+length) for start,length in zip(starts,lengths)]) if len(starts) else np.empty(0,np.int64)
+            offsets=np.cumsum(lengths)-lengths
+            indices=np.repeat(starts-offsets,lengths)+np.arange(header['count'],dtype=np.int64)
         flat[indices]=_unshuffle(parts['values'],integer_dtype,(header['count'],channels))
         quantized=flat.reshape(shape)
     else:

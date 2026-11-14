@@ -81,10 +81,13 @@ class DerivedCache:
         for file in self.files:
             archive=self.archives.get(file.filename)
             if archive is not None:
-                if index not in archive.indices or f'{group_path}/arrays/{name}' not in file:
+                if index not in archive.index_set:
+                    continue
+                value=archive.array(index,name,missing_ok=True)
+                if value is None:
                     continue
                 metadata=archive.metadata(index)
-                return archive.array(index,name),{'calibration':metadata['calibration'],'diagnostics':metadata['force_diagnostics'],
+                return value,{'calibration':metadata['calibration'],'diagnostics':metadata['force_diagnostics'],
                                                  'flow_pair':metadata.get('flow_pair')}
             path = group_path+'/'+name
             if path not in file:

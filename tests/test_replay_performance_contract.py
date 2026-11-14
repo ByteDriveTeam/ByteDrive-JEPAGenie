@@ -189,3 +189,51 @@ def test_label_lookup_preserves_dense_and_sparse_colors():
             if value:
                 expected[labels == value] = np.rint(np.asarray(colorsys.hsv_to_rgb((value*0.618033988749895) % 1,.75,.95))*255).astype(np.uint8)
         np.testing.assert_array_equal(labels_image(labels), expected)
+
+
+def test_stored_flow_reads_each_physics_frame_once_and_metadata_is_independent(tmp_path,monkeypatch):
+    cfg=_metadata_config(tmp_path)
+    for setting in cfg['modalities'].values():
+        setting['enabled']=True
+    source=collect(cfg,progress=None)[0]['path'];calls=[]
+    original=EpisodeReader.frame
+    def counted(self,index):
+        calls.append(index);return original(self,index)
+    monkeypatch.setattr(EpisodeReader,'frame',counted)
+    with EpisodeReader(source) as reader,FrameResolver(reader) as resolver:
+        for index in range(reader.length):
+            _,sources,_=resolver.resolve(index)
+            assert set(sources.values()) == {'recorded'}
+        assert calls == list(range(reader.length))
+        metadata=reader.archive.metadata(0)
+        metadata['event']['goal'][0]=12345
+        assert reader.archive.metadata(0)['event']['goal'][0] != 12345
+
+
+def test_numeric_export_reuses_packets_without_visualization_encoding_or_rendering(tmp_path,monkeypatch):
+    import data.array_archive as archive_module
+    import vis.export as export_module
+    cfg=_metadata_config(tmp_path/'source')
+    for setting in cfg['modalities'].values():
+        setting['enabled']=True
+    source=collect(cfg,progress=None)[0]['path']
+    def forbidden(*args,**kwargs):
+        raise AssertionError('已存同设置数值导出不应生成显示图、编码或渲染')
+    monkeypatch.setattr(export_module,'modality_images',forbidden)
+    monkeypatch.setattr(archive_module,'encode_array',forbidden)
+    monkeypatch.setattr(CameraSuite,'render',forbidden)
+    monkeypatch.setattr(CameraSuite,'depth_baselines',forbidden)
+    target=export_episode(source,tmp_path/'export',indices=[5,0,2],video=False)
+    import json
+    manifest=json.loads((target/'manifest.json').read_text(encoding='utf-8'))
+    assert manifest['depth_display']['ranges_m']['overhead']
+    with ArrayArchiveReader(source) as original,ArrayArchiveReader(target/'arrays.h5') as actual:
+        assert actual.indices == [0,2,5]
+        for index in actual.indices:
+            for name in actual.array_names(index):
+                key=f'frames/{index:08d}/arrays/{name}'
+                np.testing.assert_array_equal(actual.file[key][:],original.file[key][:])
+                np.testing.assert_array_equal(actual.array(index,name),original.array(index,name))
+            for name in ('state','qacc','qacc_warmstart','bodies','contacts'):
+                assert actual.physics(index,name).tobytes() == original.physics(index,name).tobytes()
+            assert actual.metadata(index)['flow_pair'] == original.metadata(index)['flow_pair']

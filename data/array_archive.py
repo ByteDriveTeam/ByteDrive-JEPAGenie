@@ -1,4 +1,4 @@
-"""统一保存自包含紧凑回合，复用静态基准并提供按帧读取。
+"""统一紧凑回合读写、载荷/基准复用、直接帧回填和有界元数据缓存。
 
 模块: data/array_archive.py
 依赖: h5py, numpy, config, data.array_codec, data.hdf5_io, 标准库
@@ -10,6 +10,7 @@
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
+from dataclasses import dataclass
 import hashlib
 import json
 import struct
@@ -19,8 +20,15 @@ import h5py
 import numpy as np
 from config import project_path
 
-from .array_codec import encode_array,decode_array,quantize
+from .array_codec import encode_array,decode_array,inspect_packet,quantize
 from .hdf5_io import save_memory_hdf5
+
+
+@dataclass(frozen=True)
+class _EncodedArray:
+    """归档拥有的已校验载荷；与调用方可变 ndarray 明确区分。"""
+    packet: bytes
+    nbytes: int
 
 
 class ArrayArchiveWriter:
@@ -36,9 +44,11 @@ class ArrayArchiveWriter:
                 self.settings.setdefault(key,defaults[key])
         self.original_bytes=0
         self._pending=[]
+        self._pending_positions={}
         self._indices=set()
         self._raw_baselines={}
         self._encoded_baselines={}
+        self._copied_baselines={}
         self.closed=False
         self.file=None
         self.attributes=deepcopy(attributes or {})
@@ -108,13 +118,48 @@ class ArrayArchiveWriter:
         copied_arrays={name:np.array(value,copy=True) for name,value in arrays.items()}
         copied_physics={name:np.array(value,copy=True) for name,value in physics.items()}
         metadata_json=json.dumps(metadata,ensure_ascii=False,allow_nan=False)
-        entry=(index,copied_arrays,copied_physics,metadata_json,references)
+        size=sum(value.nbytes for values in (copied_arrays,copied_physics) for value in values.values())
+        self._queue_frame(index,copied_arrays,copied_physics,metadata_json,references,size)
+
+    def can_copy_from(self,source):
+        """仅复用精度、表示、压缩等设置完全相同的包；format 只控制导出产物。"""
+        relevant=lambda settings:{key:value for key,value in settings.items() if key != 'format'}
+        return (source is not None and source.file.attrs.get('array_archive_version') == 3 and
+                relevant(source.settings) == relevant(self.settings))
+
+    def write_encoded(self,index,source,names,metadata):
+        """拥有并复用已存模态、无损物理和引用基准；元数据仍按当前选择生成。"""
+        if not self.can_copy_from(source):
+            raise ValueError('编码载荷设置不匹配，必须重新编码')
+        if self.closed or index in self._indices:
+            raise ValueError('无法写入已关闭或重复帧')
+        values={'arrays':{},'physics':{}};baselines={};size=0
+        for category,selected in (('arrays',names),('physics',('state','qacc','qacc_warmstart','bodies','contacts'))):
+            for name in selected:
+                packet=source.file[f'frames/{index:08d}/{category}/{name}'][:].tobytes()
+                header,_=inspect_packet(packet)
+                count=int(np.prod(header['shape'],dtype=np.int64))*np.dtype(header['dtype']).itemsize
+                values[category][name]=_EncodedArray(packet,count);size+=count
+                key=header.get('baseline')
+                if key is not None and key not in baselines:
+                    if key not in self._copied_baselines:
+                        baseline=source.file['baselines/'+key][:].tobytes()
+                        inspect_packet(baseline)
+                        self._copied_baselines[key]=baseline
+                    baselines[key]=self._copied_baselines[key]
+        self._queue_frame(index,values['arrays'],values['physics'],
+                          json.dumps(metadata,ensure_ascii=False,allow_nan=False),baselines,size)
+
+    def _queue_frame(self,index,arrays,physics,metadata_json,baselines,size):
+        """接收已拥有的数组或载荷，统一处理缓冲、帧序号及流式提交点。"""
+        entry=(index,arrays,physics,metadata_json,baselines)
         if self.write_mode == 'stream':
             self._write_frame(*entry)
         else:
+            self._pending_positions[index]=len(self._pending)
             self._pending.append(entry)
         self._indices.add(index)
-        self.original_bytes+=sum(value.nbytes for values in (copied_arrays,copied_physics) for value in values.values())
+        self.original_bytes+=size
         if self.write_mode == 'stream' and self.flush_every and len(self._indices)%self.flush_every == 0:
             self.file.flush();self.file.attrs['committed_frames']=len(self._indices);self.file.flush()
 
@@ -124,15 +169,13 @@ class ArrayArchiveWriter:
             raise ValueError('无法补齐未提交或已关闭的帧')
         copied={name:np.array(value,copy=True) for name,value in arrays.items()}
         if self.write_mode == 'episode':
-            for position,entry in enumerate(self._pending):
-                if entry[0] == index:
-                    frame_index,values,physics,metadata,baselines=entry
-                    if values.keys() & copied.keys():
-                        raise ValueError('模态已存在，拒绝覆盖')
-                    values.update(copied)
-                    meta=json.loads(metadata);meta.update(metadata_updates or {})
-                    self._pending[position]=(frame_index,values,physics,json.dumps(meta,ensure_ascii=False,allow_nan=False),baselines)
-                    break
+            position=self._pending_positions[index]
+            frame_index,values,physics,metadata,baselines=self._pending[position]
+            if values.keys() & copied.keys():
+                raise ValueError('模态已存在，拒绝覆盖')
+            values.update(copied)
+            meta=json.loads(metadata);meta.update(metadata_updates or {})
+            self._pending[position]=(frame_index,values,physics,json.dumps(meta,ensure_ascii=False,allow_nan=False),baselines)
         else:
             group=self.file[f'frames/{index:08d}']
             for name,value in copied.items():
@@ -145,10 +188,15 @@ class ArrayArchiveWriter:
         """用共享编码器压缩一帧，写入已打开的同一 HDF5 文件。"""
         group=self.file.create_group(f'frames/{index:08d}')
         group.create_dataset('metadata',data=metadata_json,dtype=h5py.string_dtype('utf-8'))
+        for key,packet in baselines.items():
+            if isinstance(packet,bytes) and 'baselines/'+key not in self.file:
+                self.file.create_dataset('baselines/'+key,data=np.frombuffer(packet,np.uint8))
         jobs=[]
         for category,values in (('arrays',arrays),('physics',physics)):
             for name,array in values.items():
-                if self._executor is None:
+                if isinstance(array,_EncodedArray):
+                    group.create_dataset(category+'/'+name,data=np.frombuffer(array.packet,np.uint8))
+                elif self._executor is None:
                     self._encode_dataset(group,category,name,array,baselines)
                 else:
                     future=self._executor.submit(encode_array,array,*self._encoding_arguments(category,name,baselines))
@@ -206,7 +254,8 @@ class ArrayArchiveWriter:
                 self._executor=None
             if self.file is not None and self.file.id.valid:
                 self.file.close()
-            self._pending.clear();self._raw_baselines.clear();self._encoded_baselines.clear();self.closed=True
+            self._pending.clear();self._pending_positions.clear();self._raw_baselines.clear();self._encoded_baselines.clear()
+            self._copied_baselines.clear();self.closed=True
         if kind is None:
             if self.path.exists():
                 raise FileExistsError(f'拒绝覆盖数值导出包: {self.path}')
@@ -223,9 +272,11 @@ class ArrayArchiveReader:
             self.indices=[int(key) for key in sorted(self.file['frames'])]
             if allow_partial:
                 self.indices=self.indices[:int(self.file.attrs.get('committed_frames',len(self.indices)))]
+            self.index_set=set(self.indices)
             self.settings=json.loads(self.file.attrs['settings'])
             self.description=json.loads(self.file['description'].asstr()[()]) if 'description' in self.file else {}
             self._baselines=OrderedDict()
+            self._metadata=OrderedDict()
         except BaseException:
             self.file.close();raise
 
@@ -237,17 +288,24 @@ class ArrayArchiveReader:
             self._baselines.popitem(last=False)
         return self._baselines[key]
 
-    def array(self,index,name):
+    def array(self,index,name,*,missing_ok=False):
         """按源帧号和原模态名返回 ndarray，例如 overhead/depth。"""
-        return decode_array(self.file[f'frames/{index:08d}/arrays/{name}'][:],self._baseline)
+        path=f'frames/{index:08d}/arrays/{name}'
+        dataset=self.file.get(path) if missing_ok else self.file[path]
+        return decode_array(dataset[:],self._baseline) if dataset is not None else None
 
     def physics(self,index,name):
         """读取无损 state/qacc/qacc_warmstart/bodies/contacts。"""
         return decode_array(self.file[f'frames/{index:08d}/physics/{name}'][:])
 
     def metadata(self,index):
-        """返回当前帧事件、动作、标定、来源和光流配对。"""
-        return json.loads(self.file[f'frames/{index:08d}/metadata'].asstr()[()])
+        """缓存最近两帧 JSON；返回独立副本，调用方修改不污染后续读取。"""
+        if index not in self._metadata:
+            self._metadata[index]=json.loads(self.file[f'frames/{index:08d}/metadata'].asstr()[()])
+        self._metadata.move_to_end(index)
+        while len(self._metadata)>2:
+            self._metadata.popitem(last=False)
+        return deepcopy(self._metadata[index])
 
     def array_names(self,index=None):
         """列出指定源帧或所有帧拥有的模态名称。"""

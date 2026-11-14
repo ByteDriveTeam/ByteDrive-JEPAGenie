@@ -39,8 +39,8 @@ def project_flow(current, following, camera, projection_cache=None):
     if not len(ids):
         return flow,valid,visible
     z = depth[y,x]
-    # 静态表面重复像素沿用此前实际计算的 float64 投影，保留浮点结果，
-    # 不把微小位移近似为零；遮挡和可见性仍逐帧重新计算。
+    # 精确匹配的静态像素复用 float64 像素投影与几何有效性，
+    # 不把微小位移近似为零；下一帧遮挡和可见性仍逐帧重新计算。
     previous=projection_cache.get(camera) if projection_cache is not None else None
     reuse=np.zeros(len(ids),bool)
     fixed=(np.all(current['positions'] == following['positions'],axis=1) &
@@ -54,9 +54,11 @@ def project_flow(current, following, camera, projection_cache=None):
                   np.all(previous['rotations'] == current['rotations'],axis=(1,2)) &
                   np.all(previous['sizes'] == current['sizes'],axis=1))
         reuse=eligible[ids] & previous['valid'][y,x] & (previous['geom'][y,x] == ids) & (previous['depth'][y,x] == z)
-    projected=np.empty((len(ids),3),np.float64)
+    coordinates=np.empty((len(ids),3),np.float64)
+    stable=np.empty(len(ids),bool)
     if reuse.any():
-        projected[reuse]=previous['projected'][y[reuse],x[reuse]]
+        coordinates[reuse]=previous['coordinates'][y[reuse],x[reuse]]
+        stable[reuse]=previous['stable'][y[reuse],x[reuse]]
     fresh=~reuse
     if fresh.any():
         xx,yy,zz,gids=x[fresh],y[fresh],z[fresh],ids[fresh]
@@ -65,19 +67,26 @@ def project_flow(current, following, camera, projection_cache=None):
         world = points @ (np.asarray(first['camera_to_world_R']) @ flip).T + first['camera_to_world_t']
         local = np.einsum('ni,nij->nj', world-current['positions'][gids], current['rotations'][gids])
         moved = np.einsum('nij,nj->ni', following['rotations'][gids],local) + following['positions'][gids]
-        projected[fresh] = (moved-second['camera_to_world_t']) @ np.asarray(second['camera_to_world_R']) @ flip
+        projected = (moved-second['camera_to_world_t']) @ np.asarray(second['camera_to_world_R']) @ flip
+        good=np.all(current['sizes'][gids] == following['sizes'][gids],axis=1)
+        good &= np.isfinite(projected).all(axis=1) & (projected[:,2] >= second['near']) & (projected[:,2] < second['far'])
+        K2=np.asarray(second['K'])
+        denom=np.where(good,projected[:,2],1)
+        coordinates[fresh,0]=projected[:,0]/denom*K2[0,0]+K2[0,2]
+        coordinates[fresh,1]=projected[:,1]/denom*K2[1,1]+K2[1,2]
+        coordinates[fresh,2]=projected[:,2]
+        stable[fresh]=good
     if projection_cache is not None:
-        image=(previous['projected'] if previous is not None and previous['depth'].shape == depth.shape
+        image=(previous['coordinates'] if previous is not None and previous['depth'].shape == depth.shape
                else np.empty((*depth.shape,3),np.float64))
-        image[y,x]=projected
-        projection_cache[camera]={'projected':image,'geom':geom.copy(),'depth':depth.copy(),'valid':mask.copy(),
+        stability=(previous['stable'] if previous is not None and previous['depth'].shape == depth.shape
+                   else np.empty(depth.shape,bool))
+        image[y,x]=coordinates;stability[y,x]=stable
+        projection_cache[camera]={'coordinates':image,'stable':stability,'geom':geom.copy(),'depth':depth.copy(),'valid':mask.copy(),
             'fixed':fixed,'positions':current['positions'].copy(),'rotations':current['rotations'].copy(),
             'sizes':current['sizes'].copy(),'first':deepcopy(first),'second':deepcopy(second)}
-    stable = np.all(current['sizes'][ids] == following['sizes'][ids], axis=1)
-    stable &= np.isfinite(projected).all(axis=1) & (projected[:,2] >= second['near']) & (projected[:,2] < second['far'])
+    u,v,projected_depth=coordinates.T
     K2 = np.asarray(second['K'])
-    denom = np.where(stable,projected[:,2],1)
-    u,v = projected[:,0]/denom*K2[0,0]+K2[0,2],projected[:,1]/denom*K2[1,1]+K2[1,2]
     flow[y[stable],x[stable]] = np.column_stack((u-x,v-y))[stable]
     valid[y[stable],x[stable]] = True
     next_depth = following['arrays'][camera+'/depth']
@@ -85,9 +94,9 @@ def project_flow(current, following, camera, projection_cache=None):
     inside = stable & (u >= 0) & (u <= next_depth.shape[1]-1) & (v >= 0) & (v <= next_depth.shape[0]-1)
     selected = np.flatnonzero(inside)
     px,py = np.rint(u[selected]).astype(int),np.rint(v[selected]).astype(int)
-    tolerance = projected[selected,2]/min(K2[0,0],K2[1,1]) + 1e-5
+    tolerance = projected_depth[selected]/min(K2[0,0],K2[1,1]) + 1e-5
     same_surface = (next_geom[py,px] == ids[selected]) & following['arrays'][camera+'/depth_valid'][py,px]
-    same_surface &= np.abs(next_depth[py,px]-projected[selected,2]) <= tolerance
+    same_surface &= np.abs(next_depth[py,px]-projected_depth[selected]) <= tolerance
     visible[y[selected],x[selected]] = same_surface
     return flow,valid,visible
 
@@ -119,7 +128,7 @@ class FlowResolver:
             self.frames.popitem(last=False)
         return self.frames[index]
 
-    def resolve(self, index):
+    def resolve(self, index, frame=None):
         """返回逐相机 flow/flow_valid/flow_visible，以及帧配对、时间与标定。"""
         if index < 0:
             index += self.resolver.reader.length
@@ -146,7 +155,7 @@ class FlowResolver:
                 pair=reader.archive.metadata(source).get('flow_pair') or pair
             if pair:
                 self.sources=origins
-                return recorded,{**pair,'calibration':calibration or reader.frame(index)['calibration']}
+                return recorded,{**pair,'calibration':calibration or (frame if frame is not None else reader.frame(index))['calibration']}
         current = self._frame(index)
         following = self._frame(index+1) if index+1 < self.resolver.reader.length else None
         if following is not None and following['index'] != current['index']+1:

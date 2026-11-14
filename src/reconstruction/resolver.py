@@ -1,4 +1,4 @@
-"""复用已存数据，缺失时用精确帧状态和保存的接触力生成模态。
+"""复用已存模态/恢复状态，按需补齐几何与基准并归档同格式回合。
 
 模块: src/reconstruction/resolver.py
 依赖: data, src.physics, src.scene, src.sensors, h5py, numpy, 标准库
@@ -35,6 +35,8 @@ class FrameResolver:
         self._base_fields = {name: getattr(self.model, name).copy() for name in MODEL_FIELDS}
         self._data = mujoco.MjData(self.model)
         self._constants_changed = False
+        self._restored_frame=None
+        self._prepared_baselines=None
         self.camera_parameters_compatible=self.cfg['cameras'] == reader.cfg['cameras']
         self.camera_compatible=(self.camera_parameters_compatible and
                                 target_is_hidden(self.cfg) == target_is_hidden(reader.cfg))
@@ -61,7 +63,7 @@ class FrameResolver:
         self.flow_pair=None
         self._geometry_frames=OrderedDict()
 
-    def resolve(self,index,names=None):
+    def resolve(self,index,names=None,*,prepare_baselines=False):
         """返回数组、逐数组来源、力诊断；names 默认请求全部相机和力模态。"""
         wanted=set(['rgb','depth','flow','seg','cube_force','table_force'] if names is None else names)
         if 'seg' in wanted:
@@ -74,6 +76,7 @@ class FrameResolver:
         if unknown:
             raise ValueError(f'未知重建模态: {sorted(unknown)}')
         frame=self.reader.frame(index)
+        self._prepared_baselines=None
         self.last_frame = frame
         index = frame['index']
         self.calibration=frame['calibration']
@@ -137,11 +140,15 @@ class FrameResolver:
                 for name,value in generated.items():
                     if name not in arrays:
                         arrays[name]=value; sources[name]='reconstructed'
+        if prepare_baselines and any(name.endswith('/depth') for name in arrays):
+            # 在光流读取相邻几何、改变当前恢复状态前准备归档需要的基准。
+            self._prepared_baselines=(index,tuple(self.numeric['baseline_classes']),
+                self.cameras.depth_baselines(self._restore_frame(frame),self.numeric['baseline_classes']))
         if 'flow' in wanted:
             from .flow import FlowResolver
             if self._flow_resolver is None:
                 self._flow_resolver=FlowResolver(self)
-            generated,pair=self._flow_resolver.resolve(index)
+            generated,pair=self._flow_resolver.resolve(index,frame)
             self.flow_pair={key:value for key,value in pair.items() if key != 'calibration'}
             self.calibration=pair['calibration']
             for name,value in generated.items():
@@ -155,6 +162,8 @@ class FrameResolver:
 
     def _restore_frame(self, frame):
         """从基线恢复精确几何状态，缓存命中时也可用于相邻帧投影。"""
+        if self._restored_frame is frame:
+            return self._data
         for field in MODEL_FIELDS:
             getattr(self.model,field)[:] = self._base_fields[field]
         patches = self.reader.patches(frame['index'])
@@ -169,6 +178,7 @@ class FrameResolver:
                 mujoco.mju_mat2Quat(self.model.cam_quat[cid],camera_frame(camera['position'],camera['lookat'],camera['up']).ravel())
                 self.model.cam_fovy[cid]=camera['fovy']
             mujoco.mj_fwdPosition(self.model,data)
+        self._restored_frame=frame
         return data
 
     def geometry(self, index):
@@ -178,7 +188,7 @@ class FrameResolver:
         if index in self._geometry_frames:
             self._geometry_frames.move_to_end(index)
             return self._geometry_frames[index]
-        frame=self.reader.frame(index)
+        frame=self.last_frame if self.last_frame is not None and self.last_frame['index'] == index else self.reader.frame(index)
         data=self._restore_frame(frame)
         result=self.cameras.geometry(data,index=frame.get('source_index',frame['index']),time=float(frame['time']))
         self._remember_geometry(index,result)
@@ -192,7 +202,11 @@ class FrameResolver:
 
     def depth_baselines(self,index,class_names):
         """在原帧或显式相机覆盖下生成桌面/挡板基准，不移动任何真实实体。"""
-        data=self._restore_frame(self.reader.frame(index))
+        index=index+self.reader.length if index < 0 else index
+        if self._prepared_baselines is not None and self._prepared_baselines[:2] == (index,tuple(class_names)):
+            return self._prepared_baselines[2]
+        frame=self.last_frame if self.last_frame is not None and self.last_frame['index'] == index else self.reader.frame(index)
+        data=self._restore_frame(frame)
         return self.cameras.depth_baselines(data,class_names)
 
     def scene_patch(self,index):
@@ -240,13 +254,17 @@ def reconstruct(path,output=None,cfg=None,names=None,indices=None):
         context=reader.archive_context(resolver.cfg)
         context['attributes'].update(parameters=signature,**source_identity(reader))
         with ArrayArchiveWriter(target,numeric,**context,encoding_workers=resolver.encoding_workers) as out:
+            copy_packets=(out.can_copy_from(reader.archive) and resolver.camera_compatible and resolver.force_compatible)
             selected=range(reader.length) if indices is None else indices
             for index in selected:
-                arrays,sources,diag=resolver.resolve(index,names)
+                arrays,sources,diag=resolver.resolve(index,names,prepare_baselines=not copy_packets)
                 frame=resolver.last_frame
                 metadata=frame_metadata(frame,resolver.calibration,sources,diag,resolver.flow_pair)
                 metadata['patch']=resolver.scene_patch(frame['index'])
-                baselines=resolver.depth_baselines(index,numeric['baseline_classes']) if any(name.endswith('/depth') for name in arrays) else None
-                physics={name:frame[name] for name in ('state','qacc','qacc_warmstart','bodies','contacts')}
-                out.write(frame.get('source_index',frame['index']),arrays,physics,metadata,baselines)
+                if copy_packets and set(sources.values()) <= {'recorded'}:
+                    out.write_encoded(frame.get('source_index',frame['index']),reader.archive,arrays,metadata)
+                else:
+                    baselines=resolver.depth_baselines(index,numeric['baseline_classes']) if any(name.endswith('/depth') for name in arrays) else None
+                    physics={name:frame[name] for name in ('state','qacc','qacc_warmstart','bodies','contacts')}
+                    out.write(frame.get('source_index',frame['index']),arrays,physics,metadata,baselines)
         return target

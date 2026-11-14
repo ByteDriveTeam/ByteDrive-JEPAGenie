@@ -254,8 +254,7 @@ class EpisodeReader:
         index = self._index(index)
         if self.compact:
             source=self.source_indices[index]
-            path=f'frames/{source:08d}/arrays/{name}'
-            return self.archive.array(source,name) if path in self.file else None
+            return self.archive.array(source,name,missing_ok=True)
         path = 'modalities/'+name
         dataset = self._dataset(path+'/values')
         if dataset is None:

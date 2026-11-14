@@ -81,6 +81,8 @@ randomization:
 controller:
   mode: feedback
   plugin: null
+  push_mode: feedback  # feedback: 几何反馈推动，无内部预演；predictive: 保留物理预测
+  push_alignment_m: 0.02  # 反馈推动的横向校正尺度，越小越优先对齐推动轴
   action_hold_s: [0.2, 0.6]  # 随机动作的持续时间；[0,0] 为逐帧重采样
   exploration_probability: 0.25  # 反馈模式按动作段混入探索；0 为纯反馈
   goal_resample_s: 4.0  # 非成功终止的内置场景定期换目标；0 关闭定期切换
@@ -91,7 +93,7 @@ controller:
   clearance: 0.008
   approach_gap: 0.025
   waypoint_tolerance: 0.012
-  prediction_frames: 5
+  prediction_frames: 5  # 仅 predictive 使用；可显式减小以缩短预演
   progress_timeout_s: 8.0
   progress_minimum_m: 0.001
   replan_frames: 15

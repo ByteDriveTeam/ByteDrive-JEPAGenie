@@ -1,4 +1,4 @@
-"""实现反馈推动、持续随机 WASD 及反馈与探索混合动作。
+"""实现几何反馈/可选预测推动、持续随机 WASD 及按动作段混合探索。
 
 模块: src/control/policy.py
 依赖: numpy, mujoco, 标准库, src.scene
@@ -87,13 +87,15 @@ class CoverageController(RandomController):
 
 
 class FeedbackController:
-    """显式绕到目标反方向，再使用物理预测选择推进动作。"""
+    """先绕到目标反方向，再按几何误差或显式选择的物理预测推动。"""
     def __init__(self,cfg):
         self.cfg = cfg
         self.steps = cfg['simulation']['physics_hz']//cfg['simulation']['frame_hz']
         self.path = []
         self.mode = 'approach'
         self.counter = 0
+        self._prediction_model = None
+        self._prediction_data = None
 
     def reset(self):
         """目标变化或探索结束后清除旧路径与推动阶段。"""
@@ -102,7 +104,6 @@ class FeedbackController:
         self.counter = 0
 
     def _t_geometry(self,model,data,task):
-        gid = model.geom('t_0').id
         # 所有 T 碰撞箱体共享 body frame；从该 frame 得到实时盒子变换。
         bid = model.body(task['t_body']).id
         return data.xipos[bid,:2].copy(),data.xmat[bid].reshape(3,3)[:2,:2]
@@ -180,7 +181,7 @@ class FeedbackController:
         return []
 
     def choose(self,model,data,task):
-        """每个输出帧反馈更新；进入推动区后使用独立预测副本。"""
+        """逐帧反馈更新；随机动作段由外层 CoverageController 保持。"""
         center,rotation=self._t_geometry(model,data,task)
         obstacles = [(data.xipos[model.body(obj['body']).id,:2].copy(), obj['radius'])
                      for obj in task.get('clutter', [])]
@@ -208,13 +209,25 @@ class FeedbackController:
                 self.counter+=1
                 return max(('W','A','S','D'),key=lambda a:float(ACTIONS[a]@motion))
         self.counter+=1
+        if self.cfg['controller'].get('push_mode','predictive') == 'feedback':
+            # 沿目标轴推进，横向偏离越大越优先校正；不依赖预演或接触预测。
+            offset=pusher-center
+            lateral_offset=offset-direction*float(offset@direction)
+            motion=direction-lateral_offset/self.cfg['controller']['push_alignment_m']
+            return max(('W','A','S','D'),key=lambda action:float(ACTIONS[action]@motion))
+        return self._predict(model,data,task,direction)
+
+    def _predict(self,model,data,task,direction):
+        """可选的旧评分策略；每个候选完整复制实时数据，复用预演工作区。"""
+        if self._prediction_model is not model:
+            self._prediction_model=model
+            self._prediction_data=mujoco.MjData(model)
+        future=self._prediction_data
         best_action,best_score='STOP',np.inf
         for action in ('W','A','S','D'):
-            future=mujoco.MjData(model)
             mujoco.mj_copyData(future,model,data)
             apply_action(model,future,task,action)
-            for _ in range(self.cfg['controller']['prediction_frames']*self.steps):
-                mujoco.mj_step(model,future)
+            mujoco.mj_step(model,future,nstep=self.cfg['controller']['prediction_frames']*self.steps)
             mujoco.mj_fwdPosition(model,future)
             tpos=future.xipos[model.body(task['t_body']).id,:2]
             ppos=future.xipos[model.body(task['pusher_body']).id,:2]

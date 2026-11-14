@@ -1,4 +1,4 @@
-"""将求解器合力按接触区域穿透权重分布到等距平面网格。
+"""按穿透权重生成稠密力图，复用内部工作区并跳过无接触面计算。
 
 模块: src/sensors/force.py
 依赖: numpy, mujoco, src.scene
@@ -21,6 +21,9 @@ class ForceEstimator:
         self.grids = {}
         self.coordinates = {}
         self._world_grids = {}
+        self._surface_geoms={surface.name:model.geom(surface.geom).id for surface in surfaces}
+        self._weight_buffers={surface.name:np.empty(surface.resolution,np.float64) for surface in surfaces}
+        self._field_buffers={surface.name:np.empty((*surface.resolution,3),np.float64) for surface in surfaces}
         for surface in surfaces:
             h,w = surface.resolution
             u = ((np.arange(w)+.5)/w-.5)*surface.size[0]
@@ -54,7 +57,7 @@ class ForceEstimator:
         else:
             return np.maximum(-self.signed_distance(data, other, points), 0)
 
-        gid = self.model.geom(surface.geom).id
+        gid = self._surface_geoms[surface.name]
         center = data.geom_xmat[gid].reshape(3, 3) @ surface.center + data.geom_xpos[gid]
         projected = np.stack((u, v)) @ (data.geom_xpos[other] - center)
         # 只为浮点包围盒计算留数值余量，不改变接触/穿透阈值。
@@ -62,7 +65,8 @@ class ForceEstimator:
         columns, rows = self.coordinates[surface.name]
         columns = np.flatnonzero((columns >= low[0]) & (columns <= high[0]))
         rows = np.flatnonzero((rows >= low[1]) & (rows <= high[1]))
-        weights = np.zeros(surface.resolution, np.float64)
+        weights = self._weight_buffers[surface.name]
+        weights.fill(0)
         if len(rows) and len(columns):
             region = (slice(rows[0], rows[-1] + 1), slice(columns[0], columns[-1] + 1))
             weights[region] = np.maximum(-self.signed_distance(data, other, points[region]), 0)
@@ -99,7 +103,7 @@ class ForceEstimator:
         groups = defaultdict(list)
         frames = {}
         for surface in active:
-            gid = self.model.geom(surface.geom).id
+            gid = self._surface_geoms[surface.name]
             rotation = data.geom_xmat[gid].reshape(3,3)
             frames[surface.name] = (gid,rotation,rotation@surface.normal)
         for contact in contacts:
@@ -118,8 +122,17 @@ class ForceEstimator:
                 if float(frames[surface.name][2]@outward) < 0.5:
                     continue  # 例如方块底面接触不应进入四侧力图。
                 groups[(surface.name,other)].append((contact[3:6],sign*force_on_second))
+        by_surface=defaultdict(list)
+        for (name,other),records in groups.items():
+            by_surface[name].append((other,records))
         result,diagnostics = {},{}
         for surface in active:
+            cell_area=float(np.prod(surface.size)/np.prod(surface.resolution))
+            if not by_surface[surface.name]:
+                result[f'force/{surface.name}']=np.zeros((*surface.resolution,3),np.float32)
+                diagnostics[surface.name]={'target_nuv_N':[0.,0.,0.],'sum_nuv_N':[0.,0.,0.],
+                                          'fallback_pairs':0,'cell_area_m2':cell_area}
+                continue
             gid,rotation,normal = frames[surface.name]
             key=(data.geom_xpos[gid].tobytes(),rotation.tobytes())
             previous=self._world_grids.get(surface.name)
@@ -130,11 +143,10 @@ class ForceEstimator:
             else:
                 _,points,u,v=previous
             basis = np.stack((-normal,u,v))  # 压缩为正的 Fn；切向采用 U/V。
-            field = np.zeros((*surface.resolution,3),np.float64)
+            field = self._field_buffers[surface.name]
+            field.fill(0)
             target = np.zeros(3); fallback_count = 0
-            for (name,other),records in groups.items():
-                if name != surface.name:
-                    continue
+            for other,records in by_surface[surface.name]:
                 net = np.sum([force for _,force in records],axis=0)
                 values = basis@net
                 weights = self._penetration_weights(surface,data,other,points,u,v)
@@ -159,7 +171,7 @@ class ForceEstimator:
             diagnostics[surface.name] = {'target_nuv_N':target.tolist(),
                                           'sum_nuv_N':output.sum(axis=(0,1),dtype=np.float64).tolist(),
                                           'fallback_pairs':fallback_count,
-                                          'cell_area_m2':float(np.prod(surface.size)/np.prod(surface.resolution))}
+                                          'cell_area_m2':cell_area}
         return result,diagnostics
 
     @staticmethod

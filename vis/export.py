@@ -1,4 +1,4 @@
-"""通过统一帧解析器导出同精度紧凑包/NPY，以及组合或独立模态视频。
+"""按需导出数值与视频，复用同设置载荷并跳过无消费者的显示图。
 
 模块: vis/export.py
 依赖: numpy, Pillow, imageio, data, src.reconstruction, config, vis.presentation
@@ -68,6 +68,7 @@ def export_episode(path,output=None,indices=None,video=None,save_arrays=True,der
             requested.add('flow')
         include_flow = 'flow' in requested
         enabled_video = settings['video'] if video is None else video
+        needs_images=enabled_video or (save_arrays and numeric['format'] in ('npy','both'))
         mode = settings['video_mode']
         if not enabled_video and not save_arrays:
             raise ValueError('必须至少启用视频或数值数组导出')
@@ -122,9 +123,12 @@ def export_episode(path,output=None,indices=None,video=None,save_arrays=True,der
             context=reader.archive_context(cfg)
             archive=numeric_stack.enter_context(ArrayArchiveWriter(root/'arrays.h5',numeric,**context,
                 encoding_workers=cfg['storage'].get('encoding_workers'))) if save_arrays and numeric['format'] in ('compact','both') else None
+            copy_packets=(archive is not None and archive.can_copy_from(reader.archive) and
+                          resolver.camera_compatible and resolver.force_compatible)
             try:
                 for index in selected:
-                    arrays,sources,diagnostics=resolver.resolve(index,requested)
+                    arrays,sources,diagnostics=resolver.resolve(index,requested,
+                        prepare_baselines=archive is not None and not copy_packets)
                     frame=resolver.last_frame
                     calibration = getattr(resolver,'calibration',{})
                     flow_pair = resolver.flow_pair if include_flow else None
@@ -135,7 +139,12 @@ def export_episode(path,output=None,indices=None,video=None,save_arrays=True,der
                             for name,origin in sources.items()}
                     images = modality_images(arrays, depth_display, settings['force_scale_n'],
                         tangential=enabled_video and mode in ('separate', 'both'),
-                        flow_scale=settings['flow_display']['max_displacement_px'])
+                        flow_scale=settings['flow_display']['max_displacement_px']) if needs_images else {}
+                    if not needs_images:
+                        for name,value in arrays.items():
+                            if name.endswith('/depth'):
+                                camera=name.rsplit('/',1)[0]
+                                depth_display.prepare_range(camera,value,arrays.get(camera+'/depth_valid'))
                     if not explicit_modalities and settings['instance_view'] == 'flow':
                         images = {name:image for name,image in images.items() if not name.endswith('/seg_instance')}
                     directory=root/f'{index:08d}'
@@ -144,10 +153,13 @@ def export_episode(path,output=None,indices=None,video=None,save_arrays=True,der
                         metadata=frame_metadata(frame,calibration,sources,diagnostics,pair)
                         physics={key:frame[key] for key in ('state','qacc','qacc_warmstart','bodies','contacts')}
                         if archive is not None:
-                            baselines=resolver.depth_baselines(index,numeric['baseline_classes']) if any(name.endswith('/depth') for name in arrays) else None
                             # 抽帧输出保留原始源帧号，并把其之前累计的模型变更带入本帧。
                             cumulative=resolver.scene_patch(index)
-                            archive.write(frame.get('source_index',index),arrays,physics,{**metadata,'patch':cumulative},baselines)
+                            if copy_packets and set(sources.values()) <= {'recorded'}:
+                                archive.write_encoded(frame.get('source_index',index),reader.archive,arrays,{**metadata,'patch':cumulative})
+                            else:
+                                baselines=resolver.depth_baselines(index,numeric['baseline_classes']) if any(name.endswith('/depth') for name in arrays) else None
+                                archive.write(frame.get('source_index',index),arrays,physics,{**metadata,'patch':cumulative},baselines)
                         if numeric['format'] in ('npy','both'):
                             directory.mkdir(exist_ok=False)
                             for key,value in physics.items():

@@ -252,3 +252,27 @@ def test_rgb_bitwidth_rejects_invalid_configuration(bits):
         load_config(overrides={'storage':{'numeric_export':{'rgb_bits':bits}}})
     with pytest.raises(ValueError,match='rgb_bits'):
         encode_array(np.zeros((1,1,3),np.uint8),rgb_bits=bits)
+
+
+def test_encoded_copy_rejects_setting_changes_and_corruption_without_publication(tmp_path):
+    import h5py
+    source=tmp_path/'source.h5';settings=load_config()['storage']['numeric_export']
+    physics={name:np.arange(3,dtype=np.float64) for name in ('state','qacc','qacc_warmstart','bodies','contacts')}
+    with ArrayArchiveWriter(source,settings) as writer:
+        writer.write(4,{'top/rgb':np.full((2,2,3),127,np.uint8)},physics,{})
+    changed={**settings,'rgb_bits':8}
+    target=tmp_path/'mismatch.h5'
+    with ArrayArchiveReader(source) as reader:
+        with pytest.raises(ValueError,match='设置不匹配'):
+            with ArrayArchiveWriter(target,changed) as writer:
+                writer.write_encoded(4,reader,['top/rgb'],{})
+    assert not target.exists()
+    with h5py.File(source,'r+') as file:
+        dataset=file['frames/00000004/arrays/top/rgb']
+        packet=dataset[:];packet[-1]^=1;dataset[:]=packet
+    target=tmp_path/'corrupt.h5'
+    with ArrayArchiveReader(source) as reader:
+        with pytest.raises(ValueError,match='校验'):
+            with ArrayArchiveWriter(target,settings) as writer:
+                writer.write_encoded(4,reader,['top/rgb'],{})
+    assert not target.exists()

@@ -59,6 +59,10 @@ def merge_config(base, override):
     """基于已保存配置应用用户覆盖，避免新的默认值污染历史记录。"""
     result = deepcopy(base)
     result['scene'].setdefault('hide_target',target_is_hidden(base))
+    if any(key not in result['controller'] for key in ('push_mode','push_alignment_m')):
+        current=load_config()['controller']
+        result['controller'].setdefault('push_mode','predictive')
+        result['controller'].setdefault('push_alignment_m',current['push_alignment_m'])
     _merge(result, override)
     validate_config(result)
     return result
@@ -71,11 +75,15 @@ def load_export_config(recorded, overrides=None):
     不应被回合中旧的 export 快照覆盖。其他节保持保存值；旧记录缺失
     的新增 numeric_export 节、固定编码方式和存储执行选项单独补默认；缺少 hide_target
     的历史记录保留可见目标语义，不能被当前隐藏默认值改写。
+    旧记录缺少推动策略时保留 predictive 身份，新增反馈尺度只补中央默认。
     """
     result = deepcopy(recorded)
     current = load_config()
     result['export'] = current['export']
     result['scene'].setdefault('hide_target',target_is_hidden(recorded))
+    # 历史采集使用物理预测；新增默认反馈不应改写其策略身份。
+    result['controller'].setdefault('push_mode','predictive')
+    result['controller'].setdefault('push_alignment_m',current['controller']['push_alignment_m'])
     for key in ('encoding_workers','overlap_episodes'):
         result['storage'].setdefault(key,current['storage'][key])
     # 旧记录没有此独立导出格式；仅为新增字段补默认，不覆盖已保存的精度选择。

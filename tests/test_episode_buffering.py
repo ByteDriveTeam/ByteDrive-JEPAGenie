@@ -109,6 +109,25 @@ def test_stream_remains_available_and_invalid_mode_rejected(tmp_path):
         load_config(overrides={'storage':{'write_mode':'bad'}})
 
 
+def test_sparse_flow_backfill_does_not_scan_pending_and_owns_values(tmp_path):
+    class NoScan(list):
+        def __iter__(self):
+            raise AssertionError('光流回填不能遍历整个回合')
+    path=tmp_path/'sparse.h5'
+    with ArrayArchiveWriter(path,load_config()['storage']['numeric_export']) as writer:
+        for index in (2,100,9000):
+            writer.write(index,{}, {},{'event':{'index':index}})
+        writer._pending=NoScan(writer._pending)
+        flow=np.ones((2,2,2),np.float32)
+        writer.add_arrays(100,{'top/flow':flow},{'flow_pair':{'from_index':100,'to_index':101}})
+        flow[:]=9
+        writer._pending=[writer._pending[i] for i in range(len(writer._pending))]
+    with ArrayArchiveReader(path) as reader:
+        assert reader.indices == [2,100,9000]
+        np.testing.assert_array_equal(reader.array(100,'top/flow'),1)
+        assert reader.metadata(100)['flow_pair']['to_index'] == 101
+
+
 def test_parallel_encoding_keeps_identical_packets_and_hdf5_calls_on_main_thread(tmp_path,monkeypatch):
     import threading
     import h5py

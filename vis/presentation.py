@@ -70,8 +70,10 @@ class DepthDisplay:
         self.fixed_range = export_cfg['depth_range_m']
         self.ranges = {}
 
-    def image(self, camera, depth, valid=None):
-        """返回 uint8 RGB 增强图，原始 float32 米制深度保持不变。"""
+    def prepare_range(self, camera, depth, valid=None):
+        """仅确定清单需要的深度范围，不分配显示 RGB 图。"""
+        if camera in self.ranges:
+            return self.ranges[camera]
         mask = np.isfinite(depth)
         if valid is not None:
             mask &= valid
@@ -85,7 +87,14 @@ class DepthDisplay:
                 self.ranges[camera] = [float(low), float(high)]
             else:
                 self.ranges[camera] = list(self.fixed_range)
-        low, high = self.ranges[camera]
+        return self.ranges[camera]
+
+    def image(self, camera, depth, valid=None):
+        """返回 uint8 RGB 增强图，原始 float32 米制深度保持不变。"""
+        mask = np.isfinite(depth)
+        if valid is not None:
+            mask &= valid
+        low, high = self.prepare_range(camera,depth,valid)
         normalized = np.clip((depth-low)/(high-low), 0, 1)
         if self.cfg['near_bright']:
             normalized = 1-normalized
