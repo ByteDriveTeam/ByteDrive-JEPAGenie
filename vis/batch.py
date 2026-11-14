@@ -1,10 +1,10 @@
 """递归发现数据集中的原始回合，按源文件路径批量导出可视化。
 
 模块: vis/batch.py
-依赖: h5py, config, vis.export, 标准库
+依赖: h5py, config, vis.export, src.execution, 标准库
 读取配置: export 及每个回合保存的数据配置
 对外接口: export_dataset
-说明: 串行复用单回合导出；失败逐项记录，不改写源数据和已有回合输出。
+说明: 支持有界独立回合进程；失败逐项记录，不改写源数据和已有回合输出。
 """
 
 import json
@@ -13,12 +13,13 @@ from pathlib import Path
 
 import h5py
 
-from config import project_path
+from config import project_path,load_config
+from src.execution import episode_map
 from .export import export_episode
 
 
 def export_dataset(directory, output, indices=None, video=None, save_arrays=True,
-                   cfg=None, video_mode=None, modalities=None, progress=print, instance_view=None,array_format=None):
+                   cfg=None, video_mode=None, modalities=None, progress=print, instance_view=None,array_format=None,workers=None):
     """按相对子目录和无扩展名源文件名导出，返回批次清单字典。
 
     directory/output 为数据集与目标目录；相对路径基于项目根目录。
@@ -81,20 +82,36 @@ def export_dataset(directory, output, indices=None, video=None, save_arrays=True
     # 帧选择等迭代器要固定下来，不能在首个回合消费后使后续回合变空。
     selected = list(indices) if indices is not None else None
     names = list(modalities) if modalities is not None else None
-    for number, (source, target, entry) in enumerate(tasks, 1):
-        if progress:
-            progress(f'[{number}/{len(tasks)}] {entry["source"]} -> {entry["output"]}')
-        if entry.get('status') != 'failed':
-            try:
-                export_episode(source, target, indices=selected, video=video, save_arrays=save_arrays,
-                               cfg=cfg, video_mode=video_mode, modalities=names, instance_view=instance_view,array_format=array_format)
-                entry['status'] = 'exported'
-            except Exception as error:
-                entry.update(status='failed', error=f'{type(error).__name__}: {error}')
+    if workers is None:
+        workers=(cfg or {}).get('export',{}).get('episode_workers',load_config()['export']['episode_workers'])
+    if type(workers) is not int or workers < 1:
+        raise ValueError('export episode workers 必须为正整数')
+    options=dict(indices=selected,video=video,save_arrays=save_arrays,cfg=cfg,video_mode=video_mode,
+                 modalities=names,instance_view=instance_view,array_format=array_format)
+    entries=[None]*len(tasks)
+    def jobs():
+        for number,(source,target,entry) in enumerate(tasks,1):
+            if progress:
+                progress(f'[{number}/{len(tasks)}] {entry["source"]} -> {entry["output"]}')
+            yield source,target,entry,options
+    for index,entry in episode_map(_export_episode,jobs(),min(workers,len(tasks))):
+        entries[index]=entry
         report['exported' if entry['status'] == 'exported' else 'failed'] += 1
-        report['episodes'].append(entry)
         if progress and entry['status'] == 'failed':
             progress(f'  失败: {entry["error"]}')
+    report['episodes']=entries
     report['completed'] = report['failed'] == 0
     (output_root / 'batch_manifest.json').write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding='utf-8')
     return report
+
+
+def _export_episode(job):
+    """回合资源全部在当前进程创建/关闭，失败仅影响本回合清单。"""
+    source,target,entry,options=job
+    if entry.get('status') != 'failed':
+        try:
+            export_episode(source,target,**options)
+            entry['status']='exported'
+        except Exception as error:
+            entry.update(status='failed',error=f'{type(error).__name__}: {error}')
+    return entry

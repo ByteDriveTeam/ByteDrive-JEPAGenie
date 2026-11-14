@@ -12,7 +12,8 @@
 - `config/schema.py` — 校验统一配置的字段、范围与跨字段约束。
 - `config/__init__.py` — 提供统一加载、递归覆盖、目标隐藏/控制策略历史兼容及项目路径解析。
 - `src/__init__.py` — 声明采集核心包职责。
-- `src/cli.py` — 提供采集、检查、重建及自动识别文件/目录的导出命令。
+- `src/execution.py` — 有界调度独立回合进程，传播失败并回收资源，不传递仿真或文件句柄。
+- `src/cli.py` — 提供采集、检查、重建、单/目录导出及回合进程数覆盖。
 - `src/scene/__init__.py` — 导出场景定义、内置模板和场景加载接口。
 - `src/scene/model.py` — 构建带摩擦/颜色随机化、实心目标圆盘的 Push T 及可序列化场景。
 - `src/scene/sampling.py` — 按旋转后的真实轮廓采样全桌面 T、目标和无初始重叠的推块。
@@ -28,21 +29,21 @@
 - `src/sensors/rendering.py` — 使用公开 OpenGL 接口联合绘制和读回 Depth/Seg，兼容独立相机模态。
 - `src/sensors/force.py` — 按穿透权重生成力图，复用网格/工作区并跳过无接触面计算。
 - `src/recording/__init__.py` — 导出完整采集流程和外部记录会话。
-- `src/recording/collector.py` — 协调持续采集、目标事件及有界跨回合编码重叠，管理物理和渲染资源。
+- `src/recording/collector.py` — 协调持续采集、目标事件、跨回合重叠/独立进程，管理物理和渲染资源。
 - `src/reconstruction/__init__.py` — 导出统一帧解析、派生数据及几何光流接口。
-- `src/reconstruction/resolver.py` — 复用已存模态及恢复状态，准备几何/基准并生成带累计补丁的同格式回合。
+- `src/reconstruction/resolver.py` — 按需加载状态/仿真资源，以载荷或一次量化结果补齐同格式回合。
 - `src/reconstruction/flow.py` — 按逐几何姿态计算前向光流，精确匹配后复用静态投影并逐帧检查可见性。
 - `src/reconstruction/cache.py` — 校验源文件、渲染参数和数值精度，跨编码表示复用完整派生缓存。
 - `data/__init__.py` — 导出回合读写、资产存储和紧凑数值包读写接口。
-- `data/storage.py` — 在线采集适配统一紧凑回合格式，并兼容旧版读取和场景资产。
+- `data/storage.py` — 适配统一紧凑采集、延迟物理读取、并发资产发布及旧版兼容。
 - `data/hdf5_io.py` — 将完整内存 HDF5 镜像单次写为新磁盘文件并拒绝覆盖。
-- `data/array_codec.py` — 编解码离散 RGB、量化深度残差/光流和无损数组，并校验可复用载荷。
-- `data/array_archive.py` — 统一紧凑读写、并行编码/载荷复用、帧回填和有界元数据缓存，保持 HDF5 顺序写入。
+- `data/array_codec.py` — 编解码 RGB/深度/光流及无损数组，复用一次量化整数并校验载荷。
+- `data/array_archive.py` — 统一紧凑读写、延迟视图、有界按帧编码/载荷复用及直接回填，保持 HDF5 顺序写入。
 - `data/checks/__init__.py` — 导出输出帧数据契约检查。
 - `data/checks/frame_checks.py` — 检查物理数组的维度、精度和有限性。
 - `vis/__init__.py` — 导出单回合与数据集批量可视化接口。
 - `vis/export.py` — 通过统一解析器按需导出数值/视频，复用同设置载荷并跳过无消费者的显示图。
-- `vis/batch.py` — 递归查找原始回合，按源路径批量导出并记录成功、跳过和失败清单。
+- `vis/batch.py` — 递归发现回合，有界并行导出并按源顺序记录成功、跳过和失败清单。
 - `vis/presentation.py` — 独立准备深度范围，生成主视图、深度增强、标签伪色和光流显示图。
 - `scripts/__init__.py` — 声明独立验证与外部示例脚本包。
 - `scripts/external_example.py` — 演示外部场景工厂和状态式动作插件。
@@ -62,6 +63,7 @@
 - `tests/test_unified_episode.py` — 验证在线/离线编码一致、独立资产、稀疏帧号、旧版迁移和相机/精度覆盖。
 - `tests/test_target_visibility.py` — 验证目标隐藏贯穿采集/重建/导出/缓存与外部场景，目标仅保留元数据。
 - `tests/test_collection_pipeline.py` — 验证联合渲染精度、固定编码、回合重叠及各模态独立采集/重建/导出。
+- `tests/test_pipeline_completion.py` — 验证免解码/一次量化、有界按帧编码及进程回合调度的数值、布局与失败契约。
 - `tools/check_index.py` — 检查文件索引的完整性、失效项与重复项。
 - `Doc/开发规范.md` — 规定项目开发、数据契约、测试和交付要求。
 - `Doc/Index.md` — 完整登记全部功能文件与交付文档的职责。

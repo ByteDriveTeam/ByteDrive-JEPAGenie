@@ -63,6 +63,9 @@ def merge_config(base, override):
         current=load_config()['controller']
         result['controller'].setdefault('push_mode','predictive')
         result['controller'].setdefault('push_alignment_m',current['push_alignment_m'])
+    for section in ('storage','export'):
+        if 'episode_workers' not in result[section]:
+            result[section]['episode_workers']=load_config()[section]['episode_workers']
     _merge(result, override)
     validate_config(result)
     return result
@@ -84,7 +87,7 @@ def load_export_config(recorded, overrides=None):
     # 历史采集使用物理预测；新增默认反馈不应改写其策略身份。
     result['controller'].setdefault('push_mode','predictive')
     result['controller'].setdefault('push_alignment_m',current['controller']['push_alignment_m'])
-    for key in ('encoding_workers','overlap_episodes'):
+    for key in ('encoding_workers','overlap_episodes','episode_workers'):
         result['storage'].setdefault(key,current['storage'][key])
     # 旧记录没有此独立导出格式；仅为新增字段补默认，不覆盖已保存的精度选择。
     if 'numeric_export' not in result['storage']:

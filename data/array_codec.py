@@ -3,7 +3,7 @@
 模块: data/array_codec.py
 依赖: numpy, zlib, json, struct
 读取配置: 参数中的量化步长、RGB 位宽、固定编码方式和压缩等级
-对外接口: encode_array, decode_array, inspect_packet, quantize, canonical_array
+对外接口: encode_array, decode_array, inspect_packet, quantize, canonical_array, prepare_array, PreparedArray
 说明: 编码版本独立于原回合格式；量化越界回退无损，NaN 掩码独立保留。
 """
 
@@ -11,6 +11,7 @@ import json
 import struct
 import zlib
 from functools import lru_cache
+from dataclasses import dataclass
 
 import numpy as np
 
@@ -24,6 +25,58 @@ def _rgb_tables(bits):
     restored=np.rint(values*255/levels).clip(0,255).astype(np.uint8)
     codes.flags.writeable=False;restored.flags.writeable=False
     return codes,restored
+
+
+@dataclass(frozen=True)
+class PreparedArray:
+    """一次量化的内部结果；原 dtype/shape 不变，编码直接使用整数码。"""
+    codes: np.ndarray
+    dtype: np.dtype
+    step: float | None = None
+    rgb_bits: int | None = None
+    finite: np.ndarray | None = None
+    lossless: bool = False
+
+    @property
+    def shape(self):
+        return self.codes.shape
+
+    @property
+    def nbytes(self):
+        return self.codes.size*self.dtype.itemsize
+
+    def decode(self):
+        """只在消费者需要浮点/显示值时物化，和公共解析器的精度一致。"""
+        if self.lossless:
+            return self.codes.copy()
+        if self.rgb_bits is not None:
+            return _rgb_tables(self.rgb_bits)[1][self.codes]
+        values=(self.codes.astype(np.float64)*self.step).astype(self.dtype)
+        if self.finite is not None:
+            values[~self.finite]=np.nan
+        return values
+
+    def copy(self):
+        """隔离写入器所有权；紧凑整数缓存通常比 float32 原数组更小。"""
+        return PreparedArray(self.codes.copy(),self.dtype,self.step,self.rgb_bits,
+                             None if self.finite is None else self.finite.copy(),self.lossless)
+
+
+def prepare_array(name,array,settings):
+    """生成可直接编码的一次量化结果；Inf/越界仍使用原无损路径。"""
+    if name.endswith('/rgb'):
+        bits=settings.get('rgb_bits',8)
+        if bits < 8:
+            return PreparedArray(_rgb_tables(bits)[0][array],array.dtype,rgb_bits=bits)
+    elif name.endswith('/depth') or name.endswith('/flow'):
+        step=settings['depth_step_m'] if name.endswith('/depth') else settings['flow_step_px']
+        result=quantize(array,step)
+        if result is not None:
+            values,finite=result
+            return PreparedArray(values.astype(_integer_dtype(values)),array.dtype,step=step,
+                                 finite=None if finite.all() else finite)
+        return PreparedArray(np.asarray(array),array.dtype,step=step,lossless=True)
+    return array
 
 
 def quantize(array, step):
@@ -81,27 +134,31 @@ def encode_array(array, step=None, baseline=None, baseline_id=None, level=6,rgb_
     baseline 是与深度同形状的 int64 绝对量化值；残差使用两个绝对
     量化结果相减，避免基准与残差两次舍入叠加误差。
     """
-    values=np.asarray(array)
+    prepared=array if isinstance(array,PreparedArray) else None
+    if prepared is not None and (prepared.step != step or prepared.rgb_bits != rgb_bits):
+        return encode_array(prepared.decode(),step,baseline,baseline_id,level,rgb_bits,encoding)
+    values=prepared.codes if prepared is not None else np.asarray(array)
+    dtype=prepared.dtype if prepared is not None else values.dtype
     if encoding not in ('dense','coo','runs'):
         raise ValueError('encoding 必须为 dense/coo/runs')
-    if values.dtype.kind not in 'buif':
+    if dtype.kind not in 'buif':
         raise ValueError('数值包仅支持 bool/整数/浮点数组')
-    header={'shape':list(values.shape),'dtype':values.dtype.str}
+    header={'shape':list(values.shape),'dtype':dtype.str}
     if rgb_bits is not None:
         if type(rgb_bits) is not int or not 1 <= rgb_bits <= 8:
             raise ValueError('rgb_bits 必须为 1..8 整数')
-        if values.dtype != np.uint8 or values.ndim != 3 or values.shape[-1] != 3:
+        if dtype != np.uint8 or values.ndim != 3 or values.shape[-1] != 3:
             raise ValueError('RGB 量化要求 uint8 H×W×3')
         if step is not None or baseline is not None:
             raise ValueError('RGB 位宽量化不能与深度/光流量化叠加')
         if rgb_bits < 8:
             levels=(1 << rgb_bits)-1
-            codes=_rgb_tables(rgb_bits)[0][values]
+            codes=values if prepared is not None else _rgb_tables(rgb_bits)[0][values]
             return _pack({**header,'version':2,'mode':'rgb_uniform','rgb_bits':rgb_bits,
                           'quantization':'round(x * ((1 << bits) - 1) / 255)',
                           'reconstruction':'round(code * 255 / ((1 << bits) - 1))'},
                          {'values':_shuffle(codes)},level)
-    result=quantize(values,step) if step is not None else None
+    result=((None if prepared.lossless else (values,prepared.finite)) if prepared is not None else quantize(values,step)) if step is not None else None
     if result is None:
         if values.dtype.kind == 'b':
             return _pack({**header,'mode':'bool'}, {'values':np.packbits(values).tobytes()},level)
@@ -110,12 +167,12 @@ def encode_array(array, step=None, baseline=None, baseline_id=None, level=6,rgb_
     if baseline is not None:
         if baseline.shape != values.shape:
             raise ValueError('深度基准与原数组形状不同')
-        quantized=np.where(finite,quantized-baseline,0)
+        quantized=quantized-baseline if finite is None else np.where(finite,quantized-baseline,0)
     dtype=_integer_dtype(quantized)
     quantized=quantized.astype(dtype)
-    header.update(step=float(step),integer_dtype=dtype.str,baseline=baseline_id,
-                  finite_mask=not finite.all())
-    common={'finite':np.packbits(finite).tobytes()} if not finite.all() else {}
+    has_mask=finite is not None and not finite.all()
+    header.update(step=float(step),integer_dtype=dtype.str,baseline=baseline_id,finite_mask=has_mask)
+    common={'finite':np.packbits(finite).tobytes()} if has_mask else {}
     if encoding == 'dense':
         return _pack({**header,'mode':'dense'},{**common,'values':_shuffle(quantized)},level)
     # 光流按像素共享索引；其他数组逐元素稀疏编码。
@@ -152,7 +209,7 @@ def inspect_packet(packet):
     return header,12+size
 
 
-def decode_array(packet, baseline_loader=None):
+def decode_array(packet, baseline_loader=None,*,prepared=False):
     """恢复原形状/dtype/NaN；只读取包内精度，解码不依赖当前默认配置。"""
     packet=bytes(packet)
     header,offset=inspect_packet(packet)
@@ -172,7 +229,7 @@ def decode_array(packet, baseline_loader=None):
         levels=(1 << bits)-1
         if codes.max(initial=0) > levels:
             raise ValueError('RGB 量化码超出保存的位宽')
-        return _rgb_tables(bits)[1][codes]
+        return PreparedArray(codes,dtype,rgb_bits=bits) if prepared else _rgb_tables(bits)[1][codes]
     integer_dtype=np.dtype(header['integer_dtype'])
     if mode == 'dense':
         quantized=_unshuffle(parts['values'],integer_dtype,shape).astype(np.int64)
@@ -194,27 +251,20 @@ def decode_array(packet, baseline_loader=None):
         if baseline_loader is None:
             raise ValueError('深度残差缺少对应基准')
         quantized+=baseline_loader(header['baseline'])
-    result=(quantized.astype(np.float64)*header['step']).astype(dtype)
+    finite=None
     if header['finite_mask']:
         finite=np.unpackbits(np.frombuffer(parts['finite'],np.uint8),count=count).reshape(shape).astype(bool)
+    if prepared:
+        if finite is not None:
+            quantized=np.where(finite,quantized,0)
+        return PreparedArray(quantized.astype(_integer_dtype(quantized)),dtype,step=header['step'],finite=finite)
+    result=(quantized.astype(np.float64)*header['step']).astype(dtype)
+    if finite is not None:
         result[~finite]=np.nan
     return result
 
 
 def canonical_array(name,array,settings):
     """将重建值规范到保存精度，使缺失后补齐与已存模态读取结果一致。"""
-    if name.endswith('/rgb'):
-        bits=settings.get('rgb_bits',8)
-        if bits < 8:
-            levels=(1 << bits)-1
-            codes,restored=_rgb_tables(bits)
-            return restored[codes[array]]
-    elif name.endswith('/depth') or name.endswith('/flow'):
-        step=settings['depth_step_m'] if name.endswith('/depth') else settings['flow_step_px']
-        result=quantize(array,step)
-        if result is not None:
-            values,finite=result
-            restored=(values.astype(np.float64)*step).astype(array.dtype)
-            restored[~finite]=np.nan
-            return restored
-    return array
+    prepared=prepare_array(name,array,settings)
+    return prepared.decode() if isinstance(prepared,PreparedArray) else prepared

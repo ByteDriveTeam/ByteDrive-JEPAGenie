@@ -37,7 +37,14 @@ Windows 上直接使用项目虚拟环境，不需要执行 Activate.ps1。已�
 
 `controller.push_mode: feedback` 默认先按 A* 绕到目标反方向，再用目标方向和横向误差选择 WASD，不执行内部物理预演；`push_alignment_m: 0.02` 控制横向校正尺度。按段随机探索、换目标和物理频率保持原设置。需要原预测策略时设 `push_mode: predictive`，其 `prediction_frames: 5` 可显式减小；预演工作区复用，但每个候选都完整复制当前状态。两种推动策略会产生不同轨迹，历史回合仍按保存状态重建；旧记录缺少 push_mode 时保留 predictive 的策略身份。
 
-纯 compact 数值导出且关闭视频时跳过显示图，只计算清单需要的深度范围。已存模态和物理数据在精度、表示及压缩设置一致时直接复用校验后的编码载荷和基准，不再次压缩；缺失模态或显式改变设置仍走统一生成/编码路径。帧读取和基准准备避免重复恢复，长回合光流补写按源帧号直接定位。这些优化保持 schema_version=2 / array_archive_version=3 及数组 dtype、单位和量化精度。
+纯 compact 数值导出且关闭视频时跳过显示图。同设置归档直接校验并复用模态、物理和基准载荷，无需先解码或创建仿真资源；自动深度显示范围只读取每台相机首帧深度/掩码及其引用基准，fixed 范围连这一步也跳过。缺失模态只量化一次，编码复用整数码；同精度改变包表示也从整数码转码，不先还原浮点再量化。帧读取和基准准备避免重复恢复，物理字段按需加载，长回合光流补写按源帧号直接定位。输出继续使用 schema_version=2 / array_archive_version=3，dtype、单位和精度不变。
+
+编码线程按帧合并数组任务，最多预取 `2×storage.encoding_workers` 帧，HDF5 仍由唯一写入线程操作。`storage.episode_workers` 与 `export.episode_workers` 控制独立回合进程数，默认 1；目录导出和 collect 可用 `--workers 2` 开启双进程，不生成额外缓存或副本。采集多进程替代原跨回合重叠，每个进程拥有一个回合缓冲及自己的模型、GL 和 HDF5。Windows 外部 Python 程序启用多进程时应在 `if __name__ == '__main__':` 中调用；CLI 已处理入口保护。示例：
+
+```powershell
+.\.venv\Scripts\python.exe -m src.cli collect --episodes 4 --workers 2
+.\.venv\Scripts\python.exe -m src.cli export output/datasets --output output/parallel-export --no-video --workers 2
+```
 
 相关选项都在统一 YAML 中：`simulation.end_on_success: true` 恢复成功后结束；`controller.exploration_probability: 0` 为纯反馈；`controller.action_hold_s: [0,0]` 为逐帧随机动作；`controller.goal_resample_s: 0` 关闭定期切换（持续采集仍会在成功/卡滞后换目标）。`scene.sampling.mode: legacy` 使用原来的 `initial_jitter` / `initial_distance` 中心短路径采样；table 模式不使用这两个旧字段。历史数据始终按保存的模型、配置和补丁重建，不会套用新的布局默认值。
 

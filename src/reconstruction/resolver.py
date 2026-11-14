@@ -15,6 +15,8 @@ import h5py
 import numpy as np
 import mujoco
 from data import EpisodeReader,ArrayArchiveWriter,frame_metadata,canonical_array
+from data.array_archive import DeferredValues
+from data.array_codec import prepare_array
 from config import target_is_hidden
 from src.physics import restore,MODEL_FIELDS
 from src.scene import SurfaceSpec
@@ -31,9 +33,8 @@ class FrameResolver:
         effective=load_export_config(self.cfg)
         self.numeric=effective['storage']['numeric_export']
         self.encoding_workers=effective['storage']['encoding_workers']
-        self.model=reader.model()
-        self._base_fields = {name: getattr(self.model, name).copy() for name in MODEL_FIELDS}
-        self._data = mujoco.MjData(self.model)
+        self._model=self._cameras=self._estimator=None
+        self._data=None
         self._constants_changed = False
         self._restored_frame=None
         self._prepared_baselines=None
@@ -45,25 +46,56 @@ class FrameResolver:
         self.surfaces=[SurfaceSpec(**value) for value in reader.description['surfaces']]
         for surface in self.surfaces:
             surface.resolution=self.cfg['modalities'][surface.modality]['resolution']
+        self.cache = DerivedCache(reader, self.cfg, derived_paths)
+        self._last_frame = None
+        self._flow_resolver=None
+        self.flow_pair=None
+        self._geometry_frames=OrderedDict()
+        self._lazy=False
+
+    def _ensure_runtime(self):
+        """只有缺失模态或显式访问仿真资源时才创建模型、网格与工作区。"""
+        if self._model is not None:
+            return
+        model=self.reader.model()
+        base_fields={name:getattr(model,name).copy() for name in MODEL_FIELDS}
+        data=mujoco.MjData(model)
         # 用户改变相机姿态时，只在派生模型上修改；原始资产不变。
         if not self.camera_parameters_compatible:
             from src.scene import camera_frame
             for name,camera in self.cfg['cameras'].items():
-                cid=self.model.camera(name).id
-                self.model.cam_pos[cid]=camera['position']
-                mujoco.mju_mat2Quat(self.model.cam_quat[cid],camera_frame(camera['position'],camera['lookat'],camera['up']).ravel())
-                self.model.cam_fovy[cid]=camera['fovy']
-        self.model.vis.global_.offwidth=max(c['width'] for c in self.cfg['cameras'].values())
-        self.model.vis.global_.offheight=max(c['height'] for c in self.cfg['cameras'].values())
-        self.cameras=CameraSuite(self.model,self.cfg['cameras'],reader.description['entities'],hide_target=target_is_hidden(self.cfg))
-        self.estimator=ForceEstimator(self.model,self.surfaces,self.cfg['force'],reader.description.get('sampler_plugin'))
-        self.cache = DerivedCache(reader, self.cfg, derived_paths)
-        self.last_frame = None
-        self._flow_resolver=None
-        self.flow_pair=None
-        self._geometry_frames=OrderedDict()
+                cid=model.camera(name).id
+                model.cam_pos[cid]=camera['position']
+                mujoco.mju_mat2Quat(model.cam_quat[cid],camera_frame(camera['position'],camera['lookat'],camera['up']).ravel())
+                model.cam_fovy[cid]=camera['fovy']
+        model.vis.global_.offwidth=max(c['width'] for c in self.cfg['cameras'].values())
+        model.vis.global_.offheight=max(c['height'] for c in self.cfg['cameras'].values())
+        cameras=CameraSuite(model,self.cfg['cameras'],self.reader.description['entities'],hide_target=target_is_hidden(self.cfg))
+        self._model,self._data,self._base_fields=model,data,base_fields
+        self._cameras=cameras
 
-    def resolve(self,index,names=None,*,prepare_baselines=False):
+    @property
+    def model(self):
+        self._ensure_runtime();return self._model
+
+    @property
+    def cameras(self):
+        self._ensure_runtime();return self._cameras
+
+    @property
+    def estimator(self):
+        self._ensure_runtime()
+        if self._estimator is None:
+            self._estimator=ForceEstimator(self.model,self.surfaces,self.cfg['force'],self.reader.description.get('sampler_plugin'))
+        return self._estimator
+
+    @property
+    def last_frame(self):
+        if not self._lazy and isinstance(self._last_frame,DeferredValues):
+            self._last_frame=self._last_frame.materialize()
+        return self._last_frame
+
+    def resolve(self,index,names=None,*,prepare_baselines=False,lazy=False):
         """返回数组、逐数组来源、力诊断；names 默认请求全部相机和力模态。"""
         wanted=set(['rgb','depth','flow','seg','cube_force','table_force'] if names is None else names)
         if 'seg' in wanted:
@@ -75,21 +107,24 @@ class FrameResolver:
         unknown = wanted - {'rgb','depth','flow','seg_semantic','seg_instance','cube_force','table_force'}
         if unknown:
             raise ValueError(f'未知重建模态: {sorted(unknown)}')
-        frame=self.reader.frame(index)
+        self._lazy=lazy
+        frame=self.reader.frame(index,lazy=True)
         self._prepared_baselines=None
-        self.last_frame = frame
+        self._last_frame = frame
         index = frame['index']
         self.calibration=frame['calibration']
-        arrays,sources={},{}
+        arrays,sources=DeferredValues() if lazy else {},{}
         diagnostics=frame['diagnostics'].copy()
 
         def read_existing(name, original_compatible):
-            stored = self.reader.modality(index, name) if original_compatible else None
+            stored=None
+            if original_compatible:
+                stored=self.reader.modality(index,name,lazy=lazy)
             if stored is not None:
                 arrays[name] = stored
                 sources[name] = 'recorded'
                 return True
-            cached = self.cache.read(index, name)
+            cached = self.cache.read(index,name,lazy=lazy)
             if cached is not None:
                 arrays[name], metadata = cached
                 sources[name] = 'cached'
@@ -132,7 +167,7 @@ class FrameResolver:
                         continue
                     if name not in arrays:
                         if self.reader.compact:
-                            value=canonical_array(name,value,self.numeric)
+                            value=(prepare_array if lazy else canonical_array)(name,value,self.numeric)
                         arrays[name]=value; sources[name]='reconstructed'
             if missing_force:
                 generated,generated_diagnostics=self.estimator.estimate(data,frame['contacts'],missing_force)
@@ -154,7 +189,7 @@ class FrameResolver:
             for name,value in generated.items():
                 origin=self._flow_resolver.sources[name]
                 if self.reader.compact and origin == 'geometry':
-                    value=canonical_array(name,value,self.numeric)
+                    value=(prepare_array if lazy else canonical_array)(name,value,self.numeric)
                 arrays[name]=value;sources[name]='reconstructed' if origin == 'geometry' else origin
         if self.reader.compact and not self.calibration:
             self.calibration=frame['calibration']
@@ -162,6 +197,7 @@ class FrameResolver:
 
     def _restore_frame(self, frame):
         """从基线恢复精确几何状态，缓存命中时也可用于相邻帧投影。"""
+        self._ensure_runtime()
         if self._restored_frame is frame:
             return self._data
         for field in MODEL_FIELDS:
@@ -188,7 +224,7 @@ class FrameResolver:
         if index in self._geometry_frames:
             self._geometry_frames.move_to_end(index)
             return self._geometry_frames[index]
-        frame=self.last_frame if self.last_frame is not None and self.last_frame['index'] == index else self.reader.frame(index)
+        frame=self._last_frame if self._last_frame is not None and self._last_frame['index'] == index else self.reader.frame(index,lazy=True)
         data=self._restore_frame(frame)
         result=self.cameras.geometry(data,index=frame.get('source_index',frame['index']),time=float(frame['time']))
         self._remember_geometry(index,result)
@@ -205,7 +241,7 @@ class FrameResolver:
         index=index+self.reader.length if index < 0 else index
         if self._prepared_baselines is not None and self._prepared_baselines[:2] == (index,tuple(class_names)):
             return self._prepared_baselines[2]
-        frame=self.last_frame if self.last_frame is not None and self.last_frame['index'] == index else self.reader.frame(index)
+        frame=self._last_frame if self._last_frame is not None and self._last_frame['index'] == index else self.reader.frame(index,lazy=True)
         data=self._restore_frame(frame)
         return self.cameras.depth_baselines(data,class_names)
 
@@ -215,13 +251,15 @@ class FrameResolver:
         for value in self.reader.patches(index):
             patch.update(value)
         if not self.camera_parameters_compatible:
-            self._restore_frame(self.reader.frame(index))
+            frame=self._last_frame if self._last_frame is not None and self._last_frame['index'] == index else self.reader.frame(index,lazy=True)
+            self._restore_frame(frame)
             for field in ('cam_pos','cam_quat','cam_fovy'):
                 patch[field]=getattr(self.model,field).tolist()
         return patch
 
     def close(self):
-        self.cameras.close()
+        if self._cameras is not None:
+            self._cameras.close()
         self.cache.close()
         self._geometry_frames.clear()
         if self._flow_resolver is not None:
@@ -257,14 +295,15 @@ def reconstruct(path,output=None,cfg=None,names=None,indices=None):
             copy_packets=(out.can_copy_from(reader.archive) and resolver.camera_compatible and resolver.force_compatible)
             selected=range(reader.length) if indices is None else indices
             for index in selected:
-                arrays,sources,diag=resolver.resolve(index,names,prepare_baselines=not copy_packets)
+                arrays,sources,diag=resolver.resolve(index,names,prepare_baselines=not copy_packets,lazy=True)
                 frame=resolver.last_frame
                 metadata=frame_metadata(frame,resolver.calibration,sources,diag,resolver.flow_pair)
                 metadata['patch']=resolver.scene_patch(frame['index'])
                 if copy_packets and set(sources.values()) <= {'recorded'}:
                     out.write_encoded(frame.get('source_index',frame['index']),reader.archive,arrays,metadata)
                 else:
-                    baselines=resolver.depth_baselines(index,numeric['baseline_classes']) if any(name.endswith('/depth') for name in arrays) else None
-                    physics={name:frame[name] for name in ('state','qacc','qacc_warmstart','bodies','contacts')}
+                    baselines=resolver.depth_baselines(index,numeric['baseline_classes']) if out.needs_baselines(arrays) else None
+                    names_physics=('state','qacc','qacc_warmstart','bodies','contacts')
+                    physics=frame.subset(names_physics) if isinstance(frame,DeferredValues) else {name:frame[name] for name in names_physics}
                     out.write(frame.get('source_index',frame['index']),arrays,physics,metadata,baselines)
         return target

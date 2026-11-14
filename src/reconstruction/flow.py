@@ -32,7 +32,15 @@ def project_flow(current, following, camera, projection_cache=None):
         return flow,valid,visible
     first,second = current['calibration'][camera],following['calibration'][camera]
     K = np.asarray(first['K'])
-    mask = np.isfinite(depth) & (geom >= 0)
+    previous=projection_cache.get(camera) if projection_cache is not None else None
+    if projection_cache is not None:
+        work=previous['work'] if previous is not None and previous['depth'].shape == depth.shape else {
+            'mask':np.empty(depth.shape,bool),'reuse':np.empty(depth.size,bool),
+            'coordinates':np.empty((depth.size,3),np.float64),'stable':np.empty(depth.size,bool)}
+        mask=work['mask'];np.isfinite(depth,out=mask)
+    else:
+        work=None;mask=np.isfinite(depth)
+    mask &= geom >= 0
     mask &= arrays[camera+'/depth_valid']
     y,x = np.nonzero(mask)
     ids = geom[y,x]
@@ -41,8 +49,8 @@ def project_flow(current, following, camera, projection_cache=None):
     z = depth[y,x]
     # 精确匹配的静态像素复用 float64 像素投影与几何有效性，
     # 不把微小位移近似为零；下一帧遮挡和可见性仍逐帧重新计算。
-    previous=projection_cache.get(camera) if projection_cache is not None else None
-    reuse=np.zeros(len(ids),bool)
+    reuse=np.zeros(len(ids),bool) if work is None else work['reuse'][:len(ids)]
+    reuse.fill(False)
     fixed=(np.all(current['positions'] == following['positions'],axis=1) &
            np.all(current['rotations'] == following['rotations'],axis=(1,2)) &
            np.all(current['sizes'] == following['sizes'],axis=1))
@@ -53,16 +61,24 @@ def project_flow(current, following, camera, projection_cache=None):
                   np.all(previous['positions'] == current['positions'],axis=1) &
                   np.all(previous['rotations'] == current['rotations'],axis=(1,2)) &
                   np.all(previous['sizes'] == current['sizes'],axis=1))
-        reuse=eligible[ids] & previous['valid'][y,x] & (previous['geom'][y,x] == ids) & (previous['depth'][y,x] == z)
-    coordinates=np.empty((len(ids),3),np.float64)
-    stable=np.empty(len(ids),bool)
+        reuse[:]=eligible[ids] & previous['valid'][y,x] & (previous['geom'][y,x] == ids) & (previous['depth'][y,x] == z)
+    coordinates=np.empty((len(ids),3),np.float64) if work is None else work['coordinates'][:len(ids)]
+    stable=np.empty(len(ids),bool) if work is None else work['stable'][:len(ids)]
     if reuse.any():
         coordinates[reuse]=previous['coordinates'][y[reuse],x[reuse]]
         stable[reuse]=previous['stable'][y[reuse],x[reuse]]
     fresh=~reuse
     if fresh.any():
         xx,yy,zz,gids=x[fresh],y[fresh],z[fresh],ids[fresh]
-        points = np.column_stack(((xx-K[0,2])*zz/K[0,0], (yy-K[1,2])*zz/K[1,1], zz))
+        if work is not None:
+            intrinsics=(K[0,2],K[1,2])
+            if work.get('intrinsics') != intrinsics:
+                work.update(intrinsics=intrinsics,columns=np.arange(width,dtype=np.float64)-K[0,2],
+                            rows=np.arange(height,dtype=np.float64)-K[1,2])
+            dx,dy=work['columns'][xx],work['rows'][yy]
+        else:
+            dx,dy=xx-K[0,2],yy-K[1,2]
+        points = np.column_stack((dx*zz/K[0,0],dy*zz/K[1,1],zz))
         flip = np.diag([1.,-1.,-1.])
         world = points @ (np.asarray(first['camera_to_world_R']) @ flip).T + first['camera_to_world_t']
         local = np.einsum('ni,nij->nj', world-current['positions'][gids], current['rotations'][gids])
@@ -82,7 +98,7 @@ def project_flow(current, following, camera, projection_cache=None):
         stability=(previous['stable'] if previous is not None and previous['depth'].shape == depth.shape
                    else np.empty(depth.shape,bool))
         image[y,x]=coordinates;stability[y,x]=stable
-        projection_cache[camera]={'coordinates':image,'stable':stability,'geom':geom.copy(),'depth':depth.copy(),'valid':mask.copy(),
+        projection_cache[camera]={'work':work,'coordinates':image,'stable':stability,'geom':geom.copy(),'depth':depth.copy(),'valid':mask.copy(),
             'fixed':fixed,'positions':current['positions'].copy(),'rotations':current['rotations'].copy(),
             'sizes':current['sizes'].copy(),'first':deepcopy(first),'second':deepcopy(second)}
     u,v,projected_depth=coordinates.T
@@ -133,13 +149,14 @@ class FlowResolver:
         if index < 0:
             index += self.resolver.reader.length
         reader=self.resolver.reader
+        lazy=self.resolver._lazy
         recorded={};names=[];pair=None;origins={};calibration=None
         for camera in self.resolver.cfg['cameras']:
             names.extend(camera+'/'+suffix for suffix in ('flow','flow_valid','flow_visible'))
         for name in names:
-            value=reader.modality(index,name) if self.resolver.camera_compatible else None
+            value=reader.modality(index,name,lazy=lazy) if self.resolver.camera_compatible else None
             if value is None:
-                cached=self.resolver.cache.read(index,name)
+                cached=self.resolver.cache.read(index,name,lazy=lazy)
                 if cached is None:
                     break
                 value,metadata=cached
@@ -152,10 +169,12 @@ class FlowResolver:
         if len(recorded) == len(names):
             source=reader.source_indices[index]
             if reader.compact and self.resolver.camera_compatible:
-                pair=reader.archive.metadata(source).get('flow_pair') or pair
+                metadata=reader.archive.metadata(source)
+                pair=metadata.get('flow_pair') or pair
+                calibration=calibration or metadata['calibration']
             if pair:
                 self.sources=origins
-                return recorded,{**pair,'calibration':calibration or (frame if frame is not None else reader.frame(index))['calibration']}
+                return recorded,{**pair,'calibration':calibration or (frame if frame is not None else reader.frame(index,lazy=True))['calibration']}
         current = self._frame(index)
         following = self._frame(index+1) if index+1 < self.resolver.reader.length else None
         if following is not None and following['index'] != current['index']+1:

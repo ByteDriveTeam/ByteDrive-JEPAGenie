@@ -197,8 +197,8 @@ def test_stored_flow_reads_each_physics_frame_once_and_metadata_is_independent(t
         setting['enabled']=True
     source=collect(cfg,progress=None)[0]['path'];calls=[]
     original=EpisodeReader.frame
-    def counted(self,index):
-        calls.append(index);return original(self,index)
+    def counted(self,index,**kwargs):
+        calls.append(index);return original(self,index,**kwargs)
     monkeypatch.setattr(EpisodeReader,'frame',counted)
     with EpisodeReader(source) as reader,FrameResolver(reader) as resolver:
         for index in range(reader.length):

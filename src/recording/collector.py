@@ -1,7 +1,7 @@
 """协调回合初始化、控制、物理快照、多模态记录及资源生命周期。
 
 模块: src/recording/collector.py
-依赖: mujoco, numpy, config, src.scene, src.physics, src.control, src.sensors, data
+依赖: mujoco, numpy, config, src.scene, src.physics, src.control, src.sensors, src.execution, data
 读取配置: 全部
 对外接口: RecordSession, collect
 """
@@ -20,6 +20,7 @@ from src.control import make_controller,apply_action,task_metrics
 from src.sensors import CameraSuite,ForceEstimator
 from data import EpisodeWriter,save_bundle
 from src.scene.checks import validate_scene
+from src.execution import episode_map
 
 
 def _finish_writer(writer,status,metrics):
@@ -142,7 +143,16 @@ class RecordSession:
 
 
 def collect(cfg,progress=print):
-    """采集完成后才返回；可重叠相邻回合的采集/编码，至多两个原始回合缓冲。"""
+    """完成后才返回；单进程重叠最多两个缓冲，多进程各拥有一个回合。"""
+    workers=min(cfg['storage'].get('episode_workers',1),cfg['simulation']['episodes'])
+    if workers > 1:
+        results=[None]*cfg['simulation']['episodes']
+        jobs=((cfg,index) for index in range(len(results)))
+        for index,result in episode_map(_collect_episode,jobs,workers):
+            results[index]=result
+            if progress:
+                progress(f'finished seed={result["seed"]} path={result["path"]}')
+        return results
     overlap=(cfg['storage'].get('overlap_episodes',False) and
              cfg['storage'].get('write_mode','episode') == 'episode' and cfg['simulation']['episodes'] > 1)
     if overlap:
@@ -151,12 +161,18 @@ def collect(cfg,progress=print):
     return _collect(cfg,progress,None)
 
 
-def _collect(cfg,progress,executor):
+def _collect_episode(job):
+    """子进程只接收配置和回合索引，保留原种子派生及记录配置。"""
+    cfg,index=job
+    return _collect(cfg,None,None,(index,))[0]
+
+
+def _collect(cfg,progress,executor,episode_indices=None):
     """主线程拥有物理与渲染资源，上一回合写入任务在下一回合收尾前排空。"""
     root=project_path(cfg['storage']['output']); root.mkdir(parents=True,exist_ok=True)
     results=[]
     pending=None
-    for episode in range(cfg['simulation']['episodes']):
+    for episode in range(cfg['simulation']['episodes']) if episode_indices is None else episode_indices:
         if pending is not None and pending.done():
             pending.result()  # 已经失败时不要开始额外采集。
         seed=cfg['simulation']['seed']+episode

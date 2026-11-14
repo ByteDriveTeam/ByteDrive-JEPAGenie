@@ -70,9 +70,12 @@ class DepthDisplay:
         self.fixed_range = export_cfg['depth_range_m']
         self.ranges = {}
 
-    def prepare_range(self, camera, depth, valid=None):
+    def prepare_range(self, camera, depth=None, valid=None):
         """仅确定清单需要的深度范围，不分配显示 RGB 图。"""
         if camera in self.ranges:
+            return self.ranges[camera]
+        if self.cfg['mode'] == 'fixed':
+            self.ranges[camera]=list(self.fixed_range)
             return self.ranges[camera]
         mask = np.isfinite(depth)
         if valid is not None:

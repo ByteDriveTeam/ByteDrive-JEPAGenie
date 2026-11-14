@@ -134,6 +134,7 @@ storage:
   output: output/datasets
   write_mode: episode  # episode: 整回合内存累积后压缩写盘；stream: 逐帧追加
   encoding_workers: 4  # episode 收尾并行编码数组；HDF5 由当前回合写入线程顺序操作，1 为串行
+  episode_workers: 1  # 独立回合进程数；>1 替代跨回合编码重叠，每进程拥有自己的 GL/物理资源
   overlap_episodes: true  # 编码上一回合时采集下一回合；至多一个后台回合，stream 不启用
   compression: gzip  # 保留旧版配置契约；统一编码使用下面 numeric_export.compression_level
   compression_level: 4  # 旧版 HDF5 压缩参数
@@ -150,6 +151,7 @@ storage:
 
 export:
   output: output/exports
+  episode_workers: 1  # 目录批量导出的独立回合进程数；可用 --workers 显式覆盖
   force_scale_n: 0.01
   depth_range_m: [0.8, 1.6]
   video_fps: 30

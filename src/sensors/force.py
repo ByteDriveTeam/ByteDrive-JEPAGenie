@@ -97,6 +97,30 @@ class ForceEstimator:
             raise ValueError('距离采样器必须返回有限且与点网格对应的距离数组')
         return distances
 
+    def _fallback_weights(self,surface,data,points,u,v,records):
+        """只计算高斯截断范围；全图权重及其归约顺序保持原样。"""
+        weights=self._weight_buffers[surface.name];weights.fill(0)
+        pitch=np.asarray(surface.size)/np.asarray(surface.resolution[::-1])
+        sigma=self.cfg['fallback_sigma_pixels'];cutoff=self.cfg['fallback_cutoff_sigma']
+        gid=self._surface_geoms[surface.name]
+        center=data.geom_xmat[gid].reshape(3,3)@surface.center+data.geom_xpos[gid]
+        columns,rows=self.coordinates[surface.name]
+        for position,force in records:
+            projected=np.stack((u,v))@(position-center)
+            margin=1e-8*(1+np.max(np.abs(position-center)))
+            extent=sigma*cutoff*pitch+margin
+            xs=np.flatnonzero(np.abs(columns-projected[0]) <= extent[0])
+            ys=np.flatnonzero(np.abs(rows-projected[1]) <= extent[1])
+            if not len(xs) or not len(ys):
+                continue
+            region=(slice(ys[0],ys[-1]+1),slice(xs[0],xs[-1]+1))
+            delta=points[region]-position
+            r2=(np.einsum('...i,i->...',delta,u)/pitch[0])**2+(np.einsum('...i,i->...',delta,v)/pitch[1])**2
+            kernel=np.exp(-.5*r2/sigma**2)
+            kernel[r2 > (sigma*cutoff)**2]=0
+            weights[region]+=kernel*np.linalg.norm(force)
+        return weights
+
     def estimate(self,data,contacts,modalities):
         """返回 force/name 数组、逐面合力/退化诊断；contacts 来自保存的原始记录。"""
         active = [s for s in self.surfaces if s.modality in modalities]
@@ -150,20 +174,14 @@ class ForceEstimator:
                 net = np.sum([force for _,force in records],axis=0)
                 values = basis@net
                 weights = self._penetration_weights(surface,data,other,points,u,v)
-                if float(weights.sum()) <= self.cfg['penetration_epsilon']:
-                    weights = np.zeros(surface.resolution,np.float64)
-                    pitch = np.asarray(surface.size)/np.asarray(surface.resolution[::-1])
-                    for position,force in records:
-                        delta = points-position
-                        r2 = (np.einsum('...i,i->...',delta,u)/pitch[0])**2+(np.einsum('...i,i->...',delta,v)/pitch[1])**2
-                        sigma = self.cfg['fallback_sigma_pixels']
-                        kernel = np.exp(-.5*r2/sigma**2)
-                        kernel[r2 > (sigma*self.cfg['fallback_cutoff_sigma'])**2] = 0
-                        weights += kernel*np.linalg.norm(force)
-                    if weights.sum() == 0:
+                total=float(weights.sum())
+                if total <= self.cfg['penetration_epsilon']:
+                    weights=self._fallback_weights(surface,data,points,u,v,records)
+                    total=float(weights.sum())
+                    if total == 0:
                         raise ValueError(f'{surface.name}: 接触点不在传感面覆盖区域')
                     fallback_count += 1
-                weights /= weights.sum()
+                weights /= total
                 self._add_weighted(field,weights,values)
                 target += values
             output = field.astype(np.float32)

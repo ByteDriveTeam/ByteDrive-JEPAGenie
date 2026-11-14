@@ -27,6 +27,7 @@ def main(argv=None):
     collect_parser.add_argument('--output')
     collect_parser.add_argument('--seed',type=int)
     collect_parser.add_argument('--episodes',type=int)
+    collect_parser.add_argument('--workers',type=int,help='独立回合进程数，覆盖 storage.episode_workers')
     collect_parser.add_argument('--duration',type=float)
     collect_parser.add_argument('--mode',choices=['random','feedback','plugin'])
     collect_parser.add_argument('--metadata-only',action='store_true')
@@ -40,6 +41,7 @@ def main(argv=None):
             child.add_argument('--config',help='覆盖相机、力图或 scene.hide_target 数据生成参数')
             child.add_argument('--modalities',help='rgb,depth,flow,seg_semantic,seg_instance,cube_force,table_force；seg 同时选择两种分割')
         if command == 'export':
+            child.add_argument('--workers',type=int,help='目录批量导出的独立回合进程数')
             child.add_argument('--config',help='覆盖布局、深度显示、相机或 scene.hide_target 的 YAML')
             child.add_argument('--no-video',action='store_true')
             child.add_argument('--preview-only',action='store_true',help='只生成视频及清单；组合模式另有三张综合预览')
@@ -59,8 +61,13 @@ def main(argv=None):
             overrides['simulation']=simulation
         if args.mode:
             overrides['controller']={'mode':args.mode}
+        storage={}
         if args.output:
-            overrides['storage']={'output':args.output}
+            storage['output']=args.output
+        if args.workers is not None:
+            storage['episode_workers']=args.workers
+        if storage:
+            overrides['storage']=storage
         if args.metadata_only:
             overrides['modalities']={name:{'enabled':False} for name in ('rgb','depth','flow','seg','cube_force','table_force')}
         print(json.dumps(collect(load_config(args.config,overrides)),ensure_ascii=False,indent=2))
@@ -105,11 +112,13 @@ def main(argv=None):
                 parser.error('目录批量导出不接受 --derived；各回合会自动复用其同目录匹配缓存')
             if args.output is None:
                 parser.error('目录批量导出需要 --output 指定目标目录')
-            report = export_dataset(source, args.output, **options, progress=lambda text: print(text, file=sys.stderr))
+            report = export_dataset(source, args.output, **options,workers=args.workers, progress=lambda text: print(text, file=sys.stderr))
             print(json.dumps(report, ensure_ascii=False, indent=2))
             if not report['completed']:
                 raise SystemExit(1)
         else:
+            if args.workers is not None:
+                parser.error('--workers 用于目录批量导出')
             print(export_episode(source, args.output, **options,
                                  derived_paths=[project_path(path) for path in args.derived] if args.derived else None))
 

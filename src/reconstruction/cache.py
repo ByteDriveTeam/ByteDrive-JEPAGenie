@@ -35,8 +35,9 @@ def _render_parameters(cfg):
 
 
 def _numeric_parameters(settings):
-    """固定包表示不改变解码值；允许复用同精度的旧包或其他固定表示缓存。"""
-    return {name:value for name,value in settings.items() if name not in ('depth_encoding','flow_encoding')}
+    """只比较解码精度；表示、基准、压缩级别和导出格式不改变数值。"""
+    return {'rgb_bits':settings.get('rgb_bits',8),'depth_step_m':settings['depth_step_m'],
+            'flow_step_px':settings['flow_step_px']}
 
 
 class DerivedCache:
@@ -74,7 +75,7 @@ class DerivedCache:
             self.close()
             raise
 
-    def read(self, index, name):
+    def read(self, index, name,*,lazy=False):
         """返回 (array, metadata) 或 None；同一帧的标定/诊断只解析一次。"""
         index=self.source_indices[index]
         group_path = f'frames/{index:08d}'
@@ -83,7 +84,7 @@ class DerivedCache:
             if archive is not None:
                 if index not in archive.index_set:
                     continue
-                value=archive.array(index,name,missing_ok=True)
+                value=archive.array(index,name,missing_ok=True,lazy=lazy)
                 if value is None:
                     continue
                 metadata=archive.metadata(index)

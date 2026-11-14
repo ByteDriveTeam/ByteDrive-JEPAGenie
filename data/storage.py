@@ -14,6 +14,7 @@ import json
 from pathlib import Path
 import platform
 import zipfile
+import uuid
 import h5py
 import numpy as np
 import mujoco
@@ -45,11 +46,20 @@ def save_bundle(root,spec,model):
     assets = Path(root)/'assets'; assets.mkdir(parents=True,exist_ok=True)
     path = assets/(key+'.zip')
     if not path.exists():
-        temporary = path.with_suffix('.partial')
-        with zipfile.ZipFile(temporary,'w',zipfile.ZIP_DEFLATED,compresslevel=6) as archive:
-            for name,content in entries.items():
-                archive.writestr(name,content)
-        temporary.replace(path)
+        temporary = path.with_suffix('.'+uuid.uuid4().hex+'.partial')
+        try:
+            with zipfile.ZipFile(temporary,'w',zipfile.ZIP_DEFLATED,compresslevel=6) as archive:
+                for name,content in entries.items():
+                    archive.writestr(name,content)
+            if not path.exists():
+                try:
+                    temporary.replace(path)
+                except OSError:
+                    if not path.is_file():
+                        raise
+                    # 另一进程已发布相同内容地址的完整包，Windows 读句柄可能禁止替换。
+        finally:
+            temporary.unlink(missing_ok=True)
     return key
 
 
@@ -205,16 +215,19 @@ class EpisodeReader:
             raise IndexError(index)
         return index
 
-    def frame(self,index):
+    def frame(self,index,*,lazy=False):
         """返回原始帧数组及 JSON 属性，负索引按 Python 规则处理。"""
         index = self._index(index)
         if self.compact:
             source=self.source_indices[index]
             metadata=self.archive.metadata(source)
-            result={name:self.archive.physics(source,name) for name in ('state','qacc','qacc_warmstart','bodies','contacts')}
+            result={name:self.archive.physics(source,name,lazy=lazy) for name in ('state','qacc','qacc_warmstart','bodies','contacts')}
             result.update(time=metadata['time'],action=metadata['action'],terminal=metadata['terminal'],
                           patch=metadata['patch'],event=metadata['event'],calibration=metadata['calibration'],
                           diagnostics=metadata['force_diagnostics'],index=index,source_index=source)
+            if lazy:
+                from .array_archive import DeferredValues
+                return DeferredValues(result)
             return result
         result = {}
         for key in ('time','state','qacc','qacc_warmstart','bodies','terminal'):
@@ -249,12 +262,12 @@ class EpisodeReader:
         found = bisect_right(self._patch_indices, index)-1
         return [deepcopy(self._patch_values[found])] if found >= 0 else [{}]
 
-    def modality(self,index,name):
+    def modality(self,index,name,*,lazy=False):
         """存在该帧该模态时返回数组，否则返回 None。"""
         index = self._index(index)
         if self.compact:
             source=self.source_indices[index]
-            return self.archive.array(source,name,missing_ok=True)
+            return self.archive.array(source,name,missing_ok=True,lazy=lazy)
         path = 'modalities/'+name
         dataset = self._dataset(path+'/values')
         if dataset is None:

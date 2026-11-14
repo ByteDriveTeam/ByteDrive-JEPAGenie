@@ -14,6 +14,7 @@ from PIL import Image
 import imageio.v2 as imageio
 from config import project_path, load_export_config, merge_config, target_is_hidden
 from data import EpisodeReader,ArrayArchiveWriter,frame_metadata
+from data.array_archive import DeferredValues
 from src.reconstruction import FrameResolver
 from .presentation import heatmap, labels_image, DepthDisplay, modality_images, compose_preview
 
@@ -128,7 +129,7 @@ def export_episode(path,output=None,indices=None,video=None,save_arrays=True,der
             try:
                 for index in selected:
                     arrays,sources,diagnostics=resolver.resolve(index,requested,
-                        prepare_baselines=archive is not None and not copy_packets)
+                        prepare_baselines=archive is not None and not copy_packets,lazy=True)
                     frame=resolver.last_frame
                     calibration = getattr(resolver,'calibration',{})
                     flow_pair = resolver.flow_pair if include_flow else None
@@ -141,24 +142,29 @@ def export_episode(path,output=None,indices=None,video=None,save_arrays=True,der
                         tangential=enabled_video and mode in ('separate', 'both'),
                         flow_scale=settings['flow_display']['max_displacement_px']) if needs_images else {}
                     if not needs_images:
-                        for name,value in arrays.items():
+                        for name in arrays:
                             if name.endswith('/depth'):
                                 camera=name.rsplit('/',1)[0]
-                                depth_display.prepare_range(camera,value,arrays.get(camera+'/depth_valid'))
+                                if camera not in depth_display.ranges:
+                                    if settings['depth_display']['mode'] == 'fixed':
+                                        depth_display.prepare_range(camera)
+                                    else:
+                                        depth_display.prepare_range(camera,arrays[name],arrays.get(camera+'/depth_valid'))
                     if not explicit_modalities and settings['instance_view'] == 'flow':
                         images = {name:image for name,image in images.items() if not name.endswith('/seg_instance')}
                     directory=root/f'{index:08d}'
                     if save_arrays:
                         pair={key:value for key,value in flow_pair.items() if key != 'calibration'} if flow_pair else None
                         metadata=frame_metadata(frame,calibration,sources,diagnostics,pair)
-                        physics={key:frame[key] for key in ('state','qacc','qacc_warmstart','bodies','contacts')}
+                        physics_names=('state','qacc','qacc_warmstart','bodies','contacts')
+                        physics=frame.subset(physics_names) if isinstance(frame,DeferredValues) else {key:frame[key] for key in physics_names}
                         if archive is not None:
                             # 抽帧输出保留原始源帧号，并把其之前累计的模型变更带入本帧。
                             cumulative=resolver.scene_patch(index)
                             if copy_packets and set(sources.values()) <= {'recorded'}:
                                 archive.write_encoded(frame.get('source_index',index),reader.archive,arrays,{**metadata,'patch':cumulative})
                             else:
-                                baselines=resolver.depth_baselines(index,numeric['baseline_classes']) if any(name.endswith('/depth') for name in arrays) else None
+                                baselines=resolver.depth_baselines(index,numeric['baseline_classes']) if archive.needs_baselines(arrays) else None
                                 archive.write(frame.get('source_index',index),arrays,physics,{**metadata,'patch':cumulative},baselines)
                         if numeric['format'] in ('npy','both'):
                             directory.mkdir(exist_ok=False)
