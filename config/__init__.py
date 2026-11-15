@@ -67,7 +67,7 @@ def merge_config(base, override):
         if 'episode_workers' not in result[section]:
             result[section]['episode_workers']=load_config()[section]['episode_workers']
     _merge(result, override)
-    validate_config(result)
+    validate_config(result, include_learning=False)
     return result
 
 
@@ -99,5 +99,6 @@ def load_export_config(recorded, overrides=None):
         result['storage']['numeric_export'].setdefault(key,current['storage']['numeric_export'][key])
     if overrides:
         _merge(result, deepcopy(overrides))
-    validate_config(result)
+    # 回合中历史训练配置仅为记录，不要求它符合当前模型结构。
+    validate_config(result, include_learning=False)
     return result

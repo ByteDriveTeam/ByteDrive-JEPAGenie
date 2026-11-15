@@ -1,7 +1,7 @@
 """三分支输入、只读内容CLS、寄存器及条件MeanFlow世界模型。
 
 模块: src/model/world_model.py
-依赖: torch, src.model.layers, src.model.losses
+依赖: torch, src.model.layers, src.model.patch_encoder, src.model.losses
 读取配置: model, training（由调用方传入）
 对外接口: WorldModel.encode, compute_loss, sample_next, rollout
 """
@@ -12,7 +12,10 @@ from torch import nn
 from torch.nn import functional as F
 from torch.utils.checkpoint import checkpoint
 
-from .layers import RMSNorm, Layout, TransformerBlock, AdaFuse, isolate
+from .layers import RMSNorm, Layout, ReadContext, TransformerBlock, AdaFuse, isolate
+from .patch_encoder import PatchEncoder
+
+MODEL_VERSION = 2
 
 
 def sample_visibility(valid, dynamic, ratio, gap):
@@ -48,28 +51,57 @@ class Tokenizer(nn.Module):
     def __init__(self, cfg):
         super().__init__()
         self.cfg = cfg
-        d, p, t = cfg["dim"], cfg["patch_size"], cfg["tubelet_size"]
+        d = cfg["dim"]
         self.semantic = nn.Embedding(cfg["semantic_classes"], cfg["label_dim"])
         self.instance = nn.Embedding(cfg["instances"], cfg["label_dim"])
         # RGB3+depth1+valid1+flow2+valid1+visible1，再加两种类别嵌入。
-        self.visual = nn.Conv3d(9 + 2 * cfg["label_dim"], d, (t, p, p), (t, p, p), bias=False)
-        self.table = nn.Conv3d(4, d, (t, p, p), (t, p, p), bias=False)
-        self.cube = nn.Conv3d(3, d, (t, p, p), (t, p, p), bias=False)
+        self.visual = PatchEncoder(9 + 2 * cfg["label_dim"], cfg)
+        self.table = PatchEncoder(4, cfg)
+        self.cube = PatchEncoder(3, cfg)
         self.fuse_norm = RMSNorm(2 * d, cfg["norm_eps"])
         self.fuse = nn.Linear(2 * d, d, bias=False)
 
+    def image_patches(self, x):
+        b, frames, channels, h, w = x.shape
+        p, t = self.cfg["patch_size"], self.cfg["tubelet_size"]
+        return x.reshape(b, frames // t, t, channels, h // p, p, w // p, p).permute(0, 1, 4, 6, 3, 2, 5, 7)
+
+    def encode_patches(self, encoder, values, *labels):
+        leading = values.shape[:-4]
+        outputs = []
+        for start in range(0, math.prod(leading), self.cfg["encoder_patch_batch"]):
+            flat = torch.arange(start, min(start + self.cfg["encoder_patch_batch"], math.prod(leading)),
+                                device=values.device)
+            indices = torch.unravel_index(flat, leading)
+
+            def run(*sources, coordinates=indices, module=encoder):
+                tiles = sources[0][coordinates]
+                if len(sources) > 1:
+                    semantic = self.semantic(sources[1][coordinates].squeeze(1)).permute(0, 4, 1, 2, 3)
+                    instance = self.instance(sources[2][coordinates].squeeze(1)).permute(0, 4, 1, 2, 3)
+                    tiles = torch.cat((tiles, semantic, instance), 1)
+                return module(tiles)
+
+            # 只保存底层输入视图，类别展开、Patch拷贝和CNN中间激活在反向时重算。
+            if self.training and self.cfg["checkpoint_blocks"] and torch.is_grad_enabled():
+                output = checkpoint(run, values, *labels, use_reentrant=False)
+            else:
+                output = run(values, *labels)
+            outputs.append(output)
+        return torch.cat(outputs).reshape(*leading, self.cfg["dim"])
+
     def forward(self, batch):
-        semantic = self.semantic(batch["semantic"]).permute(0, 1, 4, 2, 3)
-        instance = self.instance(batch["instance"]).permute(0, 1, 4, 2, 3)
-        visual = torch.cat((batch["image"], semantic, instance), 2).transpose(1, 2)
-        visual = self.visual(visual).permute(0, 2, 3, 4, 1).flatten(2, 3)
-        table = self.table(batch["table"].transpose(1, 2)).permute(0, 2, 3, 4, 1).flatten(2, 3)
+        visual = self.encode_patches(
+            self.visual, self.image_patches(batch["image"]),
+            self.image_patches(batch["semantic"].unsqueeze(2)),
+            self.image_patches(batch["instance"].unsqueeze(2))).flatten(2, 3)
+        table = self.encode_patches(self.table, self.image_patches(batch["table"])).flatten(2, 3)
         image = self.fuse(self.fuse_norm(torch.cat((visual, table), -1)))
-        b, t, faces, channels, h, w = batch["cube"].shape
-        cube = batch["cube"].permute(0, 2, 3, 1, 4, 5).reshape(b * faces, channels, t, h, w)
-        cube = self.cube(cube)
-        _, d, k, ph, pw = cube.shape
-        cube = cube.reshape(b, faces, d, k, ph, pw).permute(0, 3, 1, 4, 5, 2).flatten(2, 4)
+        b, frames, faces, channels, h, w = batch["cube"].shape
+        p, t = self.cfg["patch_size"], self.cfg["tubelet_size"]
+        view = batch["cube"].reshape(b, frames // t, t, faces, channels, h // p, p, w // p, p)
+        view = view.permute(0, 1, 3, 5, 7, 4, 2, 6, 8)
+        cube = self.encode_patches(self.cube, view).flatten(2, 4)
         return torch.cat((image, cube), 2)
 
 
@@ -87,6 +119,19 @@ class TimeCondition(nn.Module):
         return self.mlp(torch.cat((phase.sin(), phase.cos()), -1).flatten(-2))
 
 
+class ActionCondition(nn.Module):
+    """有序九动作窗口，经MLP形成AdaLN条件，不进入注意力序列。"""
+    def __init__(self, cfg):
+        super().__init__()
+        self.embedding = nn.Embedding(len(cfg["action_vocabulary"]) + 1, cfg["action_dim"],
+                                      padding_idx=len(cfg["action_vocabulary"]))
+        self.mlp = nn.Sequential(nn.Linear(9 * cfg["action_dim"], cfg["dim"]), nn.SiLU(),
+                                 nn.Linear(cfg["dim"], cfg["dim"]))
+
+    def forward(self, actions):
+        return self.mlp(self.embedding(actions).flatten(-2))
+
+
 class WorldModel(nn.Module):
     def __init__(self, cfg):
         super().__init__()
@@ -99,12 +144,10 @@ class WorldModel(nn.Module):
         self.decoder = nn.ModuleList([TransformerBlock(c, adaptive=True)
                                       for _ in range(c["decoder_blocks"])])
         self.time_condition = TimeCondition(c)
-        self.action = nn.Embedding(len(c["action_vocabulary"]) + 1, c["dim"])
-        self.action_position = nn.Parameter(torch.randn(9, c["dim"]) * .02)
+        self.action_condition = ActionCondition(c)
         self.cls_query = nn.Parameter(torch.randn(c["dim"]) * .02)
         self.registers = nn.Parameter(torch.randn(c["registers"], c["dim"]) * 1e-6)
         self.decoder_registers = nn.Parameter(torch.randn(c["registers"], c["dim"]) * 1e-6)
-        self.force_time = nn.Embedding(c["max_blocks"], c["dim"])
         self.force_face = nn.Embedding(len(c["force_faces"]), c["dim"])
         self.force_row = nn.Embedding(c["force_size"][0] // c["patch_size"], c["dim"])
         self.force_col = nn.Embedding(c["force_size"][1] // c["patch_size"], c["dim"])
@@ -126,15 +169,13 @@ class WorldModel(nn.Module):
                                      torch.arange(c["force_size"][0] // p, device=device),
                                      torch.arange(c["force_size"][1] // p, device=device), indexing="ij")
         zeros = torch.zeros(iy.numel(), c["dim"], device=device)
-        spatial = torch.stack((torch.cat((iy.flatten(), fy.flatten())),
-                               torch.cat((ix.flatten(), fx.flatten()))), -1)
-        positions = []
-        for t in range(blocks):
-            force = (self.force_time.weight[t] + self.force_face(face.flatten())
-                     + self.force_row(fy.flatten()) + self.force_col(fx.flatten()))
-            positions.append(torch.cat((zeros, force), 0))
-        rope = torch.arange(self.content_tokens, device=device) < iy.numel()
-        return spatial, torch.stack(positions), rope
+        spatial = torch.cat((torch.stack((iy.flatten(), ix.flatten()), -1),
+                             torch.zeros(face.numel(), 2, device=device, dtype=torch.long)), 0)
+        force = self.force_face(face.flatten()) + self.force_row(fy.flatten()) + self.force_col(fx.flatten())
+        positions = torch.cat((zeros, force), 0)[None].expand(blocks, -1, -1)
+        # 图像旋转T/H/W，物块H/W坐标为0，仅T轴旋转。
+        rope = torch.ones(self.content_tokens, device=device, dtype=torch.bool)
+        return spatial, positions, rope
 
     def _backbone_layout(self, visible, block_valid):
         b, k, p = visible.shape
@@ -160,7 +201,7 @@ class WorldModel(nn.Module):
         """返回未做输出Norm的融合内容/CLS及有效性；寄存器不作为预测目标。"""
         content = self.tokenizer(batch)
         b, k, p, d = content.shape
-        if k > self.cfg["max_blocks"]:
+        if self.cfg["max_blocks"] and k > self.cfg["max_blocks"]:
             raise ValueError("episode超过model.max_blocks，禁止静默截断")
         valid = batch["block_valid"]
         visible = valid[..., None].expand(b, k, p) if visible is None else visible & valid[..., None]
@@ -191,40 +232,44 @@ class WorldModel(nn.Module):
         previous = torch.cat((pad, ids[:, :-1]), 1)
         return torch.cat((previous[:, :-1], ids[:, :-1], ids[:, 1:]), -1)
 
-    def velocity(self, z, r, t, condition, visible, actions, spatial_position):
-        """每个独立块对使用同一个DecoderOnly网络；CLS只作为Q。"""
+    def decoder_layouts(self, visible, spatial_position=None):
+        """条件T=0、目标T=1，共享空间/面坐标；布局中不包含动作token。"""
+        n, p = visible.shape
+        regs, d, device = self.cfg["registers"], self.cfg["dim"], visible.device
+        spatial, positions, rope = self.content_geometry(1, device)
+        position = positions[0] if spatial_position is None else spatial_position
+        context_active = torch.cat((visible, torch.ones(n, regs, device=device, dtype=torch.bool)), 1)
+        context_time = torch.zeros(p + regs, device=device, dtype=torch.long)
+        context = Layout(
+            context_time, torch.cat((context_time[:, None], torch.cat((spatial, spatial.new_zeros(regs, 2)))), -1),
+            torch.cat((rope, torch.zeros(regs, device=device, dtype=torch.bool))),
+            torch.zeros(p + regs, device=device, dtype=torch.bool),
+            context_active, context_active, torch.cat((position, position.new_zeros(regs, d))))
+        target_time = torch.ones(p + regs + 1, device=device, dtype=torch.long)
+        target_active = torch.ones(n, p + regs + 1, device=device, dtype=torch.bool)
+        target = Layout(
+            target_time, torch.cat((target_time[:, None], torch.cat((spatial, spatial.new_zeros(regs + 1, 2)))), -1),
+            torch.cat((rope, torch.zeros(regs, device=device, dtype=torch.bool),
+                       torch.ones(1, device=device, dtype=torch.bool))),
+            torch.arange(p + regs + 1, device=device) == p + regs,
+            target_active, target_active,
+            torch.cat((position, position.new_zeros(regs, d), self.cls_query[None])))
+        return context, target
+
+    def velocity(self, z, r, t, condition, visible, actions, spatial_position=None):
+        """只更新一个目标帧块的噪声状态；条件始终作为可微、只读K/V。"""
         n, outputs, d = z.shape
         p, regs = outputs - 1, self.cfg["registers"]
-        prefix = torch.cat((condition, self.action(actions),
-                            self.decoder_registers[None].expand(n, -1, -1)), 1)
-        # 当前条件CLS不作为K/V输入。目标CLS的初始内容是其高斯带噪状态。
-        future = torch.cat((z[:, :p], self.decoder_registers[None].expand(n, -1, -1), z[:, -1:]), 1)
-        x = torch.cat((prefix, future), 1)
-        a, length, device = prefix.shape[1], x.shape[1], x.device
-        time = torch.cat((torch.zeros(a, device=device, dtype=torch.long),
-                          torch.ones(future.shape[1], device=device, dtype=torch.long)))
-        cls = torch.arange(length, device=device) == length - 1
-        active = torch.cat((visible, actions != len(self.cfg["action_vocabulary"]),
-                            torch.ones(n, regs + future.shape[1],
-                                       dtype=torch.bool, device=device)), 1)
-        position = torch.cat((spatial_position, self.action_position,
-                              x.new_zeros(regs, d), spatial_position,
-                              x.new_zeros(regs, d), self.cls_query[None]), 0)
-        spatial, _, rope = self.content_geometry(1, device)
-        xy = torch.cat((spatial, spatial.new_zeros(9 + regs, 2), spatial,
-                        spatial.new_zeros(regs + 1, 2)))
-        rotation = torch.cat((rope, torch.zeros(9 + regs, dtype=torch.bool, device=device),
-                              rope, torch.zeros(regs, dtype=torch.bool, device=device),
-                              torch.ones(1, dtype=torch.bool, device=device)))
-        layout = Layout(time, torch.cat((time[:, None], xy), -1), rotation, cls,
-                        active, active, position)
-        x = isolate(x, active)
+        context_layout, layout = self.decoder_layouts(visible, spatial_position)
+        context_features = torch.cat((condition, self.decoder_registers[None].expand(n, -1, -1)), 1)
+        context = ReadContext(isolate(context_features, context_layout.active), context_layout)
+        x = torch.cat((z[:, :p], self.decoder_registers[None].expand(n, -1, -1), z[:, -1:]), 1)
         completed = [x]
-        modulation = self.time_condition(r, t)
+        modulation = self.time_condition(r, t) + self.action_condition(actions)
         for block in self.decoder:
-            partial, x = block(completed, layout, modulation)
+            partial, x = block(completed, layout, modulation, context)
             completed.append(partial)
-        out = torch.cat((x[:, a:a + p], x[:, -1:]), 1)
+        out = torch.cat((x[:, :p], x[:, -1:]), 1)
         return self.output(self.output_norm(out))
 
     def compute_loss(self, batch):

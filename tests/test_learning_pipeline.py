@@ -22,7 +22,8 @@ def learning_config(tmp_path):
         "model": {"dim": 24, "heads": 2, "low_dim": 12, "low_heads": 2,
                   "blocks": 1, "decoder_blocks": 1, "image_size": [32, 32],
                   "force_size": [32, 32], "max_blocks": 16, "query_chunk": 32,
-                  "checkpoint_blocks": True, "time_frequencies": 4},
+                  "checkpoint_blocks": True, "time_frequencies": 4,
+                  "encoder_dims": [8, 16, 24, 32], "encoder_depths": [1, 1, 1, 1]},
         "training": {"data": str(tmp_path / "data"), "statistics": str(tmp_path / "statistics.json"),
                      "output": str(tmp_path / "run"), "epochs": 1, "accumulation_steps": 1,
                      "device": "cpu", "precision": "fp32", "visreg_slices": 16,
@@ -159,3 +160,24 @@ def test_training_resume_validation_and_sampling(learning_config, tmp_path):
     assert sampled["features_shape"] == [2, 5, 24]
     with np.load(sampled["output"]) as output:
         assert np.isfinite(output["features"]).all()
+
+
+def test_old_model_checkpoint_is_rejected_before_loading_weights(tmp_path):
+    torch = pytest.importorskip("torch")
+    from src.training import load_model
+    path = tmp_path / "old.pt"
+    torch.save({"version": 1}, path)
+    with pytest.raises(ValueError, match="模型结构v2"):
+        load_model(path, "cpu")
+
+
+def test_architecture_change_keeps_recorded_config_readable():
+    from config import load_export_config, merge_config
+    legacy = load_config()
+    for key in ("encoder_dims", "encoder_depths", "encoder_kernels", "encoder_layer_scale",
+                "encoder_patch_batch", "action_dim"):
+        del legacy["model"][key]
+    legacy["model"]["max_blocks"] = 1024
+    actual = load_export_config(legacy)
+    assert actual["model"] == legacy["model"]
+    assert merge_config(legacy, {})["model"] == legacy["model"]

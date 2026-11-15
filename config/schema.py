@@ -3,13 +3,13 @@
 模块: config/schema.py
 依赖: config.checks, 标准库
 读取配置: 全部
-对外接口: validate_config(cfg) -> None
+对外接口: validate_config(cfg, *, include_learning=True) -> None
 """
 
 import math
 
 
-def validate_config(cfg: dict) -> None:
+def validate_config(cfg: dict, *, include_learning=True) -> None:
     """拒绝非法频率、尺寸、范围和模态配置，错误包含字段路径。"""
     def positive(value, path):
         if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
@@ -196,8 +196,9 @@ def validate_config(cfg: dict) -> None:
                 for color in stops
             ):
                 raise ValueError('export.depth_display.color_stops: 至少需要两个 0..255 RGB 色点')
-    from .checks import validate_learning_config
-    validate_learning_config(cfg)
+    if include_learning:
+        from .checks import validate_learning_config
+        validate_learning_config(cfg)
 
 
 def _validate_clutter(clutter, scene, interval):

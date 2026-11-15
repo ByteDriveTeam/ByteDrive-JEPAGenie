@@ -3,10 +3,10 @@
 模块: src/model/layers.py
 依赖: torch
 读取配置: model（由调用方传入）
-对外接口: RMSNorm, Layout, TransformerBlock, AdaFuse, isolate
+对外接口: RMSNorm, Layout, ReadContext, TransformerBlock, AdaFuse, isolate
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import torch
 from torch import nn
 from torch.nn import functional as F
@@ -37,6 +37,13 @@ class Layout:
     position: torch.Tensor
 
 
+@dataclass
+class ReadContext:
+    """只读条件，不接收噪声状态更新，但保留到观测骨干的梯度。"""
+    features: torch.Tensor
+    layout: Layout
+
+
 def isolate(x, active):
     """保持规整形状，同时切断停用位置的数值与梯度输出通路。"""
     return torch.where(active[..., None], x, torch.zeros_like(x).detach())
@@ -64,7 +71,7 @@ class Attention(nn.Module):
         rotated = torch.stack((a * cosine - b * sine, a * sine + b * cosine), -1).flatten(-2)
         return torch.where(layout.rope[None, None, :, None], rotated, x)
 
-    def forward(self, x, layout, position):
+    def forward(self, x, layout, position, context=None):
         batch, length, dim = x.shape
         q, k, v = self.qkv(x).reshape(batch, length, 3, self.heads, self.head_dim).unbind(2)
         # 位置/查询向量只投影进Q/K；V仅来自内容。
@@ -72,14 +79,25 @@ class Attention(nn.Module):
         q = self.rotate((q + pq.reshape(length, self.heads, -1)).transpose(1, 2), layout)
         k = self.rotate((k + pk.reshape(length, self.heads, -1)).transpose(1, 2), layout)
         v = v.transpose(1, 2)
+        key_time, key_valid, key_cls = layout.time, layout.key_valid, layout.cls
+        if context is not None:
+            size = context.features.shape[1]
+            ck, cv = F.linear(context.features, self.qkv.weight[dim:]).reshape(
+                batch, size, 2, self.heads, self.head_dim).unbind(2)
+            cp = F.linear(context.layout.position, self.qkv.weight[dim:2 * dim])
+            ck = self.rotate((ck + cp.reshape(size, self.heads, -1)).transpose(1, 2), context.layout)
+            k, v = torch.cat((ck, k), 2), torch.cat((cv.transpose(1, 2), v), 2)
+            key_time = torch.cat((context.layout.time, key_time))
+            key_valid = torch.cat((context.layout.key_valid, key_valid), 1)
+            key_cls = torch.cat((context.layout.cls, key_cls))
         # 仅为空行开放独立的零K/V，避免全-inf softmax；正常行不加入它。
         k = torch.cat((k, torch.zeros_like(k[:, :, :1])), 2)
         v = torch.cat((v, torch.zeros_like(v[:, :, :1])), 2)
         outputs = []
         for start in range(0, length, self.chunk):
             stop = min(start + self.chunk, length)
-            allowed = (layout.time[None, :] <= layout.time[start:stop, None])[None]
-            allowed = allowed & layout.key_valid[:, None, :] & ~layout.cls[None, None, :]
+            allowed = (key_time[None, :] <= layout.time[start:stop, None])[None]
+            allowed = allowed & key_valid[:, None, :] & ~key_cls[None, None, :]
             allowed = allowed & layout.active[:, start:stop, None]
             allowed = torch.cat((allowed, ~allowed.any(-1, keepdim=True)), -1)
             outputs.append(F.scaled_dot_product_attention(
@@ -137,6 +155,7 @@ class DepthRead(nn.Module):
 class LowLayer(nn.Module):
     def __init__(self, cfg, adaptive):
         super().__init__()
+        self.adaptive = adaptive
         dim, low = cfg["dim"], cfg["low_dim"]
         self.entry = RMSNorm(dim, cfg["norm_eps"])
         self.down = nn.Linear(dim, low, bias=False)
@@ -147,16 +166,23 @@ class LowLayer(nn.Module):
         self.exit = RMSNorm(low, cfg["norm_eps"])
         self.up = nn.Linear(low, dim, bias=False)
 
-    def forward(self, x, layout, condition):
+    def forward(self, x, layout, condition, context=None):
         z = self.down(self.entry(x))
         initial = z
         position = F.linear(layout.position, self.down.weight)
+        readonly = None
+        if context is not None:
+            projected = self.down(self.entry(context.features))
+            readonly = ReadContext(
+                self.attn_norm.norm(projected),
+                replace(context.layout, position=F.linear(context.layout.position, self.down.weight)))
         normalized, gate = self.attn_norm(z, condition)
-        z = isolate(z + gate * self.attn(normalized, layout, position), layout.active)
+        z = isolate(z + gate * self.attn(normalized, layout, position, readonly), layout.active)
         normalized, gate = self.ffn_norm(z, condition)
         z = isolate(z + gate * self.ffn(normalized), layout.active)
-        # 只升维处理增量，不重复注入down(x)的基线。
-        return isolate(self.up(self.exit(z - initial)), layout.active)
+        # AdaLN门控后直接Norm增量会放大小门控；状态归一化后作差保留零门控及局部幅度。
+        delta = self.exit(z) - self.exit(initial) if self.adaptive else self.exit(z - initial)
+        return isolate(self.up(delta), layout.active)
 
 
 class TransformerBlock(nn.Module):
@@ -169,17 +195,18 @@ class TransformerBlock(nn.Module):
         self.ffn = FeedForward(cfg["dim"])
         self.low = nn.ModuleList([LowLayer(cfg, adaptive) for _ in range(2)])
 
-    def forward(self, completed, layout, condition=None):
+    def forward(self, completed, layout, condition=None, context=None):
         partial = None
         h = self.reads[0](completed, partial)
         x, gate = self.attn_norm(h, condition)
-        partial = isolate(gate * self.attn(x, layout, layout.position), layout.active)
+        readonly = ReadContext(self.attn_norm.norm(context.features), context.layout) if context is not None else None
+        partial = isolate(gate * self.attn(x, layout, layout.position, readonly), layout.active)
         h = self.reads[1](completed, partial)
         x, gate = self.ffn_norm(h, condition)
         partial = isolate(partial + gate * self.ffn(x), layout.active)
         for read, low in zip(self.reads[2:], self.low):
             h = read(completed, partial)
-            delta = low(h, layout, condition)
+            delta = low(h, layout, condition, context)
             partial = isolate(partial + delta, layout.active)
         # 完整Block状态用于AdaFuse，partial仅供BlockAttnRes存储。
         return partial, isolate(h + delta, layout.active)

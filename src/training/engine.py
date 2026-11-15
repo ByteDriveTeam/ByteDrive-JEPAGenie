@@ -23,7 +23,7 @@ from torch.utils.data import DataLoader, DistributedSampler
 
 from config import project_path
 from data import EpisodeDataset, collate_episodes, load_statistics
-from src.model import WorldModel
+from src.model import WorldModel, MODEL_VERSION
 
 
 def _device(name):
@@ -69,7 +69,7 @@ def _save(path, model, optimizer, scheduler, cfg, statistics, projection, step, 
         states[0] = local
     if rank:
         return
-    payload = {"version": 1, "model": model.state_dict(), "optimizer": optimizer.state_dict(),
+    payload = {"version": MODEL_VERSION, "model": model.state_dict(), "optimizer": optimizer.state_dict(),
                "scheduler": scheduler.state_dict(), "config": deepcopy(cfg),
                "statistics": statistics, "projection": projection, "step": step, "epoch": epoch,
                "next_batch": next_batch, "rng": states, "world_size": world,
@@ -83,8 +83,8 @@ def load_model(checkpoint_path, device="auto"):
     """检查点包含标准化和投影，推理不依赖外部统计文件。"""
     selected = _device(device)
     state = torch.load(project_path(checkpoint_path), map_location="cpu", weights_only=False)
-    if state["version"] != 1:
-        raise ValueError("不支持的训练检查点版本")
+    if state["version"] != MODEL_VERSION:
+        raise ValueError(f"模型结构v{MODEL_VERSION}不兼容旧输入编码器/动作token检查点，请重新训练；采集数据与标准化可复用")
     model = WorldModel(state["config"]).to(selected)
     model.load_state_dict(state["model"])
     model.eval()
@@ -185,6 +185,8 @@ def _train(cfg, resume, device, rank, world):
     step, first_epoch, first_batch = 0, 0, 0
     if resume:
         saved = torch.load(project_path(resume), map_location="cpu", weights_only=False)
+        if saved["version"] != MODEL_VERSION:
+            raise ValueError(f"模型结构v{MODEL_VERSION}不能续训旧结构检查点，请重新训练")
         comparable = deepcopy({name: cfg[name] for name in ("model", "training")})
         old = deepcopy({name: saved["config"][name] for name in ("model", "training")})
         # 路径可迁移，停止步数可调整；其余训练设置必须一致以保证续训语义。

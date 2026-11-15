@@ -192,7 +192,7 @@ model:
   patch_size: 32
   tubelet_size: 3
   registers: 4
-  max_blocks: 1024
+  max_blocks: 0  # 0不设置软件长度上限；时间位置使用RoPE，无查表容量限制
   image_size: [256, 256]
   force_size: [64, 64]
   force_faces: [xp, xn, yp, yn]
@@ -200,6 +200,12 @@ model:
   semantic_classes: 32
   instances: 256
   label_dim: 8
+  encoder_dims: [32, 64, 128, 192]
+  encoder_depths: [1, 1, 2, 1]
+  encoder_kernels: [5, 3, 1, 1]  # 小分辨率只做通道MLP；空间核自动受当前分辨率约束
+  encoder_layer_scale: 1.0e-6
+  encoder_patch_batch: 128  # 分块编码原始Patch，避免整段逐像素类别嵌入常驻显存
+  action_dim: 32
   norm_eps: 1.0e-6
   rope_base: 10000.0
   query_chunk: 512

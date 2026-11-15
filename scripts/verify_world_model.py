@@ -17,7 +17,7 @@ import yaml
 from config import load_config, project_path
 from data import (ArrayArchiveReader, ArrayArchiveWriter, prepare_statistics, load_statistics,
                   EpisodeDataset, collate_episodes)
-from src.model import WorldModel
+from src.model import WorldModel, MODEL_VERSION
 from src.training import train, validate_checkpoint, sample_episode
 
 
@@ -57,7 +57,7 @@ def main(argv=None):
     _, projection = load_statistics(cfg)
     dataset = EpisodeDataset(cfg, statistics, projection, "train")
     batch = collate_episodes([dataset[0]])
-    report = {"evidence": "real-recording excerpt; CPU only", "provenance": provenance,
+    report = {"evidence": "real-recording excerpt; CPU only", "provenance": provenance, "model_version": MODEL_VERSION,
               "statistics_identity": statistics["identity"], "torch": torch.__version__}
     if args.default_model:
         torch.manual_seed(cfg["training"]["seed"])
@@ -72,6 +72,9 @@ def main(argv=None):
             generated = model.sample_next(encoded["features"][:, -2], encoded["visible"][:, -2], windows[:, -1])
         report["default_architecture"] = {
             "parameters": sum(parameter.numel() for parameter in model.parameters()),
+            "input_parameters": sum(parameter.numel() for parameter in model.tokenizer.parameters()),
+            "components": {name: sum(parameter.numel() for parameter in module.parameters())
+                           for name, module in model.named_children()},
             "losses": {name: float(value.detach()) for name, value in losses.items()},
             "elapsed_s": time.perf_counter() - started, "generated_shape": list(generated.shape),
             "finite_sample": bool(torch.isfinite(generated).all())}

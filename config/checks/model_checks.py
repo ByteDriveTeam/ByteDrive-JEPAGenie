@@ -9,7 +9,7 @@ def validate_learning_config(cfg):
         return
     model, training = cfg["model"], cfg["training"]
     for name in ("dim", "heads", "low_dim", "low_heads", "blocks", "decoder_blocks",
-                 "patch_size", "tubelet_size", "max_blocks", "semantic_classes",
+                 "patch_size", "tubelet_size", "semantic_classes", "encoder_patch_batch", "action_dim",
                  "instances", "label_dim", "query_chunk", "time_frequencies"):
         if type(model[name]) is not int or model[name] <= 0:
             raise ValueError(f"model.{name}: 必须为正整数")
@@ -24,6 +24,19 @@ def validate_learning_config(cfg):
             raise ValueError(f"model.{name}: 两个尺寸均须为patch_size的正整数倍")
     if type(model["registers"]) is not int or model["registers"] < 0:
         raise ValueError("model.registers: 必须为非负整数")
+    if type(model["max_blocks"]) is not int or model["max_blocks"] < 0:
+        raise ValueError("model.max_blocks: 必须为非负整数，0表示不设置软件上限")
+    if model["patch_size"] < 4 or model["patch_size"] & (model["patch_size"] - 1):
+        raise ValueError("model.patch_size: 局部对齐下采样要求不小于4的2次幂")
+    if not model["encoder_dims"] or any(type(v) is not int or v <= 0 for v in model["encoder_dims"]):
+        raise ValueError("model.encoder_dims: 必须为非空正整数列表")
+    for name in ("encoder_depths", "encoder_kernels"):
+        if len(model[name]) != len(model["encoder_dims"]) or any(type(v) is not int or v <= 0 for v in model[name]):
+            raise ValueError(f"model.{name}: 必须与encoder_dims等长且为正整数")
+    if any(v % 2 == 0 for v in model["encoder_kernels"]):
+        raise ValueError("model.encoder_kernels: 空间卷积核须为奇数以保持网格中心")
+    if not math.isfinite(model["encoder_layer_scale"]) or model["encoder_layer_scale"] <= 0:
+        raise ValueError("model.encoder_layer_scale: 必须为有限正数")
     for name in ("norm_eps", "rope_base", "time_max_frequency"):
         if not math.isfinite(model[name]) or model[name] <= 0:
             raise ValueError(f"model.{name}: 必须为有限正数")

@@ -127,7 +127,7 @@ class EpisodeDataset:
         with ArrayArchiveReader(path) as reader:
             self.projection.check(reader, c)
             indices = complete_indices(reader, c["tubelet_size"])
-            if len(indices) // c["tubelet_size"] > c["max_blocks"]:
+            if c["max_blocks"] and len(indices) // c["tubelet_size"] > c["max_blocks"]:
                 raise ValueError("完整episode超过model.max_blocks")
             processor = FramePreprocessor(c, self.projection, self.statistics["statistics"])
             frames = [processor.frame(reader, index) for index in indices]
