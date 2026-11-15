@@ -1,7 +1,7 @@
 """校验统一配置的字段、类型、范围及跨字段约束。
 
 模块: config/schema.py
-依赖: 标准库
+依赖: config.checks, 标准库
 读取配置: 全部
 对外接口: validate_config(cfg) -> None
 """
@@ -196,6 +196,8 @@ def validate_config(cfg: dict) -> None:
                 for color in stops
             ):
                 raise ValueError('export.depth_display.color_stops: 至少需要两个 0..255 RGB 色点')
+    from .checks import validate_learning_config
+    validate_learning_config(cfg)
 
 
 def _validate_clutter(clutter, scene, interval):

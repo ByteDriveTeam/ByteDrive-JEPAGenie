@@ -1,12 +1,16 @@
-"""导出在线/离线统一回合编码、读取和资产接口。
+"""导出统一回合、资产及世界模型数据预处理接口。
 
 模块: data/__init__.py
-依赖: data.storage, data.array_archive, data.array_codec
-读取配置: storage
-对外接口: EpisodeWriter, EpisodeReader, save_bundle, SCHEMA_VERSION, ArrayArchiveWriter, ArrayArchiveReader, frame_metadata, canonical_array
+依赖: data.storage, data.array_archive, data.array_codec, data.learning
+读取配置: storage, model, training
+对外接口: 回合读写、资产、标准化统计、桌面投影、EpisodeDataset、collate_episodes
 """
 from .storage import EpisodeWriter, EpisodeReader, save_bundle, SCHEMA_VERSION,frame_metadata
 from .array_archive import ArrayArchiveWriter,ArrayArchiveReader
 from .array_codec import canonical_array
+from .learning import prepare_statistics, load_statistics, EpisodeDataset, collate_episodes
+from .learning_preprocessing import TableProjection, FramePreprocessor, ChannelMoments
 
-__all__ = ['EpisodeWriter','EpisodeReader','save_bundle','SCHEMA_VERSION','ArrayArchiveWriter','ArrayArchiveReader','frame_metadata','canonical_array']
+__all__ = ['EpisodeWriter','EpisodeReader','save_bundle','SCHEMA_VERSION','ArrayArchiveWriter','ArrayArchiveReader','frame_metadata','canonical_array',
+           'prepare_statistics','load_statistics','EpisodeDataset','collate_episodes',
+           'TableProjection','FramePreprocessor','ChannelMoments']

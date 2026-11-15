@@ -3,17 +3,17 @@
 索引包含全部功能文件和交付文档；运行数据、缓存及虚拟环境不纳入索引。
 
 - `.gitignore` — 排除环境、缓存、模型权重和运行输出。
-- `README.md` — 提供运行、配置、随机化、重建及外部接入说明。
-- `pyproject.toml` — 声明项目打包、命令入口与测试发现配置。
+- `README.md` — 提供采集、模型训练、配置、重建及外部接入说明。
+- `pyproject.toml` — 声明项目打包、可选训练依赖、命令入口与测试发现配置。
 - `requirements.txt` — 声明运行依赖范围。
 - `requirements-dev.txt` — 声明开发测试依赖。
 - `requirements-lock.txt` — 固定验收环境中的精确依赖版本。
-- `config/default.yaml` — 集中维护仿真、场景、随机化、传感、存储和导出默认值。
+- `config/default.yaml` — 集中维护仿真、场景、传感、存储、导出及模型训练默认值。
 - `config/schema.py` — 校验统一配置的字段、范围与跨字段约束。
 - `config/__init__.py` — 提供统一加载、递归覆盖、目标隐藏/控制策略历史兼容及项目路径解析。
-- `src/__init__.py` — 声明采集核心包职责。
+- `src/__init__.py` — 声明采集、世界模型与训练核心包职责。
 - `src/execution.py` — 有界调度独立回合进程，传播失败并回收资源，不传递仿真或文件句柄。
-- `src/cli.py` — 提供采集、检查、重建、单/目录导出及回合进程数覆盖。
+- `src/cli.py` — 提供采集、重建、导出、离线统计、训练、验证及潜变量采样入口。
 - `src/scene/__init__.py` — 导出场景定义、内置模板和场景加载接口。
 - `src/scene/model.py` — 构建带摩擦/颜色随机化、实心目标圆盘的 Push T 及可序列化场景。
 - `src/scene/sampling.py` — 按旋转后的真实轮廓采样全桌面 T、目标和无初始重叠的推块。
@@ -34,7 +34,7 @@
 - `src/reconstruction/resolver.py` — 按需加载状态/仿真资源，以载荷或一次量化结果补齐同格式回合。
 - `src/reconstruction/flow.py` — 按逐几何姿态计算前向光流，精确匹配后复用静态投影并逐帧检查可见性。
 - `src/reconstruction/cache.py` — 校验源文件、渲染参数和数值精度，跨编码表示复用完整派生缓存。
-- `data/__init__.py` — 导出回合读写、资产存储和紧凑数值包读写接口。
+- `data/__init__.py` — 导出回合、资产、紧凑数值包、标准化与训练数据接口。
 - `data/storage.py` — 适配统一紧凑采集、延迟物理读取、并发资产发布及旧版兼容。
 - `data/hdf5_io.py` — 将完整内存 HDF5 镜像单次写为新磁盘文件并拒绝覆盖。
 - `data/array_codec.py` — 编解码 RGB/深度/光流及无损数组，复用一次量化整数并校验载荷。
@@ -70,3 +70,19 @@
 - `Doc/架构与数据契约.md` — 定义物理时刻、字段、坐标、力模型和公开接口。
 - `Doc/验收记录.md` — 记录实际验证证据、产物位置和已知限制。
 - `Doc/重建与导出性能.md` — 记录硬件路径、真实数据剖析、数据一致性与前后性能对比。
+- `requirements-train.txt` — 声明可选PyTorch训练依赖，不改变采集依赖安装方式。
+- `config/checks/__init__.py` — 导出模型与训练配置静态约束。
+- `config/checks/model_checks.py` — 校验模型维度、RoPE、分块及训练参数。
+- `data/learning_preprocessing.py` — 预计算桌面力投影并统一连续量统计与输入预处理。
+- `data/learning.py` — 冻结episode划分、离线标准化统计、完整episode加载及批次补齐。
+- `src/model/__init__.py` — 导出世界模型公开接口。
+- `src/model/layers.py` — 实现SDPA、只读CLS、低维残差、BlockAttnRes及AdaFuse。
+- `src/model/world_model.py` — 编码三类输入、寄存器与内容CLS，执行条件MeanFlow预测和rollout。
+- `src/model/losses.py` — 计算全局VISReg、不变性与目标停梯度MeanFlow损失。
+- `src/training/__init__.py` — 导出训练、验证、检查点和采样接口。
+- `src/training/engine.py` — 管理完整episode训练、DDP、精确续训及潜变量采样。
+- `scripts/verify_world_model.py` — 使用显式真实短片段分别检查默认模型与训练联通。
+- `tests/test_world_model.py` — 验证因果性、掩码、CLS查询隔离、寄存器和MeanFlow梯度。
+- `tests/test_learning_pipeline.py` — 验证投影守恒、统计隔离、数据契约、续训和采样。
+- `tests/test_ddp_learning.py` — 使用FileStore检查CPU双进程DDP、JVP和空验证分片。
+- `Doc/模型与训练.md` — 说明模型、损失、标准化、运行接口及验证边界。

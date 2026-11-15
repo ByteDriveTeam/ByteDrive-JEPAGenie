@@ -1,7 +1,7 @@
-"""管理采集、检查、重建及单回合/数据集批量导出命令。
+"""管理采集、重建、导出、离线标准化、训练、验证及潜变量采样命令。
 
 模块: src/cli.py
-依赖: config, src.recording, src.reconstruction, data, vis, 标准库
+依赖: config, src.recording, src.reconstruction, src.training（训练命令延迟导入）, data, vis, 标准库
 读取配置: CLI 显式覆盖及统一 YAML
 对外接口: main
 """
@@ -20,7 +20,7 @@ def _indices(text):
 
 def main(argv=None):
     """CLI 入口；失败保留 traceback 以方便追溯真实原因。"""
-    parser=argparse.ArgumentParser(description='MuJoCo Push T 多模态采集和精确帧重建')
+    parser=argparse.ArgumentParser(description='MuJoCo Push T 多模态采集、重建与因果世界模型训练')
     sub=parser.add_subparsers(dest='command',required=True)
     collect_parser=sub.add_parser('collect')
     collect_parser.add_argument('--config')
@@ -31,6 +31,28 @@ def main(argv=None):
     collect_parser.add_argument('--duration',type=float)
     collect_parser.add_argument('--mode',choices=['random','feedback','plugin'])
     collect_parser.add_argument('--metadata-only',action='store_true')
+    for command in ('stats', 'train'):
+        child = sub.add_parser(command)
+        child.add_argument('--config')
+        if command == 'stats':
+            child.add_argument('--output', help='标准化JSON及同名共享投影表的输出位置')
+        else:
+            child.add_argument('--resume')
+            child.add_argument('--device')
+            child.add_argument('--max-steps', type=int)
+    child = sub.add_parser('validate')
+    child.add_argument('checkpoint')
+    child.add_argument('--device', default='auto')
+    child.add_argument('--data', help='迁移数据目录；使用检查点内冻结的验证划分')
+    child = sub.add_parser('sample')
+    child.add_argument('checkpoint')
+    child.add_argument('episode')
+    child.add_argument('--block', type=int, required=True, help='从0计数的当前三帧块')
+    child.add_argument('--actions', required=True, help='按前一块/当前块/预测块顺序给出9个逗号分隔动作')
+    child.add_argument('--output', required=True)
+    child.add_argument('--device', default='auto')
+    child.add_argument('--seed', type=int)
+    child.add_argument('--samples', type=int)
     for command in ('inspect','reconstruct','export'):
         child=sub.add_parser(command)
         child.add_argument('episode', help='原始回合文件；export 也支持数据集目录')
@@ -51,6 +73,33 @@ def main(argv=None):
             child.add_argument('--instance-view',choices=['flow','instance','both'],help='默认实例显示替换为光流，也可恢复实例或同时显示')
             child.add_argument('--modalities',help='精确选择可视化模态，如 rgb,depth,seg_semantic,flow；seg_instance 可单独指定')
     args=parser.parse_args(argv)
+    if args.command in ('stats', 'train', 'validate', 'sample'):
+        if args.command in ('stats', 'train'):
+            overrides = {}
+            for argument, field in (('output', 'statistics'), ('device', 'device'), ('max_steps', 'max_steps')):
+                value = getattr(args, argument, None)
+                if value is not None:
+                    overrides[field] = value
+            cfg = load_config(args.config, {'training': overrides} if overrides else None)
+            if args.command == 'stats':
+                from data import prepare_statistics
+                report = prepare_statistics(cfg)
+                print(json.dumps({'statistics': cfg['training']['statistics'],
+                                  'identity': report['identity'], 'episodes': report['episodes']},
+                                 ensure_ascii=False, indent=2))
+            else:
+                from src.training import train
+                print(json.dumps(train(cfg, args.resume), ensure_ascii=False, indent=2))
+        elif args.command == 'validate':
+            from src.training import validate_checkpoint
+            print(json.dumps(validate_checkpoint(args.checkpoint, args.device, args.data),
+                             ensure_ascii=False, indent=2))
+        else:
+            from src.training import sample_episode
+            print(json.dumps(sample_episode(args.checkpoint, args.episode, args.block,
+                                           args.actions.split(','), args.output, args.device,
+                                           args.seed, args.samples), ensure_ascii=False, indent=2))
+        return
     if args.command == 'collect':
         from src.recording import collect
         overrides={}

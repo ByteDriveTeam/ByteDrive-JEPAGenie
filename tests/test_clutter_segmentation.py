@@ -1,4 +1,10 @@
-"""验证真实杂物碰撞、类别与实例区分、独立 Seg 采集及可重建性。"""
+"""验证真实杂物碰撞、类别与实例区分、独立Seg采集及可重建性。
+
+模块: tests/test_clutter_segmentation.py
+依赖: pytest, numpy, mujoco, config, data, src
+读取配置: scene, cameras, modalities（可见性要求由测试显式指定）
+对外接口: —
+"""
 
 from copy import deepcopy
 
@@ -45,7 +51,8 @@ def test_clutter_layout_and_reproducibility():
 
 
 def test_semantic_classes_share_ids_but_instances_are_unique():
-    cfg = load_config(overrides={'cameras': {'overhead': {'width': 192, 'height': 192}}})
+    cfg = load_config(overrides={'scene': {'hide_target': False},
+                                'cameras': {'overhead': {'width': 192, 'height': 192}}})
     spec = load_scene(cfg, np.random.default_rng(13))
     model = spec.compile()
     data = mujoco.MjData(model)

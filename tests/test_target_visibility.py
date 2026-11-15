@@ -26,7 +26,7 @@ from vis import export_episode,export_dataset
 @pytest.fixture
 def episodes(tmp_path):
     cfg=load_config(overrides={'simulation':{'seed':2,'duration_s':.2},
-        'scene':{'clutter':{'enabled':False}},'controller':{'mode':'random','goal_resample_s':.1},
+        'scene':{'hide_target':False,'clutter':{'enabled':False}},'controller':{'mode':'random','goal_resample_s':.1},
         'storage':{'output':str(tmp_path/'visible')},
         'cameras':{'overhead':{'width':96,'height':96},'tilted':{'width':80,'height':64,'position':[.4,-.5,1.2]}},
         'modalities':{'table_force':{'resolution':[16,16]},'cube_force':{'resolution':[8,8]}}})
@@ -151,7 +151,7 @@ def test_external_target_children_metadata_and_runtime_camera_changes(tmp_path):
 
 def test_hide_target_boolean_and_legacy_data_policy(monkeypatch):
     import config
-    cfg=load_config()
+    cfg=load_config(overrides={'scene':{'hide_target':False}})
     assert not target_is_hidden(cfg)
     old=deepcopy(cfg);del old['scene']['hide_target']
     current=deepcopy(cfg);current['scene']['hide_target']=True
