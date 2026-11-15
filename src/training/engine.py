@@ -1,4 +1,4 @@
-"""完整episode训练、DDP、原子检查点、确定性续训及潜变量采样。
+"""完整episode训练、DDP、裁剪监控、原子检查点、确定性续训及潜变量采样。
 
 模块: src/training/engine.py
 依赖: torch, numpy, config, data, src.model, 标准库
@@ -60,7 +60,8 @@ def _restore_rng(state):
         torch.cuda.set_rng_state_all(state["cuda"])
 
 
-def _save(path, model, optimizer, scheduler, cfg, statistics, projection, step, epoch, next_batch, rank, world):
+def _save(path, model, optimizer, scheduler, cfg, statistics, projection, step, epoch, next_batch, rank, world,
+          clipped_steps):
     local = _rng_state()
     states = [None] * world
     if world > 1:
@@ -73,7 +74,7 @@ def _save(path, model, optimizer, scheduler, cfg, statistics, projection, step, 
                "scheduler": scheduler.state_dict(), "config": deepcopy(cfg),
                "statistics": statistics, "projection": projection, "step": step, "epoch": epoch,
                "next_batch": next_batch, "rng": states, "world_size": world,
-               "torch_version": torch.__version__}
+               "torch_version": torch.__version__, "clipped_steps": clipped_steps}
     temporary = path.with_suffix(".tmp")
     torch.save(payload, temporary)
     temporary.replace(path)
@@ -84,7 +85,7 @@ def load_model(checkpoint_path, device="auto"):
     selected = _device(device)
     state = torch.load(project_path(checkpoint_path), map_location="cpu", weights_only=False)
     if state["version"] != MODEL_VERSION:
-        raise ValueError(f"模型结构v{MODEL_VERSION}不兼容旧输入编码器/动作token检查点，请重新训练；采集数据与标准化可复用")
+        raise ValueError(f"模型结构v{MODEL_VERSION}不兼容旧结构检查点（包括v2时间编码），请重新训练；采集数据与标准化可复用")
     model = WorldModel(state["config"]).to(selected)
     model.load_state_dict(state["model"])
     model.eval()
@@ -182,7 +183,7 @@ def _train(cfg, resume, device, rank, world):
         return .5 * (1 + math.cos(math.pi * progress))
 
     scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, schedule)
-    step, first_epoch, first_batch = 0, 0, 0
+    step, first_epoch, first_batch, clipped_steps = 0, 0, 0, 0
     if resume:
         saved = torch.load(project_path(resume), map_location="cpu", weights_only=False)
         if saved["version"] != MODEL_VERSION:
@@ -201,6 +202,7 @@ def _train(cfg, resume, device, rank, world):
         optimizer.load_state_dict(saved["optimizer"])
         scheduler.load_state_dict(saved["scheduler"])
         step, first_epoch, first_batch = saved["step"], saved["epoch"], saved["next_batch"]
+        clipped_steps = saved.get("clipped_steps", 0)
         _restore_rng(saved["rng"][rank])
     if rank == 0:
         (output / "config.json").write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -232,6 +234,8 @@ def _train(cfg, resume, device, rank, world):
             if not boundary:
                 continue
             grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), c["clip_grad"], error_if_nonfinite=True)
+            grad_clipped = bool(grad_norm > c["clip_grad"])
+            clipped_steps += int(grad_clipped)
             optimizer.step()
             scheduler.step()
             optimizer.zero_grad(set_to_none=True)
@@ -243,6 +247,7 @@ def _train(cfg, resume, device, rank, world):
             if rank == 0 and step % c["log_every"] == 0:
                 record = {"step": step, "epoch": epoch, "elapsed_s": time.perf_counter() - start,
                           "grad_norm": float(grad_norm), "learning_rate": optimizer.param_groups[0]["lr"],
+                          "grad_clipped": grad_clipped, "grad_clip_fraction": clipped_steps / step,
                           "device": str(device), **{name: float(value.detach()) for name, value in losses.items()}}
                 record["processed_frames_per_s"] = frames_seen * world / record["elapsed_s"]
                 if device.type == "cuda":
@@ -256,7 +261,7 @@ def _train(cfg, resume, device, rank, world):
                     print(json.dumps({"validation": report, "step": step}), flush=True)
             if step % c["checkpoint_every"] == 0:
                 _save(output / f"step_{step:08d}.pt", model, optimizer, scheduler, cfg, statistics,
-                      projection, step, checkpoint_epoch, next_batch, rank, world)
+                      projection, step, checkpoint_epoch, next_batch, rank, world, clipped_steps)
             stop = bool(c["max_steps"] and step >= c["max_steps"])
             if stop:
                 break
@@ -266,7 +271,7 @@ def _train(cfg, resume, device, rank, world):
     # 即使从已达到停止步数的检查点加载，也使用其准确游标。
     final_epoch = checkpoint_epoch if "checkpoint_epoch" in locals() else first_epoch
     _save(output / "last.pt", model, optimizer, scheduler, cfg, statistics, projection,
-          step, final_epoch, next_batch, rank, world)
+          step, final_epoch, next_batch, rank, world, clipped_steps)
     return {"step": step, "checkpoint": str(output / "last.pt"), "device": str(device),
             "world_size": world, "elapsed_s": time.perf_counter() - start}
 

@@ -1,4 +1,4 @@
-"""验证块因果、查询内容隔离、寄存器、固定概率掩码及MeanFlow梯度。
+"""验证块因果、内容隔离、寄存器、掩码、官方时间尺度及自适应MeanFlow梯度。
 
 模块: tests/test_world_model.py
 依赖: pytest, torch, config, src.model
@@ -16,6 +16,7 @@ from src.model import WorldModel
 from src.model.layers import AdaFuse, Attention, Layout
 from src.model.losses import meanflow_loss, visreg_regularizer, global_visreg
 from src.model.world_model import sample_visibility
+from src.model.world_model import TimeCondition
 from src.model.patch_encoder import PatchDownsample
 
 
@@ -154,13 +155,15 @@ def test_jvp_time_encoding_matches_finite_difference(tiny_config):
     tangent = torch.randn_like(z) * .1
     with sdpa_kernel(SDPBackend.MATH):
         _, derivative = torch.func.jvp(function, (z, r, t), (tangent, torch.zeros_like(r), torch.ones_like(t)))
-        # 高频编码需要足够小的差分步长。
+        # double精度下检查两路时间MLP和噪声路径的联合方向导数。
         eps = 1e-7
         difference = (function(z + eps * tangent, r, t + eps) - function(z - eps * tangent, r, t - eps)) / (2 * eps)
     torch.testing.assert_close(derivative, difference, atol=1e-4, rtol=1e-4)
 
 
-def test_full_meanflow_target_is_stopped(tiny_config):
+@pytest.mark.parametrize("power", [0., .5, 1.])
+def test_full_meanflow_target_is_stopped(tiny_config, power):
+    tiny_config["training"]["meanflow_weight_power"] = power
     torch.manual_seed(9)
     target = torch.randn(2, 3, 24, requires_grad=True)
     scale = torch.tensor(.3, requires_grad=True)
@@ -179,11 +182,75 @@ def test_full_meanflow_target_is_stopped(tiny_config):
     u = scale * z + t[:, None, None]
     derivative = scale * v + 1
     error = (u - (v - (t - r)[:, None, None] * derivative).detach()).square()
-    expected = (error[:, :-1].mean() + error[:, -1].mean()) / 2
+    per_pair = (error[:, :-1].mean((1, 2)) + error[:, -1].mean(1)) / 2
+    weights = (per_pair.detach() + c["meanflow_weight_eps"]).pow(-power)
+    expected = (weights * per_pair).mean()
     reference = torch.autograd.grad(expected, (target, scale))
     for actual, wanted in zip(gradient, reference):
         torch.testing.assert_close(actual, wanted)
     assert gradient[0].abs().sum() > 0
+
+
+def test_meanflow_weight_limits_outlier_gradient_and_keeps_raw_metrics(tiny_config):
+    target = torch.zeros(2, 3, 24)
+    amplitude = torch.tensor([1., 1e6], requires_grad=True)
+    function = lambda z, r, t: amplitude[:, None, None].expand_as(z)
+    torch.manual_seed(12)
+    weighted, metrics = meanflow_loss(function, target, tiny_config["training"], return_metrics=True)
+    gradient = torch.autograd.grad(weighted, amplitude)[0]
+    cfg = dict(tiny_config["training"], meanflow_weight_power=0.)
+    torch.manual_seed(12)
+    raw = meanflow_loss(function, target, cfg)
+    raw_gradient = torch.autograd.grad(raw, amplitude)[0]
+    assert gradient[1].abs() < 1e-4 and raw_gradient[1].abs() > 1e5
+    assert gradient[0].abs() > gradient[1].abs()
+    assert weighted < 1 and metrics["meanflow_raw_mse"] > 1e11
+    torch.testing.assert_close(raw.detach(), metrics["meanflow_raw_mse"])
+    assert metrics["meanflow_residual_rms_p99"] >= metrics["meanflow_residual_rms_p95"]
+    assert all(not value.requires_grad and torch.isfinite(value) for value in metrics.values())
+
+
+@pytest.mark.parametrize("unequal", [0., 1.])
+def test_meanflow_correction_diagnostics_and_legacy_mse(tiny_config, unequal):
+    cfg = dict(tiny_config["training"], unequal_time_probability=unequal, meanflow_weight_power=0.)
+    target = torch.zeros(4, 3, 24)
+    function = lambda z, r, t: z * .3 + t[:, None, None]
+    torch.manual_seed(2)
+    loss, metrics = meanflow_loss(function, target, cfg, return_metrics=True)
+    assert metrics["meanflow_unequal_fraction"] == unequal
+    assert (metrics["meanflow_correction_rms"] == 0) == (unequal == 0)
+    torch.testing.assert_close(metrics["meanflow_correction_ratio"],
+                               metrics["meanflow_correction_rms"] / metrics["meanflow_velocity_rms"])
+    torch.testing.assert_close(loss, metrics["meanflow_raw_mse"])
+    del cfg["meanflow_weight_power"], cfg["meanflow_weight_eps"]
+    torch.manual_seed(2)
+    torch.testing.assert_close(meanflow_loss(function, target, cfg), loss)
+
+
+@pytest.mark.parametrize("section,name,value", [
+    ("training", "meanflow_weight_power", -1.), ("training", "meanflow_weight_power", float("inf")),
+    ("training", "meanflow_weight_eps", 0.), ("training", "meanflow_weight_eps", float("nan")),
+    ("model", "time_max_period", .5), ("model", "time_mlp_init_std", 0.)])
+def test_meanflow_stability_config_rejects_invalid_values(section, name, value):
+    with pytest.raises(ValueError, match=name):
+        load_config(overrides={section: {name: value}})
+
+
+def test_time_condition_uses_official_unscaled_angular_frequencies(tiny_config):
+    encoder = TimeCondition(tiny_config["model"]).double()
+    bins = tiny_config["model"]["time_frequencies"]
+    expected = 10000. ** (-torch.arange(bins, dtype=torch.float64) / bins)
+    torch.testing.assert_close(encoder.frequencies, expected)
+    time = torch.tensor([0., 1.], dtype=torch.float64)
+    encoded, derivative = torch.func.jvp(encoder.embedding, (time,), (torch.ones_like(time),))
+    phase = time[:, None] * encoder.frequencies
+    torch.testing.assert_close(encoded, torch.cat((phase.cos(), phase.sin()), -1))
+    torch.testing.assert_close(derivative, torch.cat((-phase.sin(), phase.cos()), -1) * encoder.frequencies.repeat(2))
+    assert derivative.abs().max() <= 1
+    assert encoder.mlps[0][0].weight.data_ptr() != encoder.mlps[1][0].weight.data_ptr()
+    r = time * .3
+    torch.testing.assert_close(encoder(r, time),
+                               encoder.mlps[0](encoder.embedding(time)) + encoder.mlps[1](encoder.embedding(time - r)))
 
 
 def test_visreg_global_invariance_and_distribution(tiny_config):

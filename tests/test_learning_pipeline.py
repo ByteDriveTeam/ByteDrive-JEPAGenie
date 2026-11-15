@@ -151,8 +151,16 @@ def test_training_resume_validation_and_sampling(learning_config, tmp_path):
     restored = torch.load(resumed["checkpoint"], map_location="cpu", weights_only=False)
     for name, expected in baseline["model"].items():
         torch.testing.assert_close(restored["model"][name], expected, rtol=0, atol=0)
+    records = [json.loads(line) for line in (Path(learning_config["training"]["output"]) / "metrics.jsonl").read_text().splitlines()]
+    resumed_records = [json.loads(line) for line in (Path(continued["training"]["output"]) / "metrics.jsonl").read_text().splitlines()]
+    assert baseline["clipped_steps"] == restored["clipped_steps"] == sum(record["grad_clipped"] for record in records)
+    assert records[-1]["grad_clip_fraction"] == resumed_records[-1]["grad_clip_fraction"]
+    assert records[-1]["grad_clip_fraction"] == baseline["clipped_steps"] / baseline["step"]
+    assert records[-1]["grad_clipped"] == (records[-1]["grad_norm"] > learning_config["training"]["clip_grad"])
+    assert records[-1]["meanflow_raw_mse"] > records[-1]["meanflow"]
     validation = validate_checkpoint(resumed["checkpoint"], "cpu")
     assert validation["episodes"] == 1 and np.isfinite(validation["loss"])
+    assert "meanflow_correction_ratio" in validation
     # 删除外部统计文件后仍可使用检查点内的标准化与投影采样。
     Path(learning_config["training"]["statistics"]).unlink()
     sampled = sample_episode(resumed["checkpoint"], Path(learning_config["training"]["data"]) / "episode_0.h5",
@@ -162,12 +170,13 @@ def test_training_resume_validation_and_sampling(learning_config, tmp_path):
         assert np.isfinite(output["features"]).all()
 
 
-def test_old_model_checkpoint_is_rejected_before_loading_weights(tmp_path):
+@pytest.mark.parametrize("version", [1, 2])
+def test_old_model_checkpoint_is_rejected_before_loading_weights(tmp_path, version):
     torch = pytest.importorskip("torch")
     from src.training import load_model
     path = tmp_path / "old.pt"
-    torch.save({"version": 1}, path)
-    with pytest.raises(ValueError, match="模型结构v2"):
+    torch.save({"version": version}, path)
+    with pytest.raises(ValueError, match="模型结构v3"):
         load_model(path, "cpu")
 
 

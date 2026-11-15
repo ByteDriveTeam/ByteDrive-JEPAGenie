@@ -37,9 +37,11 @@ def validate_learning_config(cfg):
         raise ValueError("model.encoder_kernels: 空间卷积核须为奇数以保持网格中心")
     if not math.isfinite(model["encoder_layer_scale"]) or model["encoder_layer_scale"] <= 0:
         raise ValueError("model.encoder_layer_scale: 必须为有限正数")
-    for name in ("norm_eps", "rope_base", "time_max_frequency"):
+    for name in ("norm_eps", "rope_base", "time_max_period", "time_mlp_init_std"):
         if not math.isfinite(model[name]) or model[name] <= 0:
             raise ValueError(f"model.{name}: 必须为有限正数")
+    if model["time_max_period"] < 1:
+        raise ValueError("model.time_max_period: 必须不小于1，保持时间角频率不超过1")
     if not model["force_faces"] or len(set(model["force_faces"])) != len(model["force_faces"]):
         raise ValueError("model.force_faces: 必须为非空且唯一的面名称")
     if len(model["action_vocabulary"]) != len(set(model["action_vocabulary"])) or not model["action_vocabulary"]:
@@ -59,10 +61,10 @@ def validate_learning_config(cfg):
             raise ValueError(f"training.{name}: 必须在0..1")
     if training["validation_fraction"] >= 1 or training["warmup_fraction"] >= 1:
         raise ValueError("训练集和非预热阶段不能为空")
-    for name in ("learning_rate", "clip_grad", "visreg_eps", "time_std"):
+    for name in ("learning_rate", "clip_grad", "visreg_eps", "time_std", "meanflow_weight_eps"):
         if not math.isfinite(training[name]) or training[name] <= 0:
             raise ValueError(f"training.{name}: 必须为有限正数")
-    for name in ("weight_decay", "visreg_weight"):
+    for name in ("weight_decay", "visreg_weight", "meanflow_weight_power"):
         if not math.isfinite(training[name]) or training[name] < 0:
             raise ValueError(f"training.{name}: 必须为有限非负数")
     if not math.isfinite(training["time_mean"]):

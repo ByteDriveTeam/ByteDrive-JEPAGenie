@@ -51,3 +51,4 @@ def test_cpu_ddp_with_meanflow_jvp_and_empty_validation_shard(learning_config, t
                            map_location="cpu", weights_only=False)
     for name, expected in state["model"].items():
         torch.testing.assert_close(continued["model"][name], expected, rtol=0, atol=0)
+    assert continued["clipped_steps"] == state["clipped_steps"]

@@ -15,7 +15,7 @@ from torch.utils.checkpoint import checkpoint
 from .layers import RMSNorm, Layout, ReadContext, TransformerBlock, AdaFuse, isolate
 from .patch_encoder import PatchEncoder
 
-MODEL_VERSION = 2
+MODEL_VERSION = 3
 
 
 def sample_visibility(valid, dynamic, ratio, gap):
@@ -106,17 +106,28 @@ class Tokenizer(nn.Module):
 
 
 class TimeCondition(nn.Module):
+    """官方MeanFlow时间尺度：原始t/间隔各自cos-sin编码、独立MLP后相加。"""
     def __init__(self, cfg):
         super().__init__()
-        self.register_buffer("frequencies", torch.logspace(
-            0, math.log10(cfg["time_max_frequency"]), cfg["time_frequencies"]))
-        self.mlp = nn.Sequential(nn.Linear(4 * cfg["time_frequencies"], cfg["dim"]),
-                                 nn.SiLU(), nn.Linear(cfg["dim"], cfg["dim"]))
+        bins = cfg["time_frequencies"]
+        angular = torch.exp(torch.arange(bins, dtype=torch.float32) * (-math.log(cfg["time_max_period"]) / bins))
+        self.register_buffer("frequencies", angular)
+        self.mlps = nn.ModuleList([
+            nn.Sequential(nn.Linear(2 * bins, cfg["dim"]), nn.SiLU(), nn.Linear(cfg["dim"], cfg["dim"]))
+            for _ in range(2)])
+        for branch in self.mlps:
+            for layer in (branch[0], branch[2]):
+                nn.init.normal_(layer.weight, std=cfg["time_mlp_init_std"])
+                nn.init.zeros_(layer.bias)
+
+    def embedding(self, time):
+        # BF16仍先形成FP32相位；float64差分测试保留double精度。
+        time = time.float() if time.dtype in (torch.float16, torch.bfloat16) else time
+        phase = time[:, None] * self.frequencies
+        return torch.cat((phase.cos(), phase.sin()), -1)
 
     def forward(self, r, t):
-        times = torch.stack((t, t - r), -1)
-        phase = times[..., None] * self.frequencies * (2 * math.pi)
-        return self.mlp(torch.cat((phase.sin(), phase.cos()), -1).flatten(-2))
+        return self.mlps[0](self.embedding(t)) + self.mlps[1](self.embedding(t - r))
 
 
 class ActionCondition(nn.Module):
