@@ -1,4 +1,4 @@
-"""验证投影守恒、训练集统计隔离、完整episode、精确续训和采样数据契约。
+"""验证投影守恒、统计隔离、重叠窗口、精确续训和采样数据契约。
 
 模块: tests/test_learning_pipeline.py
 依赖: pytest, numpy, torch（模型集成测试）, config, data, src.training
@@ -14,6 +14,7 @@ import pytest
 from config import load_config
 from data import (ArrayArchiveWriter, ArrayArchiveReader, prepare_statistics, load_statistics,
                   TableProjection, FramePreprocessor, EpisodeDataset, collate_episodes, ChannelMoments)
+from data.learning import complete_indices, window_frames
 
 
 @pytest.fixture
@@ -25,6 +26,7 @@ def learning_config(tmp_path):
                   "checkpoint_blocks": True, "time_frequencies": 4,
                   "encoder_dims": [8, 16, 24, 32], "encoder_depths": [1, 1, 1, 1]},
         "training": {"data": str(tmp_path / "data"), "statistics": str(tmp_path / "statistics.json"),
+                     "window_s": 0.3, "window_stride_s": 0.2,
                      "output": str(tmp_path / "run"), "epochs": 1, "accumulation_steps": 1,
                      "device": "cpu", "precision": "fp32", "visreg_slices": 16,
                      "checkpoint_every": 1, "validate_every": 1}})
@@ -137,12 +139,74 @@ def test_statistics_reject_preprocessing_drift(learning_config):
         load_statistics(changed)
 
 
+@pytest.mark.parametrize("name,value", [("window_s", 0), ("window_s", float("nan")),
+                                       ("window_stride_s", -2), ("window_stride_s", float("inf"))])
+def test_window_config_rejects_invalid_seconds(name, value):
+    with pytest.raises(ValueError, match=name):
+        load_config(overrides={"training": {name: value}})
+
+
+def test_window_seconds_require_exact_source_tubelets():
+    cfg = load_config()
+    assert window_frames(cfg, 30) == [150, 60]
+    with pytest.raises(ValueError, match="完整三帧块"):
+        window_frames(cfg, 25)
+    with pytest.raises(ValueError, match="max_blocks"):
+        window_frames(cfg, 60)
+
+
+def test_default_twenty_second_episode_window_boundaries():
+    cfg = load_config()
+    stats = {"episodes": [{"path": "train.h5", "split": "train", "frames": 597, "frame_hz": 30},
+                           {"path": "validation.h5", "split": "validation", "frames": 600, "frame_hz": 30}]}
+    dataset = EpisodeDataset(cfg, stats, None, "train")
+    assert [(r["start"], r["stop"]) for r in dataset.records] == [
+        (0, 150), (60, 210), (120, 270), (180, 330), (240, 390),
+        (300, 450), (360, 510), (420, 570)]
+    assert len(EpisodeDataset(cfg, stats, None, "validation")) == 8
+
+
+def test_overlapping_windows_keep_episode_split_and_old_statistics(learning_config):
+    stats = prepare_statistics(learning_config)
+    _, projection = load_statistics(learning_config)
+    # 模拟历史统计清单：无采样率字段，仍从原始回合读取，不重算标准化。
+    for record in stats["episodes"]:
+        record.pop("frame_hz")
+    learning_config["training"].update(window_s=0.2, window_stride_s=0.1)
+    dataset = EpisodeDataset(learning_config, stats, projection, "train")
+    validation = EpisodeDataset(learning_config, stats, projection, "validation")
+    assert len(dataset) == 4 and len(validation) == 2
+    assert [(r["start"], r["stop"]) for r in dataset.records[:2]] == [(0, 6), (3, 9)]
+    assert {r["path"] for r in dataset.records}.isdisjoint({r["path"] for r in validation.records})
+    first, second = dataset[0], dataset[1]
+    assert first["image"].shape[0] == second["image"].shape[0] == 6
+    np.testing.assert_array_equal(first["image"][3:], second["image"][:3])
+    assert second["block_valid"].shape[0] == 2
+    learning_config["training"]["window_s"] = 0.4
+    assert len(EpisodeDataset(learning_config, stats, projection, "train")) == 0
+
+
+def test_source_incomplete_last_tubelet_is_dropped():
+    from types import SimpleNamespace
+    reader = SimpleNamespace(file=SimpleNamespace(attrs={"array_archive_version": 3}),
+                             indices=list(range(600)))
+    reader.metadata = lambda i: {"flow_pair": {"to_index": i + 1 if i < 599 else None}}
+    assert complete_indices(reader, 3) == list(range(597))
+    # 回合内部标注损坏不能被窗口切分掩盖。
+    reader.metadata = lambda i: {"flow_pair": {"to_index": i + 1 if i != 200 else None}}
+    with pytest.raises(ValueError, match="内部光流配对缺失"):
+        complete_indices(reader, 3)
+
+
 def test_training_resume_validation_and_sampling(learning_config, tmp_path):
     torch = pytest.importorskip("torch")
     from src.training import train, validate_checkpoint, sample_episode
+    learning_config["training"].update(window_s=0.2, window_stride_s=0.1)
+    learning_config["model"]["max_blocks"] = 2
     prepare_statistics(learning_config)
     report = train(learning_config)
-    assert report["step"] == 2
+    assert report["step"] == 4
+    assert report["training_windows"] == 4 and report["validation_windows"] == 2
     baseline = torch.load(report["checkpoint"], map_location="cpu", weights_only=False)
     checkpoint = Path(learning_config["training"]["output"]) / "step_00000001.pt"
     continued = deepcopy(learning_config)
@@ -159,12 +223,18 @@ def test_training_resume_validation_and_sampling(learning_config, tmp_path):
     assert records[-1]["grad_clipped"] == (records[-1]["grad_norm"] > learning_config["training"]["clip_grad"])
     assert records[-1]["meanflow_raw_mse"] > records[-1]["meanflow"]
     validation = validate_checkpoint(resumed["checkpoint"], "cpu")
-    assert validation["episodes"] == 1 and np.isfinite(validation["loss"])
+    assert validation["episodes"] == 1 and validation["windows"] == 2 and np.isfinite(validation["loss"])
     assert "meanflow_correction_ratio" in validation
+    changed = deepcopy(continued)
+    changed["training"].update(window_stride_s=0.2, output=str(tmp_path / "wrong_stride"))
+    with pytest.raises(ValueError, match="续训配置或数据身份不一致"):
+        train(changed, checkpoint)
     # 删除外部统计文件后仍可使用检查点内的标准化与投影采样。
     Path(learning_config["training"]["statistics"]).unlink()
-    sampled = sample_episode(resumed["checkpoint"], Path(learning_config["training"]["data"]) / "episode_0.h5",
-                             1, ["W"] * 9, tmp_path / "sample.npz", "cpu", 42, 2)
+    moved = tmp_path / "moved_data"
+    Path(learning_config["training"]["data"]).rename(moved)
+    sampled = sample_episode(resumed["checkpoint"], moved / "episode_0.h5",
+                             2, ["W"] * 9, tmp_path / "sample.npz", "cpu", 42, 2)
     assert sampled["features_shape"] == [2, 5, 24]
     with np.load(sampled["output"]) as output:
         assert np.isfinite(output["features"]).all()

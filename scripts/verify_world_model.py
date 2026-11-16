@@ -53,6 +53,10 @@ def main(argv=None):
         provenance.append({"source": str(source), "excerpt": str(destination), "frames": count})
     cfg["training"].update(data=str(output / "data"), statistics=str(output / "statistics.json"),
                            output=str(output / "run"), device="cpu", epochs=1, max_steps=1)
+    # 显式片段验收使用同长度窗口；不将不足5秒的片段当作默认训练数据。
+    with ArrayArchiveReader(sources[0]) as reader:
+        frame_hz = json.loads(reader.file.attrs["config"])["simulation"]["frame_hz"]
+    cfg["training"]["window_s"] = args.blocks * cfg["model"]["tubelet_size"] / frame_hz
     statistics = prepare_statistics(cfg)
     _, projection = load_statistics(cfg)
     dataset = EpisodeDataset(cfg, statistics, projection, "train")

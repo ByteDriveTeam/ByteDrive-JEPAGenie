@@ -61,7 +61,8 @@ def validate_learning_config(cfg):
             raise ValueError(f"training.{name}: 必须在0..1")
     if training["validation_fraction"] >= 1 or training["warmup_fraction"] >= 1:
         raise ValueError("训练集和非预热阶段不能为空")
-    for name in ("learning_rate", "clip_grad", "visreg_eps", "time_std", "meanflow_weight_eps"):
+    for name in ("learning_rate", "clip_grad", "visreg_eps", "time_std", "meanflow_weight_eps",
+                 "window_s", "window_stride_s"):
         if not math.isfinite(training[name]) or training[name] <= 0:
             raise ValueError(f"training.{name}: 必须为有限正数")
     for name in ("weight_decay", "visreg_weight", "meanflow_weight_power"):

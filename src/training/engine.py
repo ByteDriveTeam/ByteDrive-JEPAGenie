@@ -1,4 +1,4 @@
-"""完整episode训练、DDP、裁剪监控、原子检查点、确定性续训及潜变量采样。
+"""重叠时间窗口训练、DDP、裁剪监控、原子检查点、确定性续训及潜变量采样。
 
 模块: src/training/engine.py
 依赖: torch, numpy, config, data, src.model, 标准库
@@ -22,7 +22,8 @@ from torch.nn.parallel import DistributedDataParallel
 from torch.utils.data import DataLoader, DistributedSampler
 
 from config import project_path
-from data import EpisodeDataset, collate_episodes, load_statistics
+from data import ArrayArchiveReader, EpisodeDataset, collate_episodes, load_statistics
+from data.learning import window_frames
 from src.model import WorldModel, MODEL_VERSION
 
 
@@ -107,7 +108,7 @@ def _loader(dataset, cfg, rank, world, epoch, train):
 @torch.no_grad()
 def _evaluate(model, dataset, cfg, device, rank=0, world=1):
     if not len(dataset):
-        return {"episodes": 0}
+        return {"episodes": 0, "windows": 0}
     totals = {}
     count = 0
     was_training = model.training
@@ -134,7 +135,8 @@ def _evaluate(model, dataset, cfg, device, rank=0, world=1):
                   for name in set().union(*(part for part, _ in gathered))}
         count = sum(number for _, number in gathered)
     model.train(was_training)
-    return {"episodes": count, **{name: value / count for name, value in totals.items()}}
+    episodes = len({record["path"] for record in dataset.records})
+    return {"episodes": episodes, "windows": count, **{name: value / count for name, value in totals.items()}}
 
 
 def train(cfg, resume=None):
@@ -167,7 +169,7 @@ def _train(cfg, resume, device, rank, world):
     training = EpisodeDataset(cfg, statistics, projection, "train")
     validation = EpisodeDataset(cfg, statistics, projection, "validation")
     if not len(training):
-        raise ValueError("训练episode集合为空")
+        raise ValueError("训练窗口集合为空：源回合需包含至少一个标注完整的training.window_s窗口")
     model = WorldModel(cfg).to(device)
     wrapped = DistributedDataParallel(model, device_ids=[device.index] if device.type == "cuda" else None) \
         if world > 1 else model
@@ -273,7 +275,8 @@ def _train(cfg, resume, device, rank, world):
     _save(output / "last.pt", model, optimizer, scheduler, cfg, statistics, projection,
           step, final_epoch, next_batch, rank, world, clipped_steps)
     return {"step": step, "checkpoint": str(output / "last.pt"), "device": str(device),
-            "world_size": world, "elapsed_s": time.perf_counter() - start}
+            "world_size": world, "elapsed_s": time.perf_counter() - start,
+            "training_windows": len(training), "validation_windows": len(validation)}
 
 
 def validate_checkpoint(checkpoint_path, device="auto", data=None):
@@ -286,20 +289,25 @@ def validate_checkpoint(checkpoint_path, device="auto", data=None):
 
 
 def sample_episode(checkpoint_path, episode, block, actions, output, device="auto", seed=None, samples=None):
-    """只编码截至指定块的真实观测，9个动作必须由调用方显式提供。"""
+    """只编码截至指定块的最近窗口，9个动作必须由调用方显式提供。"""
     model, state, selected = load_model(checkpoint_path, device)
     cfg = state["config"]
     seed = cfg["training"]["seed"] if seed is None else seed
     samples = cfg["training"]["sample_count"] if samples is None else samples
     if samples <= 0:
         raise ValueError("采样数量必须为正数")
-    dataset = EpisodeDataset(cfg, state["statistics"], state["projection"], "train")
-    raw = dataset.read(project_path(episode))
-    frames = (block + 1) * cfg["model"]["tubelet_size"]
-    if block < 0 or block >= len(raw["block_valid"]):
+    # 只读指定源文件；不展开训练清单，采样不依赖原训练目录仍然存在。
+    dataset = EpisodeDataset(cfg, state["statistics"], state["projection"], None)
+    if block < 0:
         raise IndexError("采样块超出episode范围")
-    for name in raw:
-        raw[name] = raw[name][:block + 1 if name in ("dynamic", "block_valid") else frames]
+    frames = (block + 1) * cfg["model"]["tubelet_size"]
+    start = 0
+    if "window_s" in cfg["training"]:
+        with ArrayArchiveReader(project_path(episode)) as reader:
+            frame_hz = json.loads(reader.file.attrs["config"])["simulation"]["frame_hz"]
+        length, _ = window_frames(cfg, frame_hz)
+        start = max(0, frames - length)
+    raw = dataset.read(project_path(episode), start, frames)
     batch = _batch(collate_episodes([{name: torch.from_numpy(value) for name, value in raw.items()}]), selected)
     ids = torch.tensor([[cfg["model"]["action_vocabulary"].index(a) for a in actions]], device=selected)
     if ids.shape[1] != 9:

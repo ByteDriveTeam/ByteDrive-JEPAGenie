@@ -210,10 +210,10 @@ class WorldModel(nn.Module):
 
     def encode(self, batch, visible=None):
         """返回未做输出Norm的融合内容/CLS及有效性；寄存器不作为预测目标。"""
+        if self.cfg["max_blocks"] and batch["image"].shape[1] // self.cfg["tubelet_size"] > self.cfg["max_blocks"]:
+            raise ValueError("输入窗口超过model.max_blocks，禁止静默截断")
         content = self.tokenizer(batch)
         b, k, p, d = content.shape
-        if self.cfg["max_blocks"] and k > self.cfg["max_blocks"]:
-            raise ValueError("episode超过model.max_blocks，禁止静默截断")
         valid = batch["block_valid"]
         visible = valid[..., None].expand(b, k, p) if visible is None else visible & valid[..., None]
         layout = self._backbone_layout(visible, valid)

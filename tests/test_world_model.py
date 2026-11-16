@@ -45,6 +45,18 @@ def synthetic_batch(cfg, blocks=3, batch_size=1):
             "dynamic": torch.zeros(batch_size, blocks, p, dtype=torch.bool)}
 
 
+def test_context_limit_rejects_before_patch_encoding(tiny_config, monkeypatch):
+    tiny_config["model"]["max_blocks"] = 2
+    model = WorldModel(tiny_config)
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("超长窗口不应执行Patch编码")
+
+    monkeypatch.setattr(model.tokenizer, "forward", unexpected)
+    with pytest.raises(ValueError, match="max_blocks"):
+        model.encode(synthetic_batch(tiny_config, blocks=3))
+
+
 def test_block_causality_and_cls_cannot_write(tiny_config):
     torch.manual_seed(1)
     model = WorldModel(tiny_config).eval()

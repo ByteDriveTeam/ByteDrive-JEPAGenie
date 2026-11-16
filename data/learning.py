@@ -1,13 +1,14 @@
-"""episode划分、离线统计和规整批次加载，保持现有紧凑档案契约。
+"""episode划分、离线统计和重叠时间窗口加载，保持现有紧凑档案契约。
 
 模块: data/learning.py
 依赖: numpy, torch（仅取训练样本时）, data.array_archive, data.learning_preprocessing
 读取配置: model, training
-对外接口: prepare_statistics, load_statistics, EpisodeDataset, collate_episodes
+对外接口: prepare_statistics, load_statistics, EpisodeDataset, collate_episodes, window_frames
 """
 
 import hashlib
 import json
+import math
 from pathlib import Path
 import numpy as np
 from config import project_path
@@ -44,6 +45,24 @@ def complete_indices(reader, tubelet):
     return usable
 
 
+def window_frames(cfg, frame_hz):
+    """按源记录频率换算窗口，禁止取整改变秒数或跨三帧块边界。"""
+    counts = []
+    tubelet = cfg["model"]["tubelet_size"]
+    for name in ("window_s", "window_stride_s"):
+        exact = cfg["training"][name] * frame_hz
+        count = round(exact)
+        if not math.isclose(exact, count, rel_tol=0, abs_tol=1e-7) or count <= 0 or count % tubelet:
+            raise ValueError(f"training.{name}: 在源采样率{frame_hz} Hz下必须对应完整三帧块")
+        counts.append(count)
+    if counts[0] < 2 * tubelet:
+        raise ValueError("训练窗口至少需要两个完整三帧块")
+    maximum = cfg["model"]["max_blocks"]
+    if maximum and counts[0] // tubelet > maximum:
+        raise ValueError("训练窗口超过model.max_blocks，请按源采样率调整资源上限")
+    return counts
+
+
 def prepare_statistics(cfg):
     """先冻结episode划分，再只统计训练集；同时保存共享投影表。"""
     root = project_path(cfg["training"]["data"])
@@ -72,7 +91,8 @@ def prepare_statistics(cfg):
                     for name, moment in moments.items():
                         moment.update(values[name], masks.get(name))
             records.append({"path": path.relative_to(root).as_posix(), "sha256": file_digest(path),
-                            "size": path.stat().st_size, "frames": len(indices), "split": split})
+                            "size": path.stat().st_size, "frames": len(indices), "split": split,
+                            "frame_hz": json.loads(reader.file.attrs["config"])["simulation"]["frame_hz"]})
     output = project_path(cfg["training"]["statistics"])
     output.parent.mkdir(parents=True, exist_ok=True)
     projection_path = output.with_name(output.stem + ".projection.npz")
@@ -113,22 +133,41 @@ def load_statistics(cfg, verify_files=True):
 
 
 class EpisodeDataset:
-    """逐进程打开/关闭HDF5，每个样本是完整episode，不共享文件句柄。"""
+    """按回合划分后生成重叠窗口；只解码当前窗口，不共享文件句柄。"""
     def __init__(self, cfg, statistics, projection, split):
         self.cfg, self.statistics, self.projection = cfg, statistics, projection
-        self.records = [r for r in statistics["episodes"] if r["split"] == split]
+        self.episode_records = [r for r in statistics["episodes"] if r["split"] == split]
         self.root = project_path(cfg["training"]["data"])
+        self.records = []
+        for record in self.episode_records:
+            # 旧检查点保留整回合验证语义；旧统计可从原文件补充采样率。
+            if "window_s" not in cfg["training"]:
+                self.records.append({**record, "start": 0, "stop": record["frames"]})
+                continue
+            frame_hz = record.get("frame_hz")
+            if frame_hz is None:
+                with ArrayArchiveReader(self.root / record["path"]) as reader:
+                    frame_hz = json.loads(reader.file.attrs["config"])["simulation"]["frame_hz"]
+            length, stride = window_frames(cfg, frame_hz)
+            for start in range(0, record["frames"] - length + 1, stride):
+                self.records.append({**record, "start": start, "stop": start + length})
 
     def __len__(self):
         return len(self.records)
 
-    def read(self, path):
+    def read(self, path, start=0, stop=None):
         c = self.cfg["model"]
         with ArrayArchiveReader(path) as reader:
             self.projection.check(reader, c)
             indices = complete_indices(reader, c["tubelet_size"])
+            stop = len(indices) if stop is None else stop
+            if start < 0 or stop > len(indices) or start >= stop:
+                raise IndexError("窗口超出episode完整标注帧范围")
+            if start % c["tubelet_size"] or stop % c["tubelet_size"]:
+                raise ValueError("窗口边界必须对齐完整三帧块")
+            indices = indices[start:stop]
             if c["max_blocks"] and len(indices) // c["tubelet_size"] > c["max_blocks"]:
-                raise ValueError("完整episode超过model.max_blocks")
+                raise ValueError("输入窗口超过model.max_blocks")
             processor = FramePreprocessor(c, self.projection, self.statistics["statistics"])
             frames = [processor.frame(reader, index) for index in indices]
             entities = reader.description["entities"]
@@ -152,7 +191,8 @@ class EpisodeDataset:
 
     def __getitem__(self, index):
         import torch
-        result = self.read(self.root / self.records[index]["path"])
+        record = self.records[index]
+        result = self.read(self.root / record["path"], record["start"], record["stop"])
         return {name: torch.from_numpy(value) for name, value in result.items()}
 
 
