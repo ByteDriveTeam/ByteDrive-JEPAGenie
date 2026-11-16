@@ -1,4 +1,4 @@
-"""重叠时间窗口训练、DDP、裁剪监控、原子检查点、确定性续训及潜变量采样。
+"""窗口训练、精度退火与显存选批、预测头冻结、DDP、确定性续训及采样。
 
 模块: src/training/engine.py
 依赖: torch, numpy, config, data, src.model, 标准库
@@ -7,7 +7,7 @@
 说明: 只加载本项目可信的训练检查点；不启动MuJoCo仿真或渲染。
 """
 
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from copy import deepcopy
 import json
 import math
@@ -41,7 +41,117 @@ def _autocast(cfg, device):
         if not torch.cuda.is_bf16_supported():
             raise RuntimeError("目标CUDA设备不支持配置要求的BF16")
         return torch.autocast("cuda", dtype=torch.bfloat16)
+    if device.type == "cuda":
+        return torch.autocast("cuda", enabled=False)
     return nullcontext()
+
+
+@contextmanager
+def _fp32_math(device):
+    """FP32矩阵乘法和卷积禁用TF32，作用域覆盖反向过程。"""
+    if device.type != "cuda":
+        yield
+        return
+    matmul = torch.backends.cuda.matmul.allow_tf32
+    convolution = torch.backends.cudnn.allow_tf32
+    try:
+        torch.backends.cuda.matmul.allow_tf32 = False
+        torch.backends.cudnn.allow_tf32 = False
+        yield
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = matmul
+        torch.backends.cudnn.allow_tf32 = convolution
+
+
+def _phase(c, epoch, device):
+    """epoch从0计数；短训练按重叠的末尾区间选择阶段。"""
+    annealing = c.get("precision_annealing")
+    fp32 = bool(annealing and epoch >= max(0, c["epochs"] - annealing["fp32_epochs"]))
+    head = bool(annealing and epoch >= max(0, c["epochs"] - annealing["head_only_epochs"]))
+    return {"phase": "head_only" if head else "fp32" if fp32 else "joint",
+            "precision": "fp32" if fp32 or device.type == "cpu" else c["precision"],
+            "head_only": head}
+
+
+def _select_batch(effective, maximum, fits):
+    """搜索有效批量的约数，使BS与累计步数的乘积精确保持。"""
+    candidates = [n for n in range(1, maximum + 1) if effective % n == 0]
+    low, high, selected = 0, len(candidates) - 1, None
+    while low <= high:
+        middle = (low + high) // 2
+        candidate = candidates[middle]
+        if fits(candidate):
+            selected, low = candidate, middle + 1
+        else:
+            high = middle - 1
+    if selected is None:
+        raise RuntimeError("FP32 training cannot fit batch_size=1 within the CUDA memory budget; "
+                           "reduce the model/window or increase precision_annealing.memory_fraction")
+    return selected
+
+
+def _calibrate_batch(model, optimizer, dataset, cfg, device, world, samples):
+    """真实前向/反向探测显存，不更新参数或消耗训练随机序列。"""
+    c = cfg["training"]
+    effective = c["batch_size"] * c["accumulation_steps"]
+    state = _rng_state()
+    # 未包装模型的探测不包含DDP梯度桶、尚未分配的AdamW状态及step临时量。
+    trainable = [p for p in model.parameters() if p.requires_grad]
+    parameter_bytes = sum(p.numel() * p.element_size() for p in trainable)
+    reserve = parameter_bytes * (1 + int(world > 1))
+    reserve += sum(2 * p.numel() * p.element_size() for p in trainable if not optimizer.state.get(p))
+    free, _ = torch.cuda.mem_get_info(device)
+    budget = (free + torch.cuda.memory_reserved(device)) * c["precision_annealing"]["memory_fraction"]
+    longest = max(range(len(dataset)), key=lambda i: dataset.records[i]["stop"] - dataset.records[i]["start"])
+    sample = dataset[longest]
+
+    def fits(size):
+        success = True
+        try:
+            torch.cuda.reset_peak_memory_stats(device)
+            # 重复最长真实窗口，覆盖不同源采样率造成的时间长度差异。
+            batch = collate_episodes([sample] * size)
+            with _autocast(cfg, device):
+                loss = model(_batch(batch, device))["loss"]
+            if not torch.isfinite(loss):
+                raise FloatingPointError("Nonfinite loss during FP32 batch calibration")
+            loss.backward()
+            torch.cuda.synchronize(device)
+            success = torch.cuda.max_memory_allocated(device) + reserve <= budget
+        except torch.cuda.OutOfMemoryError:
+            success = False
+        finally:
+            # 先离开OOM异常作用域，释放梯度/图引用后再清理分配器缓存。
+            model.zero_grad(set_to_none=True)
+            if "loss" in locals():
+                del loss
+            if "batch" in locals():
+                del batch
+            torch.cuda.empty_cache()
+        accepted = torch.tensor(int(success), device=device)
+        if world > 1:
+            dist.all_reduce(accepted, op=dist.ReduceOp.MIN)
+        return bool(accepted.item())
+
+    try:
+        return _select_batch(effective, min(effective, samples), fits)
+    finally:
+        model.zero_grad(set_to_none=True)
+        _restore_rng(state)
+        torch.cuda.reset_peak_memory_stats(device)
+
+
+def _batch_plan(phase, model, optimizer, dataset, cfg, device, world, samples):
+    """仅在CUDA末尾阶段探测；其余阶段维持配置的BS与累计步数。"""
+    c = cfg["training"]
+    batch_size = c["batch_size"]
+    annealing = c.get("precision_annealing")
+    if (annealing and annealing["adaptive_batch"] and phase["phase"] != "joint"
+            and device.type == "cuda"):
+        probe_cfg = {**cfg, "training": {**c, "precision": phase["precision"]}}
+        batch_size = _calibrate_batch(model, optimizer, dataset, probe_cfg, device, world, samples)
+    return {**phase, "batch_size": batch_size,
+            "accumulation_steps": c["batch_size"] * c["accumulation_steps"] // batch_size}
 
 
 def _batch(batch, device):
@@ -62,7 +172,7 @@ def _restore_rng(state):
 
 
 def _save(path, model, optimizer, scheduler, cfg, statistics, projection, step, epoch, next_batch, rank, world,
-          clipped_steps):
+          clipped_steps, phase_plans, active_phase):
     local = _rng_state()
     states = [None] * world
     if world > 1:
@@ -75,7 +185,8 @@ def _save(path, model, optimizer, scheduler, cfg, statistics, projection, step, 
                "scheduler": scheduler.state_dict(), "config": deepcopy(cfg),
                "statistics": statistics, "projection": projection, "step": step, "epoch": epoch,
                "next_batch": next_batch, "rng": states, "world_size": world,
-               "torch_version": torch.__version__, "clipped_steps": clipped_steps}
+               "torch_version": torch.__version__, "clipped_steps": clipped_steps,
+               "phase_plans": deepcopy(phase_plans), "training_phase": active_phase}
     temporary = path.with_suffix(".tmp")
     torch.save(payload, temporary)
     temporary.replace(path)
@@ -116,7 +227,7 @@ def _evaluate(model, dataset, cfg, device, rank=0, world=1):
     # 验证随机性不改变训练的mask/noise采样序列。
     devices = [device.index if device.index is not None else torch.cuda.current_device()] \
         if device.type == "cuda" else []
-    with torch.random.fork_rng(devices=devices):
+    with torch.random.fork_rng(devices=devices), _fp32_math(device):
         torch.manual_seed(cfg["training"]["seed"] + rank)
         for batch in _loader(dataset, cfg, rank, world, 0, False):
             size = batch["image"].shape[0]
@@ -150,7 +261,8 @@ def train(cfg, resume=None):
     if owns_group:
         dist.init_process_group("nccl" if device.type == "cuda" else "gloo")
     try:
-        return _train(cfg, resume, device, rank, world)
+        with _fp32_math(device):
+            return _train(cfg, resume, device, rank, world)
     finally:
         if owns_group:
             dist.destroy_process_group()
@@ -170,12 +282,11 @@ def _train(cfg, resume, device, rank, world):
     validation = EpisodeDataset(cfg, statistics, projection, "validation")
     if not len(training):
         raise ValueError("训练窗口集合为空：源回合需包含至少一个标注完整的training.window_s窗口")
-    model = WorldModel(cfg).to(device)
-    wrapped = DistributedDataParallel(model, device_ids=[device.index] if device.type == "cuda" else None) \
-        if world > 1 else model
+    model = WorldModel(cfg).to(device=device, dtype=torch.float32)
     optimizer = torch.optim.AdamW(model.parameters(), lr=c["learning_rate"], weight_decay=c["weight_decay"])
-    batches = len(_loader(training, cfg, rank, world, 0, True))
-    total = math.ceil(batches / c["accumulation_steps"]) * c["epochs"]
+    samples = math.ceil(len(training) / world)
+    effective = c["batch_size"] * c["accumulation_steps"]
+    total = math.ceil(samples / effective) * c["epochs"]
     warmup = int(total * c["warmup_fraction"])
 
     def schedule(step):
@@ -186,6 +297,7 @@ def _train(cfg, resume, device, rank, world):
 
     scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, schedule)
     step, first_epoch, first_batch, clipped_steps = 0, 0, 0, 0
+    phase_plans, active_phase = {}, None
     if resume:
         saved = torch.load(project_path(resume), map_location="cpu", weights_only=False)
         if saved["version"] != MODEL_VERSION:
@@ -205,6 +317,8 @@ def _train(cfg, resume, device, rank, world):
         scheduler.load_state_dict(saved["scheduler"])
         step, first_epoch, first_batch = saved["step"], saved["epoch"], saved["next_batch"]
         clipped_steps = saved.get("clipped_steps", 0)
+        phase_plans = saved.get("phase_plans", {})
+        active_phase = saved.get("training_phase")
         _restore_rng(saved["rng"][rank])
     if rank == 0:
         (output / "config.json").write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -213,22 +327,40 @@ def _train(cfg, resume, device, rank, world):
     optimizer.zero_grad(set_to_none=True)
     epoch, next_batch = first_epoch, first_batch
     stop = bool(c["max_steps"] and step >= c["max_steps"])
+    wrapped = None
     for epoch in range(first_epoch, c["epochs"]):
         if stop:
             break
         model.train()
-        loader = _loader(training, cfg, rank, world, epoch, True)
+        phase = _phase(c, epoch, device)
+        if wrapped is None or active_phase != phase["phase"]:
+            # 冻结后重建reducer，使DDP只等待可训练参数的梯度。
+            wrapped = None
+            model.set_head_only(phase["head_only"])
+            if phase["phase"] not in phase_plans:
+                phase_plans[phase["phase"]] = _batch_plan(
+                    phase, model, optimizer, training, cfg, device, world, samples)
+            active_phase = phase["phase"]
+            wrapped = DistributedDataParallel(model, device_ids=[device.index] if device.type == "cuda" else None) \
+                if world > 1 else model
+            if rank == 0:
+                print(json.dumps({"training_phase": phase_plans[active_phase], "epoch": epoch,
+                                  "effective_batch_size": effective * world}), flush=True)
+        plan = phase_plans[active_phase]
+        runtime_cfg = {**cfg, "training": {**c, **plan}}
+        accumulation = plan["accumulation_steps"]
+        loader = _loader(training, runtime_cfg, rank, world, epoch, True)
         for index, batch in enumerate(loader):
             if epoch == first_epoch and index < first_batch:
                 continue
-            group_start = index // c["accumulation_steps"] * c["accumulation_steps"]
-            group_size = min(c["accumulation_steps"], len(loader) - group_start)
-            boundary = index + 1 == len(loader) or (index + 1) % c["accumulation_steps"] == 0
+            group_start = index // accumulation * accumulation
+            group_samples = min(effective, len(loader.sampler) - group_start * plan["batch_size"])
+            boundary = index + 1 == len(loader) or (index + 1) % accumulation == 0
             synchronize = wrapped.no_sync() if world > 1 and not boundary else nullcontext()
             with synchronize:
-                with _autocast(cfg, device):
+                with _autocast(runtime_cfg, device):
                     losses = wrapped(_batch(batch, device))
-                    loss = losses["loss"] / group_size
+                    loss = losses["loss"] * (batch["image"].shape[0] / group_samples)
                 if not torch.isfinite(loss):
                     raise FloatingPointError("训练损失出现NaN/Inf")
                 loss.backward()
@@ -250,6 +382,7 @@ def _train(cfg, resume, device, rank, world):
                 record = {"step": step, "epoch": epoch, "elapsed_s": time.perf_counter() - start,
                           "grad_norm": float(grad_norm), "learning_rate": optimizer.param_groups[0]["lr"],
                           "grad_clipped": grad_clipped, "grad_clip_fraction": clipped_steps / step,
+                          **plan, "effective_batch_size": effective * world,
                           "device": str(device), **{name: float(value.detach()) for name, value in losses.items()}}
                 record["processed_frames_per_s"] = frames_seen * world / record["elapsed_s"]
                 if device.type == "cuda":
@@ -258,12 +391,13 @@ def _train(cfg, resume, device, rank, world):
                     stream.write(json.dumps(record, allow_nan=False) + "\n")
                 print(json.dumps(record, allow_nan=False), flush=True)
             if step % c["validate_every"] == 0:
-                report = _evaluate(model, validation, cfg, device, rank, world)
+                report = _evaluate(model, validation, runtime_cfg, device, rank, world)
                 if rank == 0:
                     print(json.dumps({"validation": report, "step": step}), flush=True)
             if step % c["checkpoint_every"] == 0:
                 _save(output / f"step_{step:08d}.pt", model, optimizer, scheduler, cfg, statistics,
-                      projection, step, checkpoint_epoch, next_batch, rank, world, clipped_steps)
+                      projection, step, checkpoint_epoch, next_batch, rank, world, clipped_steps,
+                      phase_plans, active_phase)
             stop = bool(c["max_steps"] and step >= c["max_steps"])
             if stop:
                 break
@@ -273,7 +407,7 @@ def _train(cfg, resume, device, rank, world):
     # 即使从已达到停止步数的检查点加载，也使用其准确游标。
     final_epoch = checkpoint_epoch if "checkpoint_epoch" in locals() else first_epoch
     _save(output / "last.pt", model, optimizer, scheduler, cfg, statistics, projection,
-          step, final_epoch, next_batch, rank, world, clipped_steps)
+          step, final_epoch, next_batch, rank, world, clipped_steps, phase_plans, active_phase)
     return {"step": step, "checkpoint": str(output / "last.pt"), "device": str(device),
             "world_size": world, "elapsed_s": time.perf_counter() - start,
             "training_windows": len(training), "validation_windows": len(validation)}
@@ -282,6 +416,10 @@ def _train(cfg, resume, device, rank, world):
 def validate_checkpoint(checkpoint_path, device="auto", data=None):
     model, state, selected = load_model(checkpoint_path, device)
     cfg = deepcopy(state["config"])
+    if state.get("training_phase") is not None:
+        plan = state["phase_plans"][state["training_phase"]]
+        cfg["training"].update(plan)
+        model.set_head_only(plan["head_only"])
     if data is not None:
         cfg["training"]["data"] = str(data)
     dataset = EpisodeDataset(cfg, state["statistics"], state["projection"], "validation")

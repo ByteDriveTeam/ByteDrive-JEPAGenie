@@ -33,14 +33,18 @@ def _worker(rank, cfg, store, resume=None):
 
 
 @pytest.mark.skipif(not dist.is_available() or not dist.is_gloo_available(), reason="需要Gloo")
-def test_cpu_ddp_with_meanflow_jvp_and_empty_validation_shard(learning_config, tmp_path):
+@pytest.mark.parametrize("epochs", [2, 6])
+def test_cpu_ddp_with_meanflow_jvp_and_empty_validation_shard(learning_config, tmp_path, epochs):
     prepare_statistics(learning_config)
     learning_config["training"]["output"] = str(tmp_path / "ddp")
-    learning_config["training"]["epochs"] = 2
+    learning_config["training"]["epochs"] = epochs
+    if epochs == 6:
+        # Cross both phase boundaries with no_sync accumulation and a rebuilt frozen reducer.
+        learning_config["training"].update(window_s=0.2, window_stride_s=0.1, accumulation_steps=2)
     mp.spawn(_worker, args=(learning_config, (tmp_path / "rendezvous").as_uri()), nprocs=2, join=True)
     state = torch.load(Path(learning_config["training"]["output"]) / "last.pt",
                        map_location="cpu", weights_only=False)
-    assert state["world_size"] == 2 and state["step"] == 2
+    assert state["world_size"] == 2 and state["step"] == epochs
     assert len(state["rng"]) == 2
     resumed = deepcopy(learning_config)
     resumed["training"]["output"] = str(tmp_path / "ddp_resumed")
@@ -52,3 +56,4 @@ def test_cpu_ddp_with_meanflow_jvp_and_empty_validation_shard(learning_config, t
     for name, expected in state["model"].items():
         torch.testing.assert_close(continued["model"][name], expected, rtol=0, atol=0)
     assert continued["clipped_steps"] == state["clipped_steps"]
+    assert continued["phase_plans"] == state["phase_plans"]

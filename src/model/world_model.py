@@ -3,7 +3,7 @@
 模块: src/model/world_model.py
 依赖: torch, src.model.layers, src.model.patch_encoder, src.model.losses
 读取配置: model, training（由调用方传入）
-对外接口: WorldModel.encode, compute_loss, sample_next, rollout
+对外接口: WorldModel.encode, compute_loss, set_head_only, sample_next, rollout
 """
 
 import math
@@ -149,6 +149,7 @@ class WorldModel(nn.Module):
         self.config = cfg
         c = cfg["model"]
         self.cfg = c
+        self.head_only = False
         self.tokenizer = Tokenizer(c)
         self.blocks = nn.ModuleList([TransformerBlock(c) for _ in range(c["blocks"])])
         self.adafuse = AdaFuse(c)
@@ -164,6 +165,26 @@ class WorldModel(nn.Module):
         self.force_col = nn.Embedding(c["force_size"][1] // c["patch_size"], c["dim"])
         self.output_norm = RMSNorm(c["dim"], c["norm_eps"])
         self.output = nn.Linear(c["dim"], c["dim"], bias=False)
+
+    def set_head_only(self, enabled):
+        """冻结表征及解码器共享的几何参数，仅保留MeanFlow预测头可训练。"""
+        self.head_only = enabled
+        self.requires_grad_(not enabled)
+        if enabled:
+            for module in (self.decoder, self.time_condition, self.action_condition,
+                           self.output_norm, self.output):
+                module.requires_grad_(True)
+            self.decoder_registers.requires_grad_(True)
+        self.train(self.training)
+
+    def train(self, mode=True):
+        """切换整体模式时保持冻结编码器为eval。"""
+        super().train(mode)
+        if self.head_only:
+            for module in (self.tokenizer, self.blocks, self.adafuse,
+                           self.force_face, self.force_row, self.force_col):
+                module.eval()
+        return self
 
     @property
     def content_tokens(self):

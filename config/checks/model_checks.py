@@ -72,6 +72,18 @@ def validate_learning_config(cfg):
         raise ValueError("training.time_mean: 必须有限")
     if training["precision"] not in ("fp32", "bf16"):
         raise ValueError("training.precision: 必须为fp32/bf16")
+    if "precision_annealing" in training:
+        annealing = training["precision_annealing"]
+        for name in ("fp32_epochs", "head_only_epochs"):
+            if type(annealing[name]) is not int or annealing[name] < 0:
+                raise ValueError(f"training.precision_annealing.{name}: must be a nonnegative integer")
+        if annealing["head_only_epochs"] > annealing["fp32_epochs"]:
+            raise ValueError("training.precision_annealing.head_only_epochs must not exceed fp32_epochs")
+        if type(annealing["adaptive_batch"]) is not bool:
+            raise ValueError("training.precision_annealing.adaptive_batch: must be bool")
+        fraction = annealing["memory_fraction"]
+        if isinstance(fraction, bool) or not math.isfinite(fraction) or not 0 < fraction < 1:
+            raise ValueError("training.precision_annealing.memory_fraction: must be in (0, 1)")
     if type(training["seed"]) is not int or training["seed"] < 0:
         raise ValueError("training.seed: 必须为非负整数")
     for name in ("data", "statistics", "output", "device"):

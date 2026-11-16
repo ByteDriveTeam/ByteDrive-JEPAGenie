@@ -230,6 +230,11 @@ training:
   workers: 0
   device: auto
   precision: bf16
+  precision_annealing:
+    fp32_epochs: 4  # 最后4个epoch强制FP32，包含仅训练预测头的阶段
+    head_only_epochs: 2  # 最后2个epoch仅训练MeanFlow预测头，其余冻结
+    adaptive_batch: true  # 进入末尾两个阶段时探测CUDA显存，保持有效批量
+    memory_fraction: 0.85  # 可用CUDA容量的预算比例，包含当前PyTorch占用
   learning_rate: 1.0e-4
   weight_decay: 0.05
   warmup_fraction: 0.05

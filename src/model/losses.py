@@ -1,4 +1,4 @@
-"""全局VISReg、目标停梯度及自适应加权MeanFlow损失与稳定性指标。
+"""VISReg、自适应加权MeanFlow与稳定性指标，支持冻结表征的预测头微调。
 
 模块: src/model/losses.py
 依赖: torch, src.model.world_model
@@ -7,6 +7,7 @@
 说明: 公式参考 arxiv:2606.02572 与 arxiv:2505.13447，未移植第三方代码。
 """
 
+from contextlib import nullcontext
 import torch
 from torch.nn.attention import sdpa_kernel, SDPBackend
 
@@ -98,10 +99,12 @@ def meanflow_loss(function, target, cfg, *, return_metrics=False):
 def world_model_loss(model, batch):
     from .world_model import sample_visibility
     cfg = model.config["training"]
-    full = model.encode(batch)
-    valid_tokens = batch["block_valid"][..., None].expand_as(batch["dynamic"])
-    visible = sample_visibility(valid_tokens, batch["dynamic"], cfg["mask_ratio"], cfg["dynamic_mask_gap"])
-    masked = model.encode(batch, visible)
+    # 冻结表征仍随机遮蔽，但不保留编码器的反向图。
+    with torch.no_grad() if model.head_only else nullcontext():
+        full = model.encode(batch)
+        valid_tokens = batch["block_valid"][..., None].expand_as(batch["dynamic"])
+        visible = sample_visibility(valid_tokens, batch["dynamic"], cfg["mask_ratio"], cfg["dynamic_mask_gap"])
+        masked = model.encode(batch, visible)
     pairs = batch["block_valid"][:, :-1] & batch["block_valid"][:, 1:]
     if not pairs.any():
         raise ValueError("训练至少需要两个相邻的完整帧块")
@@ -121,6 +124,6 @@ def world_model_loss(model, batch):
         effective_rank = torch.where(spectrum.sum() > cfg["visreg_eps"],
                                     (-(probability * probability.clamp_min(cfg["visreg_eps"]).log()).sum()).exp(),
                                     spectrum.new_zeros(()))
-    return {"loss": prediction + cfg["visreg_weight"] * reg,
+    return {"loss": prediction if model.head_only else prediction + cfg["visreg_weight"] * reg,
             "meanflow": prediction, "visreg": reg, "cls_std": std,
             "cls_effective_rank": effective_rank, **components, **diagnostics}
