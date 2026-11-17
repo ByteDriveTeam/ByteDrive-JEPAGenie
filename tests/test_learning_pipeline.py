@@ -148,7 +148,8 @@ def test_window_config_rejects_invalid_seconds(name, value):
 
 def test_window_seconds_require_exact_source_tubelets():
     cfg = load_config()
-    assert window_frames(cfg, 30) == [150, 60]
+    assert window_frames(cfg, 30) == [60, 30]
+    assert cfg["model"]["max_blocks"] == 20
     with pytest.raises(ValueError, match="完整三帧块"):
         window_frames(cfg, 25)
     with pytest.raises(ValueError, match="max_blocks"):
@@ -161,9 +162,12 @@ def test_default_twenty_second_episode_window_boundaries():
                            {"path": "validation.h5", "split": "validation", "frames": 600, "frame_hz": 30}]}
     dataset = EpisodeDataset(cfg, stats, None, "train")
     assert [(r["start"], r["stop"]) for r in dataset.records] == [
-        (0, 150), (60, 210), (120, 270), (180, 330), (240, 390),
-        (300, 450), (360, 510), (420, 570)]
-    assert len(EpisodeDataset(cfg, stats, None, "validation")) == 8
+        (0, 60), (30, 90), (60, 120), (90, 150), (120, 180), (150, 210),
+        (180, 240), (210, 270), (240, 300), (270, 330), (300, 360), (330, 390),
+        (360, 420), (390, 450), (420, 480), (450, 510), (480, 540), (510, 570)]
+    validation = EpisodeDataset(cfg, stats, None, "validation")
+    assert len(validation) == 19
+    assert (validation.records[-1]["start"], validation.records[-1]["stop"]) == (540, 600)
 
 
 def test_overlapping_windows_keep_episode_split_and_old_statistics(learning_config):
