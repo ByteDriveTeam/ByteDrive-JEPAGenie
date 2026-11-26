@@ -15,13 +15,18 @@ from .rendering import CameraRenderer
 
 class CameraSuite:
     """按需创建离屏上下文；无图像需求时不会实例化 renderer。"""
-    def __init__(self,model,cameras,entities,hide_target=None):
+    def __init__(self,model,cameras,entities,hide_target=None,*,geom_groups=None,flex_entities=None):
         self.model, self.cameras = model,cameras
         self.renderers = {}
         self.entities = entities
         self._baseline_cache = {}
         self._scene_option=mujoco.MjvOption()
         self._scene_option.geomgroup[5]=0
+        if geom_groups is not None:
+            self._scene_option.geomgroup[:]=0
+            self._scene_option.geomgroup[list(geom_groups)]=1
+        self.flex_entities={mujoco.mj_name2id(model,mujoco.mjtObj.mjOBJ_FLEX,name):entities[body]
+                            for name,body in (flex_entities or {}).items()}
         self.ids = np.zeros(model.nbody,np.int32)
         self.classes = np.zeros(model.nbody,np.int32)
         self.hide_target=hide_target
@@ -116,13 +121,16 @@ class CameraSuite:
                 'rotations':data.geom_xmat.reshape(-1,3,3).copy(),'sizes':self.model.geom_size.copy(),
                 'index':index,'time':float(data.time) if time is None else time}
 
-    def render(self,data,names,geometry=None):
+    def render(self,data,names,geometry=None,*,camera_names=None):
         """生成模态；可复用同帧未量化几何，seg_geom 的 -1 表示无几何。"""
         result = {}
         geometry=geometry or {}
         for name,camera in self.cameras.items():
+            if camera_names is not None and name not in camera_names:
+                continue
             raw_geom=geometry.get(name+'/seg_geom')
             raw_depth=geometry.get(name+'/depth')
+            raw=None
             semantic_requested = bool({'seg', 'seg_semantic', 'seg_class'} & names)
             instance_requested = bool({'seg', 'seg_instance'} & names)
             segmentation=semantic_requested or instance_requested or 'seg_geom' in names
@@ -172,6 +180,11 @@ class CameraSuite:
                         if requested:
                             image=np.zeros(raw_geom.shape,np.int32)
                             image[valid]=labels[bodies]
+                            if self.flex_entities and raw is not None:
+                                flex_pixels=raw[:,:,1]==int(mujoco.mjtObj.mjOBJ_FLEX)
+                                key='id' if suffix=='seg_instance' else 'class_id'
+                                for flex,entity in self.flex_entities.items():
+                                    image[flex_pixels&(raw[:,:,0]==flex)]=entity[key]
                             result[f'{name}/{suffix}']=image
         return result
 

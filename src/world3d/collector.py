@@ -1,0 +1,274 @@
+"""采集双臂任务并在内存中判定组别配额，通过统一档案发布。
+
+模块: src/world3d/collector.py
+依赖: mujoco, numpy, config, data, src.execution, src.physics, src.sensors
+读取配置: world3d, simulation, storage
+对外接口: collect_world3d
+"""
+
+from concurrent.futures import ThreadPoolExecutor
+from copy import deepcopy
+from datetime import datetime,timezone
+import json
+import time
+from uuid import uuid4
+
+import mujoco
+import numpy as np
+
+from config import project_path
+from data import EpisodeWriter
+from src.execution import episode_map
+from src.physics import snapshot
+from src.scene.checks import validate_aloha_assets
+from src.sensors import CameraSuite
+
+from .control import ArmControl
+from .points import SurfaceCloud
+from .scene import build_scene, environment_lights
+from .tasks import TaskPolicy
+
+GROUPS=('expert','expert_mixed','random')
+FAILURE='failure'
+POINT_POS='point_cloud/xyz'
+POINT_COLOR='point_cloud/color'
+ARM_ACTION='robot/cartesian_action'
+ARM_STATE='robot/cartesian_state'
+
+
+def _state_attributes(model):
+    layout=[]
+    offset=0
+    for name,flag in mujoco.mjtState.__members__.items():
+        bit=int(flag)
+        if name=='mjNSTATE' or bit==0 or bit&(bit-1):
+            continue
+        size=mujoco.mj_stateSize(model,flag)
+        layout.append({'name':name,'bit':bit,'offset':offset,'size':size})
+        offset+=size
+    return {'state_spec':int(mujoco.mjtState.mjSTATE_INTEGRATION),'state_layout':json.dumps(layout),
+            'nq':model.nq,'nv':model.nv}
+
+
+def _advance(control,commands,count,counters):
+    data,model=control.data,control.model
+    previous_time=float(data.time)
+    for _ in range(count):
+        mujoco.mj_step(model,data)
+        if data.time<=previous_time:
+            counters['invalid_reason']='invalid_physics'
+            return False
+        previous_time=float(data.time)
+        mujoco.mj_kinematics(model,data)
+        if control.outside():
+            counters['invalid_reason']='invalid_workspace'
+            return False
+        counters['physics_steps']+=1
+        if commands is not None:
+            control.apply_grasps(commands)
+    mujoco.mj_fwdPosition(model,data)
+    finite=bool(np.isfinite(data.qpos).all() and np.isfinite(data.qvel).all())
+    if not finite:
+        counters['invalid_reason']='invalid_physics'
+    return finite
+
+
+def world_cameras(model,settings,description,entities):
+    """创建兼容柔体标签和 ALOHA 视觉几何组的相机套件。"""
+    task=description['name']
+    flex={task:task+'_0'} if task in ('cloth','rope') else {}
+    return CameraSuite(model,settings['cameras'],entities,geom_groups=(0,1,2),flex_entities=flex)
+
+
+def _attempt(cfg,task,attempt_group,seed,path,failure_capacity):
+    settings=cfg['world3d']
+    simulation=cfg['simulation']
+    dt=1/settings['frame_hz']
+    substeps=simulation['physics_hz']//settings['frame_hz']
+    scene_seed,policy_seed=np.random.SeedSequence(seed).spawn(2)
+    spec=build_scene(cfg,task,np.random.default_rng(scene_seed))
+    model=spec.compile()
+    data=mujoco.MjData(model)
+    if task=='box':
+        data.qpos[model.joint('lid_hinge').qposadr]=3.10
+    control=ArmControl(model,data,settings,spec.task['workspace'])
+    control.initialize()
+    counters={'physics_steps':0,'simulated_frames':0,'point_s':0.,'render_s':0.}
+    if not _advance(control,None,round(simulation['settle_s']*simulation['physics_hz']),counters):
+        return None,dict(counters,status=counters['invalid_reason'],seed=seed)
+    data.time=0
+    cloud=SurfaceCloud(model,data,*spec.task['workspace'],settings['point_spacing_m'],settings['max_points'],
+                       environment_lights(settings))
+    policy=TaskPolicy(control,spec.task,attempt_group,np.random.default_rng(policy_seed),settings)
+    writer=EpisodeWriter(path,cfg,None,spec,seed)
+    writer.set_attributes(pipeline='world3d',task=task,attempt_group=attempt_group,**_state_attributes(model))
+    last_index=max(1,round(settings['limits'][task]['duration_s']/dt))
+    hold=max(1,round(settings['success_hold_s']/dt))
+    sustained=0
+    try:
+        with world_cameras(model,settings,spec.task,spec.entities) as cameras:
+            for index in range(last_index+1):
+                mujoco.mj_fwdVelocity(model,data)
+                metrics=policy.metrics()
+                sustained=sustained+1 if metrics['success'] else 0
+                succeeded=sustained>=hold
+                terminal=succeeded or index==last_index
+                outcome='success' if succeeded else 'timeout'
+                if terminal:
+                    action=control.observed()
+                    commands=None
+                else:
+                    commands=policy.choose(index,metrics)
+                    action=control.apply(commands,dt)
+                event={'metrics':metrics,'controller_stage':policy.phase_label,'action_valid':not terminal,
+                       'failure_frame':policy.failure_frame,
+                       'failure_type':policy.faults[task] if policy.failure_frame is not None else None}
+                if not terminal and policy.random_action is not None:
+                    event['random_action']=policy.random_action
+                counters['simulated_frames']+=1
+                if terminal and not succeeded and attempt_group!='random' and not failure_capacity:
+                    writer.discard()
+                    return None,dict(counters,status=outcome,seed=seed,discarded=True,
+                                     failure_observed=policy.failure_frame is not None)
+                frame,obs=snapshot(model,data,list(spec.entities),'STOP' if terminal else 'CARTESIAN',terminal)
+                start=time.perf_counter()
+                xyz,colors=cloud.sample(obs)
+                counters['point_s']+=time.perf_counter()-start
+                arrays={POINT_POS:xyz,POINT_COLOR:colors,ARM_ACTION:action,ARM_STATE:control.observed()}
+                start=time.perf_counter()
+                clip=(model.vis.map.znear,model.vis.map.zfar)
+                try:
+                    by_modalities={}
+                    for name,camera in settings['cameras'].items():
+                        if camera['modalities'] and (index%camera['every']==0 or terminal):
+                            key=frozenset(camera['modalities'])
+                            by_modalities.setdefault(key,[]).append(name)
+                    for modalities,names in by_modalities.items():
+                        arrays.update(cameras.render(obs,modalities,camera_names=names))
+                finally:
+                    model.vis.map.znear,model.vis.map.zfar=clip
+                counters['render_s']+=time.perf_counter()-start
+                writer.append(frame,arrays,{}, {},cameras.calibration(obs),event)
+                if terminal:
+                    break
+                if not _advance(control,commands,substeps,counters):
+                    writer.discard()
+                    return None,dict(counters,status=counters['invalid_reason'],seed=seed)
+        group=attempt_group if succeeded or attempt_group=='random' else FAILURE
+        eligible=succeeded and (attempt_group!='expert_mixed' or policy.failure_frame is not None)
+        writer.set_attributes(group=group,outcome='success' if succeeded else 'failure',
+                              termination='success' if succeeded else 'time_limit',
+                              failure_observed=policy.failure_frame is not None)
+        writer.attach_bundle(spec,model)
+        return writer,dict(counters,status=outcome,seed=seed,group=group,path=str(path),frames=writer.count,
+                           quota_eligible=eligible,failure_frame=policy.failure_frame,
+                           fault_attempted=policy.fault_attempted,failure_metrics=policy.failure_metrics,
+                           recovered=bool(succeeded and policy.failure_frame is not None),terminal_metrics=metrics)
+    except BaseException:
+        if not writer.closed:
+            writer.discard()
+        raise
+
+
+def _collect_task(cfg,task,root,progress=None,executor=None):
+    settings=cfg['world3d']
+    targets={**settings['quotas'],**settings['limits'][task]['quotas']}
+    counters={group:{'target':targets[group if group!=FAILURE else 'failure_limit'],
+                     'counted':0,'attempts':0,'episodes':0,'frames':0,'successes':0,'timeouts':0,
+                     'invalid':0,'discarded':0}
+              for group in (*GROUPS,FAILURE)}
+    simulated_frames=0
+    failure_saved=0
+    pending=None
+
+    def account(result):
+        bucket=counters[result['group']]
+        bucket['episodes']+=1
+        bucket['frames']+=result['frames']
+        bucket['successes']+=result['status']=='success'
+        bucket['timeouts']+=result['status']=='timeout'
+
+    def flush():
+        nonlocal pending
+        if pending is not None:
+            future,result=pending
+            future.result()
+            account(result)
+            pending=None
+
+    for group_id,group in enumerate(GROUPS):
+        bucket=counters[group]
+        budget=targets[group]*(1+targets['retries'])
+        for index in range(budget):
+            if bucket['counted']>=targets[group]:
+                break
+            seed_sequence=np.random.SeedSequence([cfg['simulation']['seed'],list(settings['limits']).index(task),group_id,index])
+            seed=int(seed_sequence.generate_state(1)[0])
+            path=root/task/f'{group}_{index:05d}_{seed}.h5'
+            writer,result=_attempt(cfg,task,group,seed,path,failure_saved<targets['failure_limit'])
+            bucket['attempts']+=1
+            simulated_frames+=result['simulated_frames']
+            flush()
+            if writer is not None:
+                failure_saved+=result['group']==FAILURE
+                if group=='random' or result['quota_eligible']:
+                    bucket['counted']+=1
+                if executor is None:
+                    writer.finish(result['status'],result)
+                    account(result)
+                else:
+                    pending=executor.submit(writer.finish,result['status'],result),result
+            else:
+                bucket['discarded']+=bool(result.get('discarded'))
+                bucket['invalid']+=result['status'] in ('invalid_workspace','invalid_physics')
+            if progress:
+                progress(f"{task}/{group} attempt={index+1}/{budget} status={result['status']} quota={bucket['counted']}/{targets[group]}")
+    flush()
+    counters[FAILURE]['counted']=failure_saved
+    unmet={group:targets[group]-counters[group]['counted'] for group in GROUPS if counters[group]['counted']<targets[group]}
+    return {'groups':counters,'unmet':unmet,'total_frames':sum(bucket['frames'] for bucket in counters.values()),
+            'simulated_frames':simulated_frames}
+
+
+def _task_worker(job):
+    return _collect_task(*job)
+
+
+def collect_world3d(cfg,progress=print):
+    """运行启用的任务，返回已发布回合的实时累计清单。"""
+    cfg=deepcopy(cfg)
+    settings=cfg['world3d']
+    if cfg['storage']['write_mode']!='episode':
+        raise ValueError('collect-3d 的成功配额需要 storage.write_mode=episode')
+    if cfg['simulation']['physics_hz']%settings['frame_hz']:
+        raise ValueError('simulation.physics_hz 必须为 world3d.frame_hz 的整数倍')
+    cfg['simulation'].update(frame_hz=settings['frame_hz'],end_on_success=True)
+    validate_aloha_assets(project_path(settings['robot_assets']))
+    stamp=datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S%fZ')
+    root=project_path(settings['output'])/f'run_{stamp}_{uuid4().hex[:6]}'
+    root.mkdir(parents=True,exist_ok=False)
+    workers=min(cfg['storage']['episode_workers'],len(settings['tasks']))
+    reports={}
+    if workers>1:
+        jobs=((cfg,task,root) for task in settings['tasks'])
+        for index,result in episode_map(_task_worker,jobs,workers):
+            task=settings['tasks'][index]
+            reports[task]=result
+            if progress:
+                progress(f"{task} published_frames={result['total_frames']}")
+    elif cfg['storage']['overlap_episodes']:
+        with ThreadPoolExecutor(max_workers=1,thread_name_prefix='world3d-save') as executor:
+            for task in settings['tasks']:
+                reports[task]=_collect_task(cfg,task,root,progress,executor)
+    else:
+        for task in settings['tasks']:
+            reports[task]=_collect_task(cfg,task,root,progress)
+    reports={task:reports[task] for task in settings['tasks']}
+    report={'output':str(root),'completed':not any(report['unmet'] for report in reports.values()),
+            'total_frames':sum(result['total_frames'] for result in reports.values()),
+            'simulated_frames':sum(result['simulated_frames'] for result in reports.values()),
+            'tasks':reports}
+    temp=root/'summary.json.partial'
+    temp.write_text(json.dumps(report,ensure_ascii=False,indent=2),encoding='utf-8')
+    temp.replace(root/'summary.json')
+    return report

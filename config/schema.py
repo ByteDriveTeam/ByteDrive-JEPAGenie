@@ -196,9 +196,93 @@ def validate_config(cfg: dict, *, include_learning=True) -> None:
                 for color in stops
             ):
                 raise ValueError('export.depth_display.color_stops: 至少需要两个 0..255 RGB 色点')
+    if 'world3d' in cfg:
+        _validate_world3d(cfg['world3d'],positive)
     if include_learning:
         from .checks import validate_learning_config
         validate_learning_config(cfg)
+
+
+def _validate_world3d(settings,positive):
+    tasks=settings['tasks']
+    if not isinstance(tasks,list) or not tasks or any(name not in settings['limits'] for name in tasks) or len(set(tasks))!=len(tasks):
+        raise ValueError('world3d.tasks 必须为六种已知任务的非空无重复列表')
+    for key in ('output','robot_assets'):
+        if not isinstance(settings[key],str) or not settings[key].strip():
+            raise ValueError(f'world3d.{key} 必须为非空路径')
+    for key in ('frame_hz','success_hold_s','phase_timeout_s','max_speed_m_s',
+                'max_rotation_rad_s','ik_damping','workspace_margin_m','point_spacing_m',
+                'max_points','light_intensity','light_fill'):
+        positive(settings[key],f'world3d.{key}')
+    if any(type(settings[key]) is not int for key in ('frame_hz','max_points')):
+        raise ValueError('world3d.frame_hz 与 max_points 必须为整数')
+    servo=settings['servo']
+    if not isinstance(servo['position_gains'],list) or len(servo['position_gains'])!=6:
+        raise ValueError('world3d.servo.position_gains 必须对应六个关节')
+    for value in servo['position_gains']:
+        positive(value,'world3d.servo.position_gains')
+    for key,value in servo.items():
+        if key!='position_gains':
+            positive(value,f'world3d.servo.{key}')
+    if not .002<=servo['jaw_closed_m']<servo['jaw_open_m']<=.037:
+        raise ValueError('world3d.servo 开度必须与 ALOHA 执行器范围一致')
+    for key in ('random_hold_s','fault_random_hold_s'):
+        values=settings[key]
+        if not isinstance(values,list) or len(values)!=2:
+            raise ValueError(f'world3d.{key} 必须为两项区间')
+        for value in values:
+            positive(value,f'world3d.{key}')
+        if values[0]>values[1]:
+            raise ValueError(f'world3d.{key} 范围无效')
+    probability=settings['random_grasp_probability']
+    if type(probability) not in (int,float) or not 0<=probability<=1:
+        raise ValueError('world3d.random_grasp_probability 必须在 [0,1]')
+    frames=settings['random_preference_frames']
+    if type(frames) is not int or frames<1:
+        raise ValueError('world3d.random_preference_frames 必须为正整数')
+    ratio=settings['random_probability_ratio']
+    if type(ratio) not in (int,float) or not 1<ratio<=1.30:
+        raise ValueError('world3d.random_probability_ratio 必须在 (1, 1.30]')
+    positive(settings['random_action_offset_m'],'world3d.random_action_offset_m')
+    positive(settings['random_boundary_margin_m'],'world3d.random_boundary_margin_m')
+    quota_keys={'expert','expert_mixed','random','retries','failure_limit'}
+
+    def quotas(values,path):
+        if not isinstance(values,dict) or set(values)-quota_keys or any(type(value) is not int or value<0 for value in values.values()):
+            raise ValueError(f'{path} 必须为已知组别和非负整数')
+
+    quotas(settings['quotas'],'world3d.quotas')
+    if set(settings['quotas'])!=quota_keys:
+        raise ValueError('world3d.quotas 缺少字段')
+
+    def vector(value,path):
+        if not isinstance(value,list) or len(value)!=3 or any(type(x) not in (int,float) or not math.isfinite(x) for x in value):
+            raise ValueError(f'{path} 必须是有限三维向量')
+
+    vector(settings['random_span_m'],'world3d.random_span_m')
+    for value in settings['random_span_m']:
+        positive(value,'world3d.random_span_m')
+    for task,limit in settings['limits'].items():
+        path=f'world3d.limits.{task}'
+        positive(limit['duration_s'],path+'.duration_s')
+        vector(limit['lower'],path+'.lower')
+        vector(limit['upper'],path+'.upper')
+        if any(upper-lower<=2*settings['workspace_margin_m'] for lower,upper in zip(limit['lower'],limit['upper'])):
+            raise ValueError(f'{path} 工作区小于控制边界余量')
+        quotas(limit['quotas'],path+'.quotas')
+    for name,camera in settings['cameras'].items():
+        path=f'world3d.cameras.{name}'
+        if not name or '/' in name or name in ('point_cloud','robot') or camera['mount'] not in ('world','left','right'):
+            raise ValueError(f'{path} 名称或 mount 无效')
+        for key in ('position','lookat','up'):
+            vector(camera[key],path+'.'+key)
+        for key in ('fovy','near','far','height','width','every'):
+            positive(camera[key],path+'.'+key)
+        if not (camera['fovy']<180 and camera['near']<camera['far']) or any(type(camera[key]) is not int for key in ('height','width','every')):
+            raise ValueError(f'{path} 视场、裁剪或尺寸无效')
+        names=camera['modalities']
+        if not isinstance(names,list) or any(value not in ('rgb','depth','seg_semantic','seg_instance') for value in names) or len(set(names))!=len(names):
+            raise ValueError(f'{path}.modalities 包含重复或未知项')
 
 
 def _validate_clutter(clutter, scene, interval):

@@ -52,6 +52,40 @@ class FrameResolver:
         self.flow_pair=None
         self._geometry_frames=OrderedDict()
         self._lazy=False
+        self.world3d=reader.file.attrs.get('pipeline')=='world3d'
+        self._world3d_names=None
+
+    def _recorded_world3d(self,index,names,lazy):
+        """转存已采样点云、连续动作及各相机的异步观测。"""
+        frame=self.reader.frame(index,lazy=True)
+        self._last_frame=frame
+        self.calibration=frame['calibration']
+        self.flow_pair=None
+        available=self.reader.archive.array_names(frame['source_index'])
+        suffixes={'rgb':{'rgb'},'depth':{'depth','depth_valid'},
+                  'seg':{'seg_class','seg_instance'},'seg_semantic':{'seg_class'},
+                  'seg_instance':{'seg_instance'}}
+
+        def matches(path,name):
+            return (path==name or path.startswith(name+'/')
+                    or path.rsplit('/',1)[-1] in suffixes.get(name,()))
+
+        if names is not None:
+            if self._world3d_names is None:
+                self._world3d_names=self.reader.archive.array_names(self.reader.source_indices[0])
+            unsupported=[name for name in names if not any(matches(path,name) for path in self._world3d_names)]
+            if unsupported:
+                self._world3d_names=self.reader.modality_names()
+                unsupported=[name for name in unsupported if not any(matches(path,name) for path in self._world3d_names)]
+            if unsupported:
+                raise ValueError(f'3D 回合没有记录这些模态: {unsupported}')
+            available=[path for path in available if any(matches(path,name) for name in names)]
+        values=DeferredValues() if lazy else {}
+        for path in available:
+            value=self.reader.modality(index,path,lazy=lazy)
+            if value is not None:
+                values[path]=value
+        return values,dict.fromkeys(values,'recorded'),frame['diagnostics']
 
     def _ensure_runtime(self):
         """只有缺失模态或显式访问仿真资源时才创建模型、网格与工作区。"""
@@ -97,6 +131,9 @@ class FrameResolver:
 
     def resolve(self,index,names=None,*,prepare_baselines=False,lazy=False):
         """返回数组、逐数组来源、力诊断；names 默认请求全部相机和力模态。"""
+        if self.world3d:
+            self._lazy=lazy
+            return self._recorded_world3d(index,names,lazy)
         wanted=set(['rgb','depth','flow','seg','cube_force','table_force'] if names is None else names)
         if 'seg' in wanted:
             wanted.remove('seg')
@@ -302,7 +339,8 @@ def reconstruct(path,output=None,cfg=None,names=None,indices=None):
                 if copy_packets and set(sources.values()) <= {'recorded'}:
                     out.write_encoded(frame.get('source_index',frame['index']),reader.archive,arrays,metadata)
                 else:
-                    baselines=resolver.depth_baselines(index,numeric['baseline_classes']) if out.needs_baselines(arrays) else None
+                    baselines=(resolver.depth_baselines(index,numeric['baseline_classes'])
+                               if not resolver.world3d and out.needs_baselines(arrays) else None)
                     names_physics=('state','qacc','qacc_warmstart','bodies','contacts')
                     physics=frame.subset(names_physics) if isinstance(frame,DeferredValues) else {name:frame[name] for name in names_physics}
                     out.write(frame.get('source_index',frame['index']),arrays,physics,metadata,baselines)

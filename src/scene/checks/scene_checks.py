@@ -37,3 +37,11 @@ def validate_scene(spec,model,cfg):
             raise ValueError(f'{surface.name}: 中心必须为有限三维向量')
     if model.opt.integrator != mujoco.mjtIntegrator.mjINT_IMPLICITFAST:
         raise ValueError('当前帧物理语义要求 implicitfast 积分器')
+
+
+def validate_aloha_assets(root):
+    """采集前确认外部机器人模型、执行器及许可证存在。"""
+    for name in ('aloha.xml','joint_position_actuators.xml','LICENSE'):
+        path=root/name
+        if not path.is_file():
+            raise FileNotFoundError(f'缺少 ALOHA 2 资产 {path}，参阅 README 的安装命令')

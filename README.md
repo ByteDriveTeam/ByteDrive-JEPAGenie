@@ -2,6 +2,32 @@
 
 基于 MuJoCo 4.0 的桌面多模态世界模型系统，内置 Push T 采集、逐帧重建、离线导出和块级因果潜变量模型。训练采用Full/Low骨干、BlockAttnRes、AdaFuse、只读内容CLS、寄存器、MeanFlow及全局VISReg；桌面/物块力独立编码并离线标准化。
 
+## 双臂 3D 任务采集
+
+`collect-3d` 使用 ALOHA 2 采集论文附录 C 的装配、叠布、推 T、关盒盖、穿绳和插笔任务。工作区点云直接从 MuJoCo 几何采样。原有 `collect` 仍可用于 Push T 数据采集。
+
+```powershell
+git clone --filter=blob:none --sparse https://github.com/google-deepmind/mujoco_menagerie.git output/3dws-menagerie
+git -C output/3dws-menagerie checkout eea4c7431b63da8278b0ff31638e0b0e941cec0e
+git -C output/3dws-menagerie sparse-checkout set aloha
+.\.venv\Scripts\python.exe -B -m src.cli collect-3d --tasks assembly,cloth --workers 2
+```
+
+可将已有的 ALOHA 2 模型目录配置为 `world3d.robot_assets`。采集参数位于 `config/default.yaml` 的 `world3d` 节，通过 `--config` 覆盖。例如只采指定任务的随机回合，并独立设置两台相机。
+
+```yaml
+world3d:
+  tasks: [cloth]
+  quotas: {expert: 0, expert_mixed: 0, random: 3}
+  limits:
+    cloth: {duration_s: 4.0, quotas: {random: 5}}
+  cameras:
+    overhead: {width: 320, height: 240, near: 0.015, far: 2.0, every: 2}
+    wrist_left: {width: 160, height: 120, every: 5, modalities: [rgb, depth]}
+```
+
+相机可新增名称，并可指定 `mount: world/left/right`、位置、朝向和模态。`modalities: []` 关闭该相机的图像；点云独立采样。运行结果及保存的总帧数写入本次运行目录中的 `summary.json`。可用 `src.cli inspect` 查看回合，也可用 `src.cli reconstruct <episode.h5> --modalities point_cloud,robot` 另存紧凑数组。数据格式详见[架构与数据契约](Doc/架构与数据契约.md)。
+
 模型、数据契约、依赖安装、离线统计、训练/续训及采样命令见 [模型与训练](Doc/模型与训练.md)。当前v3采用Patch内轻量卷积、动作AdaLN、时间RoPE和只读条件K/V，去噪时间按官方MeanFlow角频率及独立双MLP编码，损失含停止梯度自适应权重与稳定性监控；默认输入约2.44M、全模型约31.37M。旧v1/v2模型检查点需重新训练，采集数据及标准化/投影可复用。训练依赖为可选的 `.[train]`，采集不要求安装PyTorch。现有采集HDF5格式与原始模态精度保持不变。
 
 默认模型训练窗口为2秒、步长1秒，按0–2、1–3、2–4秒切分；30 Hz下每窗60帧/20个三帧块。先丢弃源回合末端标注不全的块，不足2秒的尾窗也丢弃。训练/验证先按源回合隔离，采集仍可录20秒，切窗在加载时完成。旧标准化可复用；更改窗口或步长时使用新的训练输出目录，不直接精确续训。

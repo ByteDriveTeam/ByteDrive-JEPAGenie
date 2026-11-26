@@ -81,6 +81,7 @@ class EpisodeWriter:
         self.entity_count=len(spec.entities)
         self.count=0
         self.closed=False
+        self._needs_bundle=bundle_id is None
         self._metadata={}
         effective=load_export_config(cfg)
         settings=effective['storage']['numeric_export']
@@ -90,7 +91,11 @@ class EpisodeWriter:
                         status='recording',acceleration_semantics='isolated_forward_at_state_time',
                         cartesian_acceleration='world_inertial_kinematic_gravity_offset_removed',
                         body_columns='com_xyz,quat_wxyz,linear_velocity_xyz,angular_velocity_xyz,linear_acceleration_xyz,angular_acceleration_xyz')
-        bundle=(self.path.parent/'assets'/(bundle_id+'.zip')).read_bytes()
+        bundle=(self.path.parent/'assets'/(bundle_id+'.zip')).read_bytes() if bundle_id else None
+        if bundle_id is None and cfg['storage'].get('write_mode','episode') != 'episode':
+            raise ValueError('延迟绑定资产需要整回合内存模式')
+        if bundle_id is None:
+            attributes.pop('bundle_id')
         self.archive=ArrayArchiveWriter(self.path,settings,spec.description(),attributes,bundle,
                                        cfg['storage'].get('write_mode','episode'),cfg['storage']['flush_every'],
                                        effective['storage']['encoding_workers'])
@@ -102,6 +107,21 @@ class EpisodeWriter:
     def set_attributes(self,**values):
         """注册公共回合头，兼容缓冲和流式写入。"""
         self.archive.set_attributes(**values)
+
+    def attach_bundle(self, spec, model):
+        """为确定要保存的内存回合绑定场景资产。"""
+        if not self._needs_bundle or self.closed:
+            raise RuntimeError('仅可为开放的延迟资产回合绑定一次资产')
+        key=save_bundle(self.path.parent,spec,model)
+        self.archive.asset_bundle=(self.path.parent/'assets'/(key+'.zip')).read_bytes()
+        self.set_attributes(bundle_id=key)
+        self._needs_bundle=False
+
+    def discard(self):
+        """释放未发布回合，不生成档案或 partial。"""
+        self.archive.discard()
+        self._metadata.clear()
+        self.closed=True
 
     def append(self,frame,modalities,patch,diagnostics,calibration,event,baselines=None):
         """提交精确状态与模态，使用统一紧凑回合格式。"""
@@ -126,6 +146,8 @@ class EpisodeWriter:
         """结束回合并统一编码、压缩、原子发布。"""
         if self.closed:
             raise RuntimeError('回合已经关闭')
+        if self._needs_bundle:
+            raise RuntimeError('发布前必须绑定场景资产')
         self.set_attributes(status=status,metrics=_json(metrics or {}))
         try:
             self.archive.__exit__(None,None,None)

@@ -331,6 +331,19 @@ class ArrayArchiveWriter:
     def __enter__(self):
         return self
 
+    def discard(self):
+        """释放尚未写盘的回合缓冲。"""
+        if self.closed or self.file is not None:
+            raise RuntimeError('仅支持丢弃尚未打开 HDF5 的回合')
+        self._pending.clear()
+        self._pending_positions.clear()
+        self._raw_baselines.clear()
+        self._encoded_baselines.clear()
+        self._copied_baselines.clear()
+        self._indices.clear()
+        self.asset_bundle=None
+        self.closed=True
+
     def __exit__(self,kind,value,trace):
         started=time.perf_counter()
         try:

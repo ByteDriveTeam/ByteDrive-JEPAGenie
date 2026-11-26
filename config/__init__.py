@@ -29,10 +29,13 @@ def _merge(base, override, prefix=''):
     for key, value in override.items():
         if key not in base:
             # 相机名称是用户定义的键；相机字段仍按模板验证。
-            if prefix == 'cameras.':
+            if prefix in ('cameras.', 'world3d.cameras.'):
                 template = deepcopy(next(iter(base.values())))
                 _merge(template, value, prefix + key + '.')
                 base[key] = template
+                continue
+            if prefix.startswith('world3d.limits.') and prefix.endswith('.quotas.'):
+                base[key] = value
                 continue
             raise ValueError(f'未知配置字段: {prefix}{key}')
         if isinstance(base[key], dict) and isinstance(value, dict):
@@ -82,6 +85,9 @@ def load_export_config(recorded, overrides=None):
     """
     result = deepcopy(recorded)
     current = load_config()
+    if 'world3d' in result:
+        for key,value in current['world3d'].items():
+            result['world3d'].setdefault(key,deepcopy(value))
     result['export'] = current['export']
     result['scene'].setdefault('hide_target',target_is_hidden(recorded))
     # 历史采集使用物理预测；新增默认反馈不应改写其策略身份。

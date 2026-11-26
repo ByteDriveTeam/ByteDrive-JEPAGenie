@@ -31,6 +31,12 @@ def main(argv=None):
     collect_parser.add_argument('--duration',type=float)
     collect_parser.add_argument('--mode',choices=['random','feedback','plugin'])
     collect_parser.add_argument('--metadata-only',action='store_true')
+    world_parser=sub.add_parser('collect-3d',help='采集双臂任务和工作区点云')
+    world_parser.add_argument('--config')
+    world_parser.add_argument('--output')
+    world_parser.add_argument('--seed',type=int)
+    world_parser.add_argument('--workers',type=int,help='并行任务数，覆盖 storage.episode_workers')
+    world_parser.add_argument('--tasks',help='逗号分隔的任务名')
     for command in ('stats', 'train'):
         child = sub.add_parser(command)
         child.add_argument('--config')
@@ -61,7 +67,7 @@ def main(argv=None):
             child.add_argument('--frames',help='逗号分隔的输出帧号')
         if command == 'reconstruct':
             child.add_argument('--config',help='覆盖相机、力图或 scene.hide_target 数据生成参数')
-            child.add_argument('--modalities',help='rgb,depth,flow,seg_semantic,seg_instance,cube_force,table_force；seg 同时选择两种分割')
+            child.add_argument('--modalities',help='旧回合可选相机和力模态；3D 回合另可选 point_cloud、robot 或具体数组路径')
         if command == 'export':
             child.add_argument('--workers',type=int,help='目录批量导出的独立回合进程数')
             child.add_argument('--config',help='覆盖布局、深度显示、相机或 scene.hide_target 的 YAML')
@@ -100,7 +106,25 @@ def main(argv=None):
                                            args.actions.split(','), args.output, args.device,
                                            args.seed, args.samples), ensure_ascii=False, indent=2))
         return
-    if args.command == 'collect':
+    if args.command == 'collect-3d':
+        from src.world3d import collect_world3d
+        overrides={}
+        world={}
+        if args.tasks is not None:
+            world['tasks']=args.tasks.split(',')
+        if args.output is not None:
+            world['output']=args.output
+        if world:
+            overrides['world3d']=world
+        if args.seed is not None:
+            overrides['simulation']={'seed':args.seed}
+        if args.workers is not None:
+            overrides['storage']={'episode_workers':args.workers}
+        report=collect_world3d(load_config(args.config,overrides),progress=lambda line:print(line,file=sys.stderr))
+        print(json.dumps(report,ensure_ascii=False,indent=2))
+        if not report['completed']:
+            raise SystemExit(2)
+    elif args.command == 'collect':
         from src.recording import collect
         overrides={}
         simulation={key:getattr(args,key) for key in ('seed','episodes') if getattr(args,key) is not None}
