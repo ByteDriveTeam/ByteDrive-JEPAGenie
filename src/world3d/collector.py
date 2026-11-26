@@ -77,7 +77,8 @@ def world_cameras(model,settings,description,entities):
     """创建兼容柔体标签和 ALOHA 视觉几何组的相机套件。"""
     task=description['name']
     flex={task:task+'_0'} if task in ('cloth','rope') else {}
-    return CameraSuite(model,settings['cameras'],entities,geom_groups=(0,1,2),flex_entities=flex)
+    return CameraSuite(model,description.get('cameras',settings['cameras']),entities,
+                       geom_groups=(0,1,2),flex_entities=flex,workspace=description['workspace'])
 
 
 def _attempt(cfg,task,attempt_group,seed,path,failure_capacity):
@@ -98,7 +99,7 @@ def _attempt(cfg,task,attempt_group,seed,path,failure_capacity):
         return None,dict(counters,status=counters['invalid_reason'],seed=seed)
     data.time=0
     cloud=SurfaceCloud(model,data,*spec.task['workspace'],settings['point_spacing_m'],settings['max_points'],
-                       environment_lights(settings))
+                       environment_lights(settings),top_only=spec.task['point_cloud']['top_only_geoms'])
     policy=TaskPolicy(control,spec.task,attempt_group,np.random.default_rng(policy_seed),settings)
     writer=EpisodeWriter(path,cfg,None,spec,seed)
     writer.set_attributes(pipeline='world3d',task=task,attempt_group=attempt_group,**_state_attributes(model))

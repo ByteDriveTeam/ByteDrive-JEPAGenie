@@ -1,7 +1,7 @@
 """按需导出数值与视频，复用同设置载荷并跳过无消费者的显示图。
 
 模块: vis/export.py
-依赖: numpy, Pillow, imageio, data, src.reconstruction, config, vis.presentation
+依赖: numpy, Pillow, imageio, data, src.reconstruction, config, vis.presentation, vis.world3d
 读取配置: export、scene.hide_target 及记录中的数据配置
 对外接口: export_episode
 """
@@ -16,14 +16,18 @@ from config import project_path, load_export_config, merge_config, target_is_hid
 from data import EpisodeReader,ArrayArchiveWriter,frame_metadata
 from data.array_archive import DeferredValues
 from src.reconstruction import FrameResolver
-from .presentation import heatmap, labels_image, DepthDisplay, modality_images, compose_preview
+from .presentation import heatmap, labels_image, DepthDisplay, modality_images, compose_preview, compose_world3d_preview
+from .world3d import World3DDisplay
 
 
 def _video_description(name, image, relative, settings):
     entry = {'path': relative, 'width': image.shape[1], 'height': image.shape[0],
              'fps': settings['video_fps'], 'codec': settings['video_codec'],
              'pixel_format': settings['video_pixel_format'], 'overlays': False}
-    if name.startswith('force/'):
+    if name==World3DDisplay.point_view:
+        entry.update(source_arrays=[World3DDisplay.point_position,World3DDisplay.point_color],
+                     representation='workspace_point_cloud')
+    elif name.startswith('force/'):
         component = name.rsplit('/',1)[1]
         entry.update(source_array=name.rsplit('/',1)[0], channel={'fn':0,'fu':1,'fv':2}[name.rsplit('/',1)[1]],
                      representation='force_colormap', units='N/cell',
@@ -52,22 +56,29 @@ def export_episode(path,output=None,indices=None,video=None,save_arrays=True,der
     默认用几何光流替换实例显示，保留实例数值；显式 modalities 精确选择。
     """
     with EpisodeReader(path) as reader:
+        world3d=reader.file.attrs.get('pipeline')=='world3d'
+        explicit_fps='video_fps' in (cfg or {}).get('export',{})
         cfg = load_export_config(reader.cfg, cfg)
         if video_mode is not None:
             cfg = merge_config(cfg, {'export': {'video_mode': video_mode}})
         if instance_view is not None:
             cfg = merge_config(cfg, {'export': {'instance_view': instance_view}})
         settings = cfg['export']
+        if world3d and not explicit_fps:
+            settings['video_fps']=reader.cfg['simulation']['frame_hz']
+        cameras=(reader.description['task'].get('cameras',cfg['world3d']['cameras'])
+                 if world3d else cfg['cameras'])
         numeric = cfg['storage']['numeric_export'].copy()
         if array_format is not None:
             if array_format not in ('compact','npy','both'):
                 raise ValueError('array_format 必须为 compact/npy/both')
             numeric['format']=array_format
         explicit_modalities = modalities is not None
-        requested = set(modalities) if explicit_modalities else {'rgb','depth','seg_semantic','seg_instance','cube_force','table_force'}
-        if not explicit_modalities and settings['instance_view'] in ('flow','both'):
+        requested=(set(modalities) if explicit_modalities else None if world3d else
+                   {'rgb','depth','seg_semantic','seg_instance','cube_force','table_force'})
+        if not world3d and not explicit_modalities and settings['instance_view'] in ('flow','both'):
             requested.add('flow')
-        include_flow = 'flow' in requested
+        include_flow = requested is not None and 'flow' in requested
         enabled_video = settings['video'] if video is None else video
         needs_images=enabled_video or (save_arrays and numeric['format'] in ('npy','both'))
         mode = settings['video_mode']
@@ -101,7 +112,9 @@ def export_episode(path,output=None,indices=None,video=None,save_arrays=True,der
                                                     for i in {0,*(entity['class_id'] for entity in reader.description['entities'].values())}},
                                     'instance_rgb':{str(i):labels_image(np.array([[i]],np.int32))[0,0].tolist()
                                                     for i in {0,*(entity['id'] for entity in reader.description['entities'].values())}}},
-                  'camera_config': cfg['cameras'], 'hide_target':target_is_hidden(cfg), 'completed': False}
+                  'camera_config': cameras, 'hide_target':target_is_hidden(cfg), 'completed': False}
+        if world3d:
+            manifest.update(pipeline='world3d',workspace=reader.description['task']['workspace'])
         manifest['numeric_export']={**numeric,'path':'arrays.h5' if save_arrays and numeric['format'] in ('compact','both') else None}
 
         def append_video(name, image, relative):
@@ -118,9 +131,17 @@ def export_episode(path,output=None,indices=None,video=None,save_arrays=True,der
                 if name == 'combined':
                     manifest['videos'][name].update(representation='combined_preview', overlays=True)
                     manifest['videos'][name].pop('source_array')
+                elif name==World3DDisplay.point_view and not world_display.has_colors:
+                    manifest['videos'][name]['source_arrays']=[World3DDisplay.point_position]
             writers[name].append_data(image)
 
         with FrameResolver(reader,cfg,derived_paths=derived_paths) as resolver,ExitStack() as numeric_stack:
+            world_display=None
+            if world3d and needs_images:
+                names=resolver.world3d_modality_names(requested)
+                world_display=World3DDisplay(reader,names,cameras,settings['point_cloud_view_size'],depth_display)
+                if enabled_video and not (world_display.has_points or world_display.camera_paths):
+                    raise ValueError('没有可显示的 3D 点云或相机模态')
             context=reader.archive_context(cfg)
             archive=numeric_stack.enter_context(ArrayArchiveWriter(root/'arrays.h5',numeric,**context,
                 encoding_workers=cfg['storage'].get('encoding_workers'))) if save_arrays and numeric['format'] in ('compact','both') else None
@@ -129,7 +150,7 @@ def export_episode(path,output=None,indices=None,video=None,save_arrays=True,der
             try:
                 for index in selected:
                     arrays,sources,diagnostics=resolver.resolve(index,requested,
-                        prepare_baselines=archive is not None and not copy_packets,lazy=True)
+                        prepare_baselines=archive is not None and not copy_packets and not world3d,lazy=True)
                     frame=resolver.last_frame
                     calibration = getattr(resolver,'calibration',{})
                     flow_pair = resolver.flow_pair if include_flow else None
@@ -150,8 +171,9 @@ def export_episode(path,output=None,indices=None,video=None,save_arrays=True,der
                                         depth_display.prepare_range(camera)
                                     else:
                                         depth_display.prepare_range(camera,arrays[name],arrays.get(camera+'/depth_valid'))
-                    if not explicit_modalities and settings['instance_view'] == 'flow':
+                    if not world3d and not explicit_modalities and settings['instance_view'] == 'flow':
                         images = {name:image for name,image in images.items() if not name.endswith('/seg_instance')}
+                    shown,samples=world_display.frame(index,arrays,images) if world_display else (images,{})
                     directory=root/f'{index:08d}'
                     if save_arrays:
                         pair={key:value for key,value in flow_pair.items() if key != 'calibration'} if flow_pair else None
@@ -164,7 +186,8 @@ def export_episode(path,output=None,indices=None,video=None,save_arrays=True,der
                             if copy_packets and set(sources.values()) <= {'recorded'}:
                                 archive.write_encoded(frame.get('source_index',index),reader.archive,arrays,{**metadata,'patch':cumulative})
                             else:
-                                baselines=resolver.depth_baselines(index,numeric['baseline_classes']) if archive.needs_baselines(arrays) else None
+                                baselines=(resolver.depth_baselines(index,numeric['baseline_classes'])
+                                           if not world3d and archive.needs_baselines(arrays) else None)
                                 archive.write(frame.get('source_index',index),arrays,physics,{**metadata,'patch':cumulative},baselines)
                         if numeric['format'] in ('npy','both'):
                             directory.mkdir(exist_ok=False)
@@ -177,15 +200,20 @@ def export_episode(path,output=None,indices=None,video=None,save_arrays=True,der
                                 display_name = name.rsplit('/',1)[0]+'/seg_semantic' if name.endswith('/seg_class') else name+'/fn' if name.startswith('force/') else name
                                 if display_name in images:
                                     Image.fromarray(images[display_name]).save(directory/(stem+'.png'))
+                            if World3DDisplay.point_view in shown:
+                                Image.fromarray(shown[World3DDisplay.point_view]).save(directory/'point_cloud.png')
                     if enabled_video and mode in ('combined', 'both'):
-                        canvas = compose_preview(images, cfg, frame, reader.description['surfaces'])
+                        canvas=(compose_world3d_preview(shown,samples,cfg,frame) if world_display else
+                                compose_preview(images,cfg,frame,reader.description['surfaces']))
                         if index in (selected[0],selected[len(selected)//2],selected[-1]):
                             canvas.save(root/f'preview_{index:08d}.png')
                         append_video('combined', np.asarray(canvas), 'preview.mp4')
                     if enabled_video and mode in ('separate', 'both'):
-                        for name, image in images.items():
+                        for name, image in shown.items():
                             append_video(name, image, 'videos/'+name+'.mp4')
                     entry = {'index':index,'time':float(frame['time']),'sources':sources}
+                    if samples:
+                        entry['camera_samples']=samples
                     if flow_pair is not None:
                         entry['flow_pair'] = {key:value for key,value in flow_pair.items() if key != 'calibration'}
                     manifest['frames'].append(entry)

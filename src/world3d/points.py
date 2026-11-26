@@ -43,6 +43,13 @@ def _faces(triangles, spacing, rng):
     return ids,np.column_stack((1-uv.sum(axis=1),uv))
 
 
+def _box_top(size,spacing):
+    x,y=np.meshgrid((2*_grid(2*size[0],spacing)-1)*size[0],
+                    (2*_grid(2*size[1],spacing)-1)*size[1])
+    points=np.column_stack((x.ravel(),y.ravel(),np.full(x.size,size[2])))
+    return points,np.broadcast_to([0.,0.,1.],points.shape)
+
+
 def _local_points(model,gid,spacing,rng):
     kind=model.geom_type[gid]
     size=model.geom_size[gid]
@@ -117,7 +124,7 @@ def _local_normals(model,gid,points):
 class SurfaceCloud:
     """缓存刚体局部点及柔体拓扑，输出对齐的米制位置和表面颜色。"""
 
-    def __init__(self,model,data,lower,upper,spacing,max_points,lighting=None):
+    def __init__(self,model,data,lower,upper,spacing,max_points,lighting=None,*,top_only=()):
         self.model=model
         self.lower=np.asarray(lower,np.float64)
         self.upper=np.asarray(upper,np.float64)
@@ -127,16 +134,20 @@ class SurfaceCloud:
         extents=np.ceil((self.upper-self.lower)/self.spacing).astype(np.int64)+1
         self.voxel_strides=np.array((extents[1]*extents[2],extents[2],1),np.int64)
         rng=np.random.default_rng(0)
-        self.static=[]
+        static=[]
         self.dynamic=[]
         self.flex=[]
+        top_ids={model.geom(name).id for name in top_only}
+        if any(model.geom_type[gid]!=mujoco.mjtGeom.mjGEOM_BOX for gid in top_ids):
+            raise ValueError('仅矩形箱体几何支持单独采样上表面')
         for gid in np.flatnonzero((model.geom_group<=2)&(model.geom_rgba[:,3]>0)):
             color=(model.mat_rgba[model.geom_matid[gid]] if model.geom_matid[gid]>=0 else model.geom_rgba[gid])[:3]
-            shape=_local_points(model,gid,spacing,rng)
+            shape=(_box_top(model.geom_size[gid],spacing) if gid in top_ids
+                   else _local_points(model,gid,spacing,rng))
             points,normals=shape if isinstance(shape,tuple) else (shape,_local_normals(model,gid,shape))
             body=model.geom_bodyid[gid]
             if model.body_weldid[body]==0:
-                self.static.append(self._rigid(data,gid,points,normals,color))
+                static.append(self._rigid(data,gid,points,normals,color))
             else:
                 self.dynamic.append((gid,points,normals,color,float(np.linalg.norm(points,axis=1).max(initial=0))))
         for fid,dim in enumerate(model.flex_dim):
@@ -157,6 +168,8 @@ class SurfaceCloud:
                 self.flex.append((dim,rows,rings,color))
             else:
                 raise ValueError(f'点云不支持 flex dim={dim}')
+        self.static_points,self.static_colors=self._join(static)
+        self.static_voxels=self._voxel_keys(self.static_points)
 
     def _rigid(self,data,gid,points,normals,color):
         rotation=data.geom_xmat[gid].reshape(3,3).T
@@ -175,6 +188,16 @@ class SurfaceCloud:
             shading=fill+diffuse@intensity
             colors=color[None,:]*shading[:,None]
         return points,np.rint(np.clip(colors,0,1)*255).astype(np.uint8)
+
+    @staticmethod
+    def _join(chunks):
+        if not chunks:
+            return np.empty((0,3),np.float32),np.empty((0,3),np.uint8)
+        return np.concatenate([part[0] for part in chunks]),np.concatenate([part[1] for part in chunks])
+
+    def _voxel_keys(self,points):
+        voxel=np.floor((points-self.lower)/self.spacing).astype(np.int64)
+        return voxel@self.voxel_strides
 
     def sample(self,data):
         """使用同一时刻的刚体和柔体几何，优先保留动态表面。"""
@@ -204,14 +227,13 @@ class SurfaceCloud:
                 points=np.concatenate(segments) if segments else np.empty((0,3))
                 normals=np.concatenate(normals_by_segment) if segments else np.empty((0,3))
             chunks.append(self._crop(points,normals,color,two_sided=dim==2))
-        chunks.extend(self.static)
-        if not chunks:
-            return np.empty((0,3),np.float32),np.empty((0,3),np.uint8)
-        points=np.concatenate([part[0] for part in chunks])
-        colors=np.concatenate([part[1] for part in chunks])
-        voxel=np.floor((points-self.lower)/self.spacing).astype(np.int64)
-        _,indices=np.unique(voxel@self.voxel_strides,return_index=True)
+        points,colors=self._join(chunks)
+        keys=np.concatenate((self._voxel_keys(points),self.static_voxels))
+        _,indices=np.unique(keys,return_index=True)
         indices=np.sort(indices)
         if len(indices)>self.max_points:
             indices=indices[np.linspace(0,len(indices)-1,self.max_points,dtype=np.intp)]
-        return points[indices],colors[indices]
+        dynamic=indices[indices<len(points)]
+        static=indices[len(dynamic):]-len(points)
+        return (np.concatenate((points[dynamic],self.static_points[static])),
+                np.concatenate((colors[dynamic],self.static_colors[static])))

@@ -28,6 +28,16 @@ world3d:
 
 相机可新增名称，并可指定 `mount: world/left/right`、位置、朝向和模态。`modalities: []` 关闭该相机的图像；点云独立采样。运行结果及保存的总帧数写入本次运行目录中的 `summary.json`。可用 `src.cli inspect` 查看回合，也可用 `src.cli reconstruct <episode.h5> --modalities point_cloud,robot` 另存紧凑数组。数据格式详见[架构与数据契约](Doc/架构与数据契约.md)。
 
+固定相机默认围绕点云工作区自动取景。`fit_workspace: false` 可使用手动设置的 `lookat` 与 `fovy`。`clip_workspace` 控制可见表面是否裁到同一个任务框，固定和腕部相机均可单独设置。
+
+点云默认以 `world3d.point_spacing_m: 0.0025` 采样，每帧最多保存 `world3d.max_points: 24576` 个 XYZ/RGB 点。桌板仅采样上表面。相机 RGB 使用 OpenGL 渲染，可通过 `world3d.light_intensity` 和 `world3d.light_fill` 调节场景补光。
+
+```powershell
+.\.venv\Scripts\python.exe -B -m src.cli export <episode.h5> --output output/world3d-preview --preview-only
+```
+
+3D 回合的组合视频包含固定视点的彩色点云、已采集的相机模态和帧时间。低频相机沿用最近曝光，并标明源帧号。使用 `--modalities point_cloud` 可单独查看点云，使用 `--video-mode both` 可另存各视图视频。独立点云视图默认是 512×512，由 `export.point_cloud_view_size` 设置。
+
 模型、数据契约、依赖安装、离线统计、训练/续训及采样命令见 [模型与训练](Doc/模型与训练.md)。当前v3采用Patch内轻量卷积、动作AdaLN、时间RoPE和只读条件K/V，去噪时间按官方MeanFlow角频率及独立双MLP编码，损失含停止梯度自适应权重与稳定性监控；默认输入约2.44M、全模型约31.37M。旧v1/v2模型检查点需重新训练，采集数据及标准化/投影可复用。训练依赖为可选的 `.[train]`，采集不要求安装PyTorch。现有采集HDF5格式与原始模态精度保持不变。
 
 默认模型训练窗口为2秒、步长1秒，按0–2、1–3、2–4秒切分；30 Hz下每窗60帧/20个三帧块。先丢弃源回合末端标注不全的块，不足2秒的尾窗也丢弃。训练/验证先按源回合隔离，采集仍可录20秒，切窗在加载时完成。旧标准化可复用；更改窗口或步长时使用新的训练输出目录，不直接精确续训。

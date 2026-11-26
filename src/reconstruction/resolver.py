@@ -23,6 +23,10 @@ from src.scene import SurfaceSpec
 from src.sensors import CameraSuite,ForceEstimator
 from .cache import DerivedCache, source_identity, matches_source
 
+_WORLD3D_ALIASES={'rgb':('rgb',),'depth':('depth','depth_valid'),
+                  'seg':('seg_class','seg_instance'),'seg_semantic':('seg_class',),
+                  'seg_instance':('seg_instance',)}
+
 
 class FrameResolver:
     """请求参数不变则优先读原值；相机/力参数变化生成新派生结果。"""
@@ -55,6 +59,28 @@ class FrameResolver:
         self.world3d=reader.file.attrs.get('pipeline')=='world3d'
         self._world3d_names=None
 
+    @staticmethod
+    def _matches_world3d(path,name):
+        return path==name or path.startswith(name+'/') or path.rsplit('/',1)[-1] in _WORLD3D_ALIASES.get(name,())
+
+    def world3d_modality_names(self,names=None):
+        """列出 3D 回合可显示的记录路径，兼容从非曝光帧开头的派生子集。"""
+        if self._world3d_names is None:
+            indices=self.reader.source_indices
+            sparse=indices[0]!=0 or indices[-1]!=self.reader.length-1
+            self._world3d_names=(self.reader.modality_names() if sparse or 'source_bundle' in self.reader.file.attrs
+                                 else self.reader.archive.array_names(indices[0]))
+        available=self._world3d_names
+        if names is None:
+            return available
+        unsupported=[name for name in names if not any(self._matches_world3d(path,name) for path in available)]
+        if unsupported:
+            available=self._world3d_names=self.reader.modality_names()
+            unsupported=[name for name in unsupported if not any(self._matches_world3d(path,name) for path in available)]
+        if unsupported:
+            raise ValueError(f'3D 回合没有记录这些模态: {unsupported}')
+        return [path for path in available if any(self._matches_world3d(path,name) for name in names)]
+
     def _recorded_world3d(self,index,names,lazy):
         """转存已采样点云、连续动作及各相机的异步观测。"""
         frame=self.reader.frame(index,lazy=True)
@@ -62,24 +88,9 @@ class FrameResolver:
         self.calibration=frame['calibration']
         self.flow_pair=None
         available=self.reader.archive.array_names(frame['source_index'])
-        suffixes={'rgb':{'rgb'},'depth':{'depth','depth_valid'},
-                  'seg':{'seg_class','seg_instance'},'seg_semantic':{'seg_class'},
-                  'seg_instance':{'seg_instance'}}
-
-        def matches(path,name):
-            return (path==name or path.startswith(name+'/')
-                    or path.rsplit('/',1)[-1] in suffixes.get(name,()))
-
         if names is not None:
-            if self._world3d_names is None:
-                self._world3d_names=self.reader.archive.array_names(self.reader.source_indices[0])
-            unsupported=[name for name in names if not any(matches(path,name) for path in self._world3d_names)]
-            if unsupported:
-                self._world3d_names=self.reader.modality_names()
-                unsupported=[name for name in unsupported if not any(matches(path,name) for path in self._world3d_names)]
-            if unsupported:
-                raise ValueError(f'3D 回合没有记录这些模态: {unsupported}')
-            available=[path for path in available if any(matches(path,name) for name in names)]
+            selected=set(self.world3d_modality_names(names))
+            available=[path for path in available if path in selected]
         values=DeferredValues() if lazy else {}
         for path in available:
             value=self.reader.modality(index,path,lazy=lazy)

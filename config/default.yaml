@@ -164,6 +164,7 @@ export:
   video_quality: 8
   video_pixel_format: yuv444p
   video_threads: 1
+  point_cloud_view_size: 512  # 独立点云预览边长，组合布局仍使用 main_width
   layout:
     main_width: 256
     caption_height: 20
@@ -216,25 +217,26 @@ world3d:
   random_boundary_margin_m: 0.035
   fault_random_hold_s: [0.25, 0.50]
   random_grasp_probability: 0.45
-  point_spacing_m: 0.004
-  max_points: 8192
-  light_intensity: 0.75
-  light_fill: 0.20
+  point_spacing_m: 0.0025
+  max_points: 24576
+  camera_workspace_margin: 0.06  # 固定相机自动取景的视锥余量
+  light_intensity: 1.25
+  light_fill: 0.44
   quotas: {expert: 1, expert_mixed: 1, random: 1, retries: 4, failure_limit: 3}
   limits:
-    assembly: {duration_s: 45.0, lower: [-0.34, -0.095, -0.085], upper: [0.24, 0.12, 0.295], quotas: {}}
-    cloth: {duration_s: 45.0, lower: [-0.35, -0.16, -0.09], upper: [0.35, 0.26, 0.28], quotas: {}}
-    pusht: {duration_s: 30.0, lower: [-0.48, -0.37, -0.10], upper: [0.38, 0.37, 0.20], quotas: {}}
-    box: {duration_s: 40.0, lower: [-0.48, -0.35, -0.09], upper: [0.39, 0.37, 0.30], quotas: {}}
-    rope: {duration_s: 60.0, lower: [-0.35, -0.21, -0.09], upper: [0.35, 0.22, 0.31], quotas: {}}
-    marker: {duration_s: 50.0, lower: [-0.34, -0.20, -0.09], upper: [0.32, 0.20, 0.32], quotas: {}}
+    assembly: {duration_s: 45.0, lower: [-0.37, -0.125, -0.085], upper: [0.27, 0.15, 0.315], quotas: {}}
+    cloth: {duration_s: 45.0, lower: [-0.38, -0.19, -0.09], upper: [0.38, 0.29, 0.30], quotas: {}}
+    pusht: {duration_s: 30.0, lower: [-0.51, -0.40, -0.10], upper: [0.41, 0.40, 0.22], quotas: {}}
+    box: {duration_s: 40.0, lower: [-0.51, -0.38, -0.09], upper: [0.42, 0.40, 0.32], quotas: {}}
+    rope: {duration_s: 60.0, lower: [-0.38, -0.24, -0.09], upper: [0.38, 0.25, 0.33], quotas: {}}
+    marker: {duration_s: 50.0, lower: [-0.37, -0.23, -0.09], upper: [0.35, 0.23, 0.34], quotas: {}}
   # 腕部相机的三个方向向量使用挂载 body 的局部坐标。
   cameras:
-    overhead: {mount: world, position: [0, 0, 0.90], lookat: [0, 0, 0], up: [0, 1, 0], fovy: 55, width: 256, height: 256, near: 0.01, far: 2.0, every: 5, modalities: [rgb, depth]}
-    front_left: {mount: world, position: [-0.52, -0.65, 0.52], lookat: [0, 0, 0.05], up: [0, 0, 1], fovy: 52, width: 256, height: 192, near: 0.02, far: 2.5, every: 5, modalities: [rgb, depth]}
-    front_right: {mount: world, position: [0.52, -0.65, 0.52], lookat: [0, 0, 0.05], up: [0, 0, 1], fovy: 52, width: 256, height: 192, near: 0.02, far: 2.5, every: 5, modalities: [rgb, depth]}
-    wrist_left: {mount: left, position: [0.075, 0.04, 0.03], lookat: [0.19, 0, 0], up: [0, 0, 1], fovy: 65, width: 192, height: 144, near: 0.008, far: 1.2, every: 5, modalities: []}
-    wrist_right: {mount: right, position: [0.075, -0.04, 0.03], lookat: [0.19, 0, 0], up: [0, 0, 1], fovy: 65, width: 192, height: 144, near: 0.008, far: 1.2, every: 5, modalities: []}
+    overhead: {mount: world, position: [0, 0, 1.40], lookat: [0, 0, 0], up: [0, 1, 0], fovy: 55, width: 256, height: 256, near: 0.01, far: 2.0, every: 5, modalities: [rgb, depth], fit_workspace: true, clip_workspace: true}
+    front_left: {mount: world, position: [-0.74, -0.93, 0.74], lookat: [0, 0, 0.05], up: [0, 0, 1], fovy: 52, width: 256, height: 192, near: 0.02, far: 2.5, every: 5, modalities: [rgb, depth], fit_workspace: true, clip_workspace: true}
+    front_right: {mount: world, position: [0.74, -0.93, 0.74], lookat: [0, 0, 0.05], up: [0, 0, 1], fovy: 52, width: 256, height: 192, near: 0.02, far: 2.5, every: 5, modalities: [rgb, depth], fit_workspace: true, clip_workspace: true}
+    wrist_left: {mount: left, position: [0.075, 0.04, 0.03], lookat: [0.19, 0, 0], up: [0, 0, 1], fovy: 65, width: 192, height: 144, near: 0.008, far: 1.2, every: 5, modalities: [], fit_workspace: false, clip_workspace: true}
+    wrist_right: {mount: right, position: [0.075, -0.04, 0.03], lookat: [0.19, 0, 0], up: [0, 0, 1], fovy: 65, width: 192, height: 144, near: 0.008, far: 1.2, every: 5, modalities: [], fit_workspace: false, clip_workspace: true}
 
 # 模型与训练不改变原始采集格式；torch 仅为训练依赖。
 model:

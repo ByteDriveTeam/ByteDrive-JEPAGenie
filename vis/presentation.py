@@ -3,7 +3,7 @@
 模块: vis/presentation.py
 依赖: numpy, Pillow, 标准库
 读取配置: export.layout, export.depth_display, export.depth_range_m, export.force_scale_n
-对外接口: heatmap, labels_image, flow_image, DepthDisplay, modality_images, compose_preview
+对外接口: heatmap, labels_image, flow_image, DepthDisplay, modality_images, compose_preview, compose_world3d_preview
 说明: 显示变换不修改输入的深度、分割或力数组。
 """
 
@@ -226,4 +226,25 @@ def compose_preview(images, cfg, frame, surfaces):
     if status:
         ImageDraw.Draw(canvas).text((8, offset+max(0,(status-12)//2)),
             f'frame={frame["index"]}  t={float(frame["time"]):.4f}s  action={frame["action"]}', fill=(255,255,255))
+    return canvas
+
+
+def compose_world3d_preview(images,samples,cfg,frame):
+    """绘制定尺点云与各相机，并显示被保持图像的曝光帧。"""
+    layout=cfg['export']['layout']
+    main=layout['main_width']
+    caption,status=layout['caption_height'],layout['status_height']
+    background=tuple(layout['background'])
+    columns=min(3,max(1,len(images)))
+    rows=max(1,math.ceil(len(images)/columns))
+    canvas=Image.new('RGB',(main*columns,(main+caption)*rows+status),background)
+    for index,(name,image) in enumerate(images.items()):
+        tag='Point cloud' if name=='point_cloud/view' else name
+        if name in samples and samples[name]!=frame['source_index']:
+            tag+=f"  [{samples[name]}]" if samples[name] is not None else '  [no sample]'
+        tile=_tile(image,tag,main,main,caption,background)
+        canvas.paste(tile,((index%columns)*main,(index//columns)*(main+caption)))
+    if status:
+        ImageDraw.Draw(canvas).text((8,(main+caption)*rows+max(0,(status-12)//2)),
+            f'frame={frame["source_index"]}  t={float(frame["time"]):.4f}s',fill=(255,255,255))
     return canvas

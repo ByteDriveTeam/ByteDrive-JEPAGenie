@@ -3,11 +3,12 @@
 模块: src/world3d/scene.py
 依赖: mujoco, numpy, config, src.scene, 标准库
 读取配置: world3d, simulation
-对外接口: build_scene, environment_lights, ARM_NAMES
+对外接口: build_scene, environment_lights, fit_workspace_camera, ARM_NAMES
 """
 
 from functools import lru_cache
 import hashlib
+from itertools import product
 from xml.etree.ElementTree import Element, SubElement, fromstring, tostring
 
 import numpy as np
@@ -80,6 +81,20 @@ def environment_lights(settings):
                                 np.sin(azimuth)*np.cos(elevation),np.sin(elevation)))
     intensity=settings['light_intensity']*np.where(index<4,0.19,0.06)
     return directions,intensity,settings['light_fill']
+
+
+def fit_workspace_camera(camera,workspace,margin):
+    """保持安装位置，以任务盒的八角点求包含工作区的透视视角。"""
+    center=np.mean(workspace,axis=0)
+    rotation=camera_frame(camera['position'],center,camera['up'])
+    corners=np.array(list(product(*zip(*workspace))))
+    coordinates=(corners-np.asarray(camera['position']))@rotation
+    forward=-coordinates[:,2]
+    if np.any(forward<=0):
+        raise ValueError('相机无法覆盖工作区：有角点位于相机平面上或后方')
+    tangent=np.max(np.abs(coordinates[:,:2])/forward[:,None],axis=0)
+    half_angle=np.arctan(max(tangent[1],tangent[0]*camera['height']/camera['width'])*(1+margin))
+    return {**camera,'lookat':center.tolist(),'fovy':float(np.rad2deg(2*half_angle))}
 
 
 def _add_objects(task,world,rng):
@@ -162,6 +177,8 @@ def _add_objects(task,world,rng):
 def build_scene(cfg,task,rng):
     """使用原版机器人 XML 资源，动态组装任务桌和传感器。"""
     settings=cfg['world3d']
+    limits=settings['limits'][task]
+    workspace=[limits['lower'],limits['upper']]
     path=project_path(settings['robot_assets'])
     xml,assets,license_text,actuator_xml,digest=_robot_assets(path)
     root=fromstring(xml)
@@ -216,7 +233,11 @@ def build_scene(cfg,task,rng):
                    dir=vector(-np.asarray(direction)),diffuse=vector([intensity]*3),
                    ambient=vector([fill/8]*3),specular='0.015 0.015 0.015',
                    castshadow='true' if index==1 else 'false')
+    cameras={}
     for name,camera in settings['cameras'].items():
+        if camera['mount']=='world' and camera.get('fit_workspace',False):
+            camera=fit_workspace_camera(camera,workspace,settings['camera_workspace_margin'])
+        cameras[name]=camera
         parent=world if camera['mount']=='world' else body_map[camera['mount']+'/gripper_link']
         rotation=camera_frame(camera['position'],camera['lookat'],camera['up'])
         SubElement(parent,'camera',name=name,pos=vector(camera['position']),
@@ -248,8 +269,8 @@ def build_scene(cfg,task,rng):
                     'role':'table' if index==1 else ('robot' if index in (2,3) else 'object')}
               for index,name in enumerate(names,1)}
     entities['task_table']['class_name']='table'
-    limits=settings['limits'][task]
-    description={'kind':'world3d','name':task,'workspace':[limits['lower'],limits['upper']],**task_data}
+    description={'kind':'world3d','name':task,'workspace':workspace,'cameras':cameras,
+                 'point_cloud':{'top_only_geoms':['worktop']},**task_data}
     files={**assets,'aloha-LICENSE.txt':license_text,'aloha-original.xml':xml,
            'joint_position_actuators.xml':actuator_xml}
     return SceneSpec(tostring(root,encoding='unicode'),entities,[],description,files,

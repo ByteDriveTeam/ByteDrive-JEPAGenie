@@ -77,7 +77,7 @@ def main(argv=None):
             child.add_argument('--derived',action='append',help='显式复用指定派生 HDF5，可重复指定；默认自动查找同目录标准命名缓存')
             child.add_argument('--video-mode',choices=['combined','separate','both'],help='组合视频、独立模态视频，或同时导出')
             child.add_argument('--instance-view',choices=['flow','instance','both'],help='默认实例显示替换为光流，也可恢复实例或同时显示')
-            child.add_argument('--modalities',help='精确选择可视化模态，如 rgb,depth,seg_semantic,flow；seg_instance 可单独指定')
+            child.add_argument('--modalities',help='选择可视化模态，如 rgb,depth,seg_semantic,flow；3D 回合支持 point_cloud')
     args=parser.parse_args(argv)
     if args.command in ('stats', 'train', 'validate', 'sample'):
         if args.command in ('stats', 'train'):

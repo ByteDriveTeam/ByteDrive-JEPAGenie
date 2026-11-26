@@ -165,6 +165,10 @@ def validate_config(cfg: dict, *, include_learning=True) -> None:
         raise ValueError('export.video_quality: 必须在 0..10')
     if 'video_threads' in export and (type(export['video_threads']) is not int or export['video_threads'] <= 0):
         raise ValueError('export.video_threads: 必须为正整数')
+    if 'point_cloud_view_size' in export:
+        size=export['point_cloud_view_size']
+        if type(size) is not int or size<64 or size%4:
+            raise ValueError('export.point_cloud_view_size: 必须为不小于 64 的 4 的整数倍')
     if 'layout' in export:
         layout = export['layout']
         if type(layout['main_width']) is not int or layout['main_width'] < 64 or layout['main_width'] % 4:
@@ -245,6 +249,9 @@ def _validate_world3d(settings,positive):
         raise ValueError('world3d.random_probability_ratio 必须在 (1, 1.30]')
     positive(settings['random_action_offset_m'],'world3d.random_action_offset_m')
     positive(settings['random_boundary_margin_m'],'world3d.random_boundary_margin_m')
+    margin=settings['camera_workspace_margin']
+    if type(margin) not in (int,float) or not 0<=margin<=1:
+        raise ValueError('world3d.camera_workspace_margin 必须在 [0,1]')
     quota_keys={'expert','expert_mixed','random','retries','failure_limit'}
 
     def quotas(values,path):
@@ -272,6 +279,9 @@ def _validate_world3d(settings,positive):
         quotas(limit['quotas'],path+'.quotas')
     for name,camera in settings['cameras'].items():
         path=f'world3d.cameras.{name}'
+        for key in ('fit_workspace','clip_workspace'):
+            if key in camera and type(camera[key]) is not bool:
+                raise ValueError(f'{path}.{key} 必须为布尔值')
         if not name or '/' in name or name in ('point_cloud','robot') or camera['mount'] not in ('world','left','right'):
             raise ValueError(f'{path} 名称或 mount 无效')
         for key in ('position','lookat','up'):

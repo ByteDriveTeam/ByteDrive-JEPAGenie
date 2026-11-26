@@ -1,19 +1,28 @@
-"""验证双臂采集配额、点云裁剪及多相机回合契约。"""
+"""验证双臂采集、工作区相机和点云视频导出。"""
 
+from itertools import product
+import json
 from pathlib import Path
 from types import SimpleNamespace
 
 import mujoco
 import numpy as np
 import pytest
+import imageio.v2 as imageio
+from PIL import Image
 
 from config import load_config, project_path
-from data import EpisodeReader
+from data import EpisodeReader, EpisodeWriter
+from src.physics import snapshot
 from src.reconstruction import reconstruct
+from src.scene import SceneSpec, camera_frame
+from src.sensors import CameraSuite
 from src.world3d import collect_world3d
 from src.world3d import collector
 from src.world3d.points import SurfaceCloud
+from src.world3d.scene import fit_workspace_camera
 from src.world3d.tasks import TaskPolicy
+from vis import export_episode
 
 
 def test_cloud_uses_current_geometry_and_workspace():
@@ -39,6 +48,128 @@ def test_cloud_uses_current_geometry_and_workspace():
     assert points.shape==colors.shape and np.all(points>=np.array([-.09,-.09,0]))
     assert np.all(points<=np.array([.09,.09,.09]))
     assert np.any(colors[:,0]==255) and np.max(points[colors[:,1]==255,2])>.03
+
+
+def test_tabletop_sampling_keeps_object_surfaces_and_physics():
+    model=mujoco.MjModel.from_xml_string("""
+        <mujoco><worldbody>
+          <geom name="worktop" type="box" pos="0 0 -.03" size=".2 .18 .03" rgba=".5 .5 .5 1"/>
+          <body pos="0 0 .04"><freejoint/>
+            <geom type="box" size=".02 .02 .017" rgba="1 0 0 1"/>
+          </body>
+        </worldbody></mujoco>
+    """)
+    data=mujoco.MjData(model)
+    mujoco.mj_forward(model,data)
+    lower,upper=[-.16,-.12,-.08],[.17,.14,.10]
+    def factory(spacing,cap):
+        return SurfaceCloud(model,data,lower,upper,spacing,cap,top_only=('worktop',))
+    dense=factory(.0025,24576)
+    points,colors=dense.sample(data)
+    table=(colors==128).all(axis=1)
+    obj=np.all(colors==[255,0,0],axis=1)
+    assert table.any() and obj.any()
+    assert np.all(points[table,2]==0)
+    np.testing.assert_allclose(np.unique(points[obj,2])[[0,-1]],[.023,.057],atol=1e-7)
+    np.testing.assert_array_equal(points,dense.sample(data)[0])
+    assert len(points)>len(factory(.004,8192).sample(data)[0])
+    assert (points>=lower).all() and (points<=upper).all()
+    assert len(factory(.0025,777).sample(data)[0])==777
+    np.testing.assert_allclose(model.geom('worktop').size,[.2,.18,.03])
+
+
+def test_fixed_camera_fits_task_workspace_in_its_aspect_ratio():
+    cfg=load_config()['world3d']
+    for limits in cfg['limits'].values():
+        workspace=[limits['lower'],limits['upper']]
+        corners=np.array(list(product(*zip(*workspace))))
+        for camera in cfg['cameras'].values():
+            if camera['mount']!='world':
+                continue
+            fitted=fit_workspace_camera(camera,workspace,cfg['camera_workspace_margin'])
+            assert fitted['position']==camera['position']
+            rotation=camera_frame(fitted['position'],fitted['lookat'],fitted['up'])
+            points=(corners-np.asarray(fitted['position']))@rotation
+            tangent=np.max(np.abs(points[:,:2]/points[:,2,None]),axis=0)
+            frame=np.tan(np.deg2rad(fitted['fovy']/2))*np.array([camera['width']/camera['height'],1])
+            assert np.all(tangent<=frame)
+            assert np.max(tangent/frame)>.93
+
+
+def test_camera_workspace_masks_rgb_depth_and_labels_consistently():
+    model=mujoco.MjModel.from_xml_string("""
+        <mujoco><worldbody>
+          <camera name="overhead" pos="0 0 0.7"/>
+          <body name="table" pos="0 0 -.025">
+            <geom type="box" size=".6 .6 .025" rgba=".8 .3 .2 1"/>
+          </body>
+        </worldbody></mujoco>
+    """)
+    data=mujoco.MjData(model)
+    mujoco.mj_forward(model,data)
+    camera={'width':80,'height':56,'near':.01,'far':2.,'clip_workspace':True}
+    workspace=[[-.14,-.09,-.01],[.14,.09,.1]]
+    with CameraSuite(model,{'overhead':camera},{'table':{'id':5,'class_id':2}},workspace=workspace) as suite:
+        single=suite.render(data,{'rgb'})
+        cropped=suite.render(data,{'rgb','depth','seg_instance','seg_geom'})
+        camera['clip_workspace']=False
+        raw=suite.render(data,{'rgb','depth'})
+    mask=cropped['overhead/depth_valid']
+    assert mask.any() and (~mask).any() and raw['overhead/depth_valid'].all()
+    np.testing.assert_array_equal(cropped['overhead/rgb'],single['overhead/rgb'])
+    np.testing.assert_array_equal(cropped['overhead/rgb'][mask],raw['overhead/rgb'][mask])
+    assert not cropped['overhead/rgb'][~mask].any()
+    assert np.isnan(cropped['overhead/depth'][~mask]).all()
+    assert np.all(cropped['overhead/seg_instance'][mask]==5)
+    assert not cropped['overhead/seg_instance'][~mask].any()
+    assert np.all(cropped['overhead/seg_geom'][~mask]==-1)
+
+
+def test_world3d_export_keeps_sparse_camera_timing_and_fixed_point_layout(tmp_path):
+    cfg=load_config()
+    cfg['simulation']['frame_hz']=50
+    camera={**cfg['world3d']['cameras']['overhead'],'width':40,'height':30}
+    camera.pop('fit_workspace')
+    camera.pop('clip_workspace')
+    cfg['world3d']['cameras']={'overhead':camera}
+    spec=SceneSpec('<mujoco><worldbody><geom type="sphere" size=".02"/></worldbody></mujoco>',
+                   {},[],{'workspace':[[-.15,-.15,0],[.15,.15,.2]]})
+    model=spec.compile()
+    data=mujoco.MjData(model)
+    source=tmp_path/'scene.h5'
+    writer=EpisodeWriter(source,cfg,None,spec,0)
+    writer.set_attributes(pipeline='world3d')
+    for index in range(5):
+        data.time=index/50
+        frame,_=snapshot(model,data,[],'CARTESIAN',index==4)
+        arrays={'point_cloud/xyz':np.array([[.011*index,.01,.03],[.08,.09,.11]],np.float32),
+                'point_cloud/color':np.array([[155,30,25],[20,235,200]],np.uint8)}
+        if index in (0,2,4):
+            arrays['overhead/rgb']=np.full((30,40,3),28+index*43,np.uint8)
+        writer.append(frame,arrays,{}, {},{}, {})
+    writer.attach_bundle(spec,model)
+    writer.finish('timeout')
+
+    root=export_episode(source,tmp_path/'preview',indices=[1,2,3],video_mode='both')
+    report=json.loads((root/'manifest.json').read_text(encoding='utf-8'))
+    assert report['completed'] and report['pipeline']=='world3d'
+    assert [row['camera_samples']['overhead/rgb'] for row in report['frames']]==[0,2,2]
+    images=[np.asarray(Image.open(root/f'preview_{index:08d}.png')) for index in [1,2,3]]
+    assert all(image.shape==images[0].shape for image in images)
+    assert np.any(images[1][:, :256]!=images[0][:, :256])
+    assert report['videos']['combined']['fps']==50
+    assert report['videos']['point_cloud/view']['representation']=='workspace_point_cloud'
+    assert report['videos']['point_cloud/view']['width']==cfg['export']['point_cloud_view_size']
+    with imageio.get_reader(root/'videos/overhead/rgb.mp4') as video:
+        assert video.count_frames()==3
+        assert video.get_data(0).mean()<video.get_data(1).mean()
+        np.testing.assert_array_equal(video.get_data(1),video.get_data(2))
+    with EpisodeReader(root/'arrays.h5') as reader:
+        assert reader.modality(0,'overhead/rgb') is None
+        assert reader.modality(1,'overhead/rgb').shape==(30,40,3)
+    subset=export_episode(root/'arrays.h5',tmp_path/'subset',save_arrays=False)
+    manifest=json.loads((subset/'manifest.json').read_text(encoding='utf-8'))
+    assert [frame['camera_samples']['overhead/rgb'] for frame in manifest['frames']]==[None,2,2]
 
 
 def test_quota_caps_failures_keeps_random_and_counts_published_frames(tmp_path,monkeypatch):

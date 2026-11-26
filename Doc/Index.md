@@ -25,17 +25,17 @@
 - `src/control/__init__.py` — 导出动作、任务指标及控制器接口。
 - `src/control/policy.py` — 实现默认几何反馈、可选预测推动、持续随机 WASD 及按动作段混合探索。
 - `src/sensors/__init__.py` — 导出相机模态、联合渲染和稠密力估计接口。
-- `src/sensors/camera.py` — 统一目标可见性，生成相机模态、标定和深度基准并复用未量化几何。
+- `src/sensors/camera.py` — 生成对齐相机模态、标定和深度基准，并支持世界工作区裁剪。
 - `src/sensors/rendering.py` — 使用公开 OpenGL 接口联合绘制和读回 Depth/Seg，兼容独立相机模态。
 - `src/sensors/force.py` — 按穿透权重生成力图，复用网格/工作区并跳过无接触面计算。
 - `src/recording/__init__.py` — 导出完整采集流程和外部记录会话。
 - `src/recording/collector.py` — 协调持续采集、目标事件、跨回合重叠/独立进程，管理物理和渲染资源。
 - `src/world3d/__init__.py` — 导出 ALOHA 双臂点云数据采集入口。
 - `src/world3d/collector.py` — 采集双臂轨迹、维护组别配额和帧计数、发布紧凑回合。
-- `src/world3d/scene.py` — 用 ALOHA 资产组装六类物理场景、独立相机和环境光。
+- `src/world3d/scene.py` — 组装 ALOHA 任务场景、按工作区取景的相机和环境光。
 - `src/world3d/control.py` — 解算有界双臂动作，通过关节执行器和抓持力推动物理仿真。
 - `src/world3d/tasks.py` — 定义任务分阶段策略、失败恢复、分段偏好随机动作及物理成功条件。
-- `src/world3d/points.py` — 对刚体和柔体直接采样、裁剪、着色并降采样。
+- `src/world3d/points.py` — 直接采样刚体和柔体，复用静态采样和体素索引，支持桌板上表面采样。
 - `src/reconstruction/__init__.py` — 导出统一帧解析、派生数据及几何光流接口。
 - `src/reconstruction/resolver.py` — 按需加载状态/仿真资源，以载荷或一次量化结果补齐同格式回合。
 - `src/reconstruction/flow.py` — 按逐几何姿态计算前向光流，精确匹配后复用静态投影并逐帧检查可见性。
@@ -50,7 +50,8 @@
 - `vis/__init__.py` — 导出单回合与数据集批量可视化接口。
 - `vis/export.py` — 通过统一解析器按需导出数值/视频，复用同设置载荷并跳过无消费者的显示图。
 - `vis/batch.py` — 递归发现回合，有界并行导出并按源顺序记录成功、跳过和失败清单。
-- `vis/presentation.py` — 独立准备深度范围，生成主视图、深度增强、标签伪色和光流显示图。
+- `vis/presentation.py` — 生成深度、标签和光流显示图，管理相机与点云组合布局。
+- `vis/world3d.py` — 定尺渲染记录点云，并按源帧同步低频相机画面。
 - `scripts/__init__.py` — 声明独立验证与外部示例脚本包。
 - `scripts/external_example.py` — 演示外部场景工厂和状态式动作插件。
 - `scripts/benchmark.py` — 关闭探索混合，测量固定种子下初始单目标反馈策略成功率。
@@ -58,7 +59,7 @@
 - `scripts/profile_replay.py` — 基于真实回合分开测量初始化、重建、导出及可选性能剖析。
 - `scripts/profile_pipeline.py` — 对单/多回合采集、冷重建和已存读取计时，支持实现快照及数值/载荷对照。
 - `tests/test_system.py` — 验证配置、随机化、加速度、接触力、存储及重建契约。
-- `tests/test_world3d.py` — 验证直接点云、分组配额、随机动作偏好及双臂回合读取。
+- `tests/test_world3d.py` — 验证直接点云与桌面采样、分组配额、动作偏好、工作区相机及 3D 导出。
 - `tests/test_clutter_segmentation.py` — 验证杂物物理、同类多实例和两种 Seg 独立采集及重建。
 - `tests/test_replay_performance_contract.py` — 验证力图/渲染/缓存契约、无重复帧读取和编码载荷复用。
 - `tests/test_visual_export.py` — 验证 RGB/Depth 主视图面积、深度增强及独立视频的原始尺寸和数值契约。

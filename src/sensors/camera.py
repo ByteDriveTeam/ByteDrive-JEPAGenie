@@ -1,4 +1,4 @@
-"""生成对齐的 RGB、米制深度和稳定实例/类别分割。
+"""生成对齐的相机模态，并可将可见表面裁到世界工作区。
 
 模块: src/sensors/camera.py
 依赖: mujoco, numpy, src.sensors.rendering
@@ -15,11 +15,13 @@ from .rendering import CameraRenderer
 
 class CameraSuite:
     """按需创建离屏上下文；无图像需求时不会实例化 renderer。"""
-    def __init__(self,model,cameras,entities,hide_target=None,*,geom_groups=None,flex_entities=None):
+    def __init__(self,model,cameras,entities,hide_target=None,*,geom_groups=None,flex_entities=None,workspace=None):
         self.model, self.cameras = model,cameras
         self.renderers = {}
         self.entities = entities
         self._baseline_cache = {}
+        self.workspace=None if workspace is None else np.asarray(workspace,dtype=float)
+        self._pixel_rays={}
         self._scene_option=mujoco.MjvOption()
         self._scene_option.geomgroup[5]=0
         if geom_groups is not None:
@@ -55,13 +57,35 @@ class CameraSuite:
         finally:
             self.model.geom_group[self.target_geoms]=original
 
+    def _intrinsics(self,cid,camera):
+        fy=camera['height']/(2*np.tan(np.deg2rad(self.model.cam_fovy[cid])/2))
+        return fy,(camera['width']-1)/2,(camera['height']-1)/2
+
+    def _workspace_mask(self,data,name,camera,depth,valid):
+        cid=self.model.camera(name).id
+        fy,cx,cy=self._intrinsics(cid,camera)
+        key=(fy,cx,cy)
+        cached=self._pixel_rays.get(name)
+        if cached is None or cached[0]!=key:
+            u=(np.arange(camera['width'])-cx)/fy
+            v=(cy-np.arange(camera['height']))[:,None]/fy
+            cached=self._pixel_rays[name]=key,u,v
+        _,u,v=cached
+        mask=valid.copy()
+        rotation=data.cam_xmat[cid].reshape(3,3)
+        origin=data.cam_xpos[cid]
+        for axis,(x,y,z) in enumerate(rotation):
+            component=origin[axis]+depth*(x*u+y*v-z)
+            mask &= (component>=self.workspace[0,axis]) & (component<=self.workspace[1,axis])
+        return mask
+
     def calibration(self,data):
         """给出 OpenGL 相机坐标架的外参及 +Z 向前、+Y 向下的图像内参。"""
         result = {}
         for name,camera in self.cameras.items():
             cid = self.model.camera(name).id
-            fy = camera['height']/(2*np.tan(np.deg2rad(self.model.cam_fovy[cid])/2))
-            result[name] = {'K':[[fy,0,(camera['width']-1)/2],[0,fy,(camera['height']-1)/2],[0,0,1]],
+            fy,cx,cy=self._intrinsics(cid,camera)
+            result[name] = {'K':[[fy,0,cx],[0,fy,cy],[0,0,1]],
                             'camera_to_world_R':data.cam_xmat[cid].reshape(3,3).tolist(),
                             'camera_to_world_t':data.cam_xpos[cid].tolist(),
                             'opencv_to_opengl_R':[[1,0,0],[0,-1,0],[0,0,-1]],
@@ -134,7 +158,11 @@ class CameraSuite:
             semantic_requested = bool({'seg', 'seg_semantic', 'seg_class'} & names)
             instance_requested = bool({'seg', 'seg_instance'} & names)
             segmentation=semantic_requested or instance_requested or 'seg_geom' in names
-            needs_render=('rgb' in names or ('depth' in names and raw_depth is None) or
+            crop=(self.workspace is not None and camera.get('clip_workspace',False) and
+                  ('rgb' in names or 'depth' in names or segmentation))
+            rgb_key=f'{name}/rgb'
+            needs_depth='depth' in names or crop
+            needs_render=('rgb' in names or (needs_depth and raw_depth is None) or
                           (segmentation and raw_geom is None))
             if needs_render and name not in self.renderers:
                 self.renderers[name] = CameraRenderer(self.model,height=camera['height'],width=camera['width'])
@@ -146,22 +174,30 @@ class CameraSuite:
                 self._update_scene(renderer,data,name)
             if 'rgb' in names:
                 renderer.disable_depth_rendering(); renderer.disable_segmentation_rendering()
-                result[f'{name}/rgb'] = renderer.render().copy()
-            joint=('depth' in names and raw_depth is None and segmentation and raw_geom is None)
+                result[rgb_key] = renderer.render().copy()
+            joint=(needs_depth and raw_depth is None and segmentation and raw_geom is None)
             if joint:
                 depth,raw=renderer.render_depth_segmentation()
-            if 'depth' in names:
+            if needs_depth:
                 if raw_depth is None:
                     if not joint:
                         renderer.enable_depth_rendering()
                         depth = renderer.render().copy()
                     mask = np.isfinite(depth) & (depth >= camera['near']) & (depth < camera['far']*(1-1e-5))
-                    depth[~mask] = np.nan
                 else:
                     depth=raw_depth
                     mask=geometry[name+'/depth_valid']
-                result[f'{name}/depth'] = depth
-                result[f'{name}/depth_valid'] = mask
+                if crop:
+                    mask=self._workspace_mask(data,name,camera,depth,mask)
+                    if rgb_key in result:
+                        result[rgb_key][~mask]=0
+                if 'depth' in names:
+                    if raw_depth is None:
+                        depth[~mask]=np.nan
+                    elif crop:
+                        depth=np.where(mask,depth,np.nan)
+                    result[f'{name}/depth'] = depth
+                    result[f'{name}/depth_valid'] = mask
             if segmentation:
                 if raw_geom is None:
                     if not joint:
@@ -171,6 +207,9 @@ class CameraSuite:
                     raw_geom=np.where(valid,raw[:,:,0],-1).astype(np.int32)
                 else:
                     valid=raw_geom >= 0
+                if crop:
+                    valid &= mask
+                    raw_geom=np.where(valid,raw_geom,-1)
                 if 'seg_geom' in names:
                     result[f'{name}/seg_geom'] = raw_geom
                 if instance_requested or semantic_requested:
@@ -182,6 +221,8 @@ class CameraSuite:
                             image[valid]=labels[bodies]
                             if self.flex_entities and raw is not None:
                                 flex_pixels=raw[:,:,1]==int(mujoco.mjtObj.mjOBJ_FLEX)
+                                if crop:
+                                    flex_pixels &= mask
                                 key='id' if suffix=='seg_instance' else 'class_id'
                                 for flex,entity in self.flex_entities.items():
                                     image[flex_pixels&(raw[:,:,0]==flex)]=entity[key]
