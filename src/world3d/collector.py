@@ -133,7 +133,7 @@ def _attempt(cfg,task,attempt_group,seed,path,failure_capacity):
         depth_cloud=DepthCloud(spec.task['workspace'],settings['point_spacing_m'],settings['max_points'],
                                point_settings['cameras'])
     policy=TaskPolicy(control,spec.task,attempt_group,np.random.default_rng(policy_seed),settings)
-    writer=EpisodeWriter(path,cfg,None,spec,seed)
+    writer=EpisodeWriter(path,cfg,None,spec,seed,encode_during_capture=True)
     writer.set_attributes(pipeline='world3d',task=task,attempt_group=attempt_group,**_state_attributes(model))
     last_index=max(1,round(settings['limits'][task]['duration_s']/dt))
     hold=max(1,round(settings['success_hold_s']/dt))

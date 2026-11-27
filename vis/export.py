@@ -137,6 +137,7 @@ def export_episode(path,output=None,indices=None,video=None,save_arrays=True,der
 
         with FrameResolver(reader,cfg,derived_paths=derived_paths) as resolver,ExitStack() as numeric_stack:
             world_display=None
+            world_tiles={}
             if world3d and needs_images:
                 names=resolver.world3d_modality_names(requested)
                 world_display=World3DDisplay(reader,names,cameras,settings['point_cloud_view_size'],depth_display)
@@ -203,7 +204,7 @@ def export_episode(path,output=None,indices=None,video=None,save_arrays=True,der
                             if World3DDisplay.point_view in shown:
                                 Image.fromarray(shown[World3DDisplay.point_view]).save(directory/'point_cloud.png')
                     if enabled_video and mode in ('combined', 'both'):
-                        canvas=(compose_world3d_preview(shown,samples,cfg,frame) if world_display else
+                        canvas=(compose_world3d_preview(shown,samples,cfg,frame,tile_cache=world_tiles) if world_display else
                                 compose_preview(images,cfg,frame,reader.description['surfaces']))
                         if index in (selected[0],selected[len(selected)//2],selected[-1]):
                             canvas.save(root/f'preview_{index:08d}.png')

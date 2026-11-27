@@ -15,8 +15,14 @@ def _voxel_strides(lower,upper,spacing):
     return np.array((extents[1]*extents[2],extents[2],1),np.int64)
 
 
-def _voxel_indices(keys,max_points):
-    _,indices=np.unique(keys,return_index=True)
+def _voxel_indices(keys,max_points,grid_size=0):
+    # 小而密的工作区适合直接在体素表中取首个点，大或稀疏的区域沿用排序。
+    if 0<grid_size<=min(8_000_000,8*len(keys)) and len(keys)<2**31:
+        first=np.full(grid_size,len(keys),dtype=np.int32)
+        np.minimum.at(first,keys,np.arange(len(keys),dtype=np.int32))
+        indices=first[first<len(keys)]
+    else:
+        _,indices=np.unique(keys,return_index=True)
     indices.sort()
     if len(indices)>max_points:
         indices=indices[np.linspace(0,len(indices)-1,max_points,dtype=np.intp)]
@@ -32,28 +38,54 @@ class DepthCloud:
         self.max_points=max_points
         self.camera_names=tuple(names)
         self.voxel_strides=_voxel_strides(self.lower,self.upper,spacing)
+        self.grid_size=int(self.voxel_strides[0])*(int(np.ceil((self.upper[0]-self.lower[0])/spacing))+1)
+        self.pixel_axes={}
 
     def sample(self,images,calibration):
         """使用量化前的米制深度和配准 RGB，无有效像素时返回空数组。"""
         positions=[]
-        colors=[]
+        pixels=[]
+        key_parts=[]
         for name in self.camera_names:
             camera=calibration[name]
             intrinsics=camera['K']
-            y,x=np.nonzero(images[f'{name}/depth_valid'])
-            depth=images[f'{name}/depth'][y,x]
+            valid=images[f'{name}/depth_valid']
+            height,width=valid.shape
+            fx,_,cx=intrinsics[0]
+            _,fy,cy=intrinsics[1]
+            key=(width,height,fx,fy,cx,cy)
+            if key not in self.pixel_axes:
+                self.pixel_axes[key]=((np.arange(width)-cx)/fx,(cy-np.arange(height))/fy)
+            u,v=self.pixel_axes[key]
+            y,x=np.nonzero(valid)
             # 相机外参使用 OpenGL 坐标架，图像的 +Y 和深度的 +Z 与其相反。
-            rays=np.column_stack(((x-intrinsics[0][2])/intrinsics[0][0],
-                                  (intrinsics[1][2]-y)/intrinsics[1][1],np.full(len(y),-1.)))
+            rays=np.empty((len(y),3),np.float64)
+            rays[:,0]=u[x]
+            rays[:,1]=v[y]
+            rays[:,2]=-1
             rotation=np.asarray(camera['camera_to_world_R'])
-            xyz=(rays@rotation.T*depth[:,None]+camera['camera_to_world_t']).astype(np.float32)
-            inside=((xyz>=self.lower)&(xyz<=self.upper)).all(axis=1)
+            world=rays@rotation.T
+            world*=images[f'{name}/depth'][y,x,None]
+            world+=camera['camera_to_world_t']
+            xyz=world.astype(np.float32)
+            inside=np.ones(len(xyz),dtype=bool)
+            for axis in range(3):
+                component=xyz[:,axis].astype(np.float64)
+                inside &= (component>=self.lower[axis]) & (component<=self.upper[axis])
             positions.append(xyz[inside])
-            colors.append(images[f'{name}/rgb'][y[inside],x[inside]])
-        points=np.concatenate(positions)
-        keys=np.floor((points-self.lower)/self.spacing).astype(np.int64)@self.voxel_strides
-        indices=_voxel_indices(keys,self.max_points)
-        return points[indices],np.concatenate(colors)[indices]
+            pixels.append((y[inside],x[inside]))
+            voxel=np.floor((positions[-1]-self.lower)/self.spacing).astype(np.int64)
+            key_parts.append(voxel@self.voxel_strides)
+        ends=np.cumsum([len(points) for points in positions],dtype=np.intp)
+        indices=_voxel_indices(np.concatenate(key_parts),self.max_points,self.grid_size)
+        selected=np.split(indices,np.searchsorted(indices,ends[:-1]))
+        points=[]
+        colors=[]
+        for name,xyz,(y,x),selection,offset in zip(self.camera_names,positions,pixels,selected,(0,*ends[:-1])):
+            local=selection-offset
+            points.append(xyz[local])
+            colors.append(images[f'{name}/rgb'][y[local],x[local]])
+        return np.concatenate(points),np.concatenate(colors)
 
 
 def _grid(length, spacing):

@@ -229,8 +229,8 @@ def compose_preview(images, cfg, frame, surfaces):
     return canvas
 
 
-def compose_world3d_preview(images,samples,cfg,frame):
-    """绘制定尺点云与各相机，并显示被保持图像的曝光帧。"""
+def compose_world3d_preview(images,samples,cfg,frame,*,tile_cache=None):
+    """绘制定尺点云与相机，复用本次导出中未换曝光的图块。"""
     layout=cfg['export']['layout']
     main=layout['main_width']
     caption,status=layout['caption_height'],layout['status_height']
@@ -242,7 +242,14 @@ def compose_world3d_preview(images,samples,cfg,frame):
         tag='Point cloud' if name=='point_cloud/view' else name
         if name in samples and samples[name]!=frame['source_index']:
             tag+=f"  [{samples[name]}]" if samples[name] is not None else '  [no sample]'
-        tile=_tile(image,tag,main,main,caption,background)
+        key=(tag,main,caption,background)
+        cached=tile_cache.get(name) if tile_cache is not None else None
+        if cached is not None and cached[0] is image and cached[1]==key:
+            tile=cached[2]
+        else:
+            tile=_tile(image,tag,main,main,caption,background)
+            if tile_cache is not None:
+                tile_cache[name]=(image,key,tile)
         canvas.paste(tile,((index%columns)*main,(index//columns)*(main+caption)))
     if status:
         ImageDraw.Draw(canvas).text((8,(main+caption)*rows+max(0,(status-12)//2)),

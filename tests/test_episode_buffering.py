@@ -156,18 +156,30 @@ def test_parallel_encoding_keeps_identical_packets_and_hdf5_calls_on_main_thread
         with ArrayArchiveWriter(tmp_path/f'{workers}.h5',settings,encoding_workers=workers) as writer:
             for index in range(2):
                 writer.write(index,arrays,{'state':np.arange(10,dtype=np.float64)},{})
+    path=tmp_path/'during.h5'
+    with ArrayArchiveWriter(path,settings,encoding_workers=2,encode_during_capture=True) as writer:
+        for index in range(5):
+            writer.write(index,arrays,{'state':np.arange(10,dtype=np.float64)},{})
+        assert writer._pending[0] is not None and len(writer._capture_pending)<4
+        assert writer.file is None and not writer.partial.exists()
+        writer.add_arrays(0,{'top/extra':np.array([5],np.uint8)})
     assert main in threads and len(threads)>2
-    with h5py.File(tmp_path/'1.h5','r') as first,h5py.File(tmp_path/'4.h5','r') as second:
+    with (h5py.File(tmp_path/'1.h5','r') as first,h5py.File(tmp_path/'4.h5','r') as second,
+          h5py.File(path,'r') as during):
         for index in range(2):
             for name in arrays:
                 key=f'frames/{index:08d}/arrays/{name}'
                 np.testing.assert_array_equal(first[key][:],second[key][:])
+                np.testing.assert_array_equal(first[key][:],during[key][:])
+    with ArrayArchiveReader(path) as reader:
+        np.testing.assert_array_equal(reader.array(0,'top/extra'),[5])
     for value in (0,-1,True,1.5):
         with pytest.raises(ValueError,match='encoding_workers'):
             load_config(overrides={'storage':{'encoding_workers':value}})
 
 
-def test_parallel_encoder_failure_releases_workers_without_publishing(tmp_path,monkeypatch):
+@pytest.mark.parametrize('encode_during_capture',(False,True))
+def test_parallel_encoder_failure_releases_workers_without_publishing(tmp_path,monkeypatch,encode_during_capture):
     import threading
     import data.array_archive as archive
     original=archive.encode_array
@@ -180,7 +192,18 @@ def test_parallel_encoder_failure_releases_workers_without_publishing(tmp_path,m
     monkeypatch.setattr(archive,'encode_array',encode)
     path=tmp_path/'failed.h5'
     with pytest.raises(RuntimeError,match='test encoding failure'):
-        with ArrayArchiveWriter(path,load_config()['storage']['numeric_export'],encoding_workers=4) as writer:
+        with ArrayArchiveWriter(path,load_config()['storage']['numeric_export'],encoding_workers=4,
+                                encode_during_capture=encode_during_capture) as writer:
             writer.write(0,{'force/a':np.zeros(8),'force/b':np.zeros(7)},{},{})
-    assert writer.closed and not writer.file.id.valid and not path.exists()
+    assert writer.closed and (writer.file is None or not writer.file.id.valid) and not path.exists()
     assert not any(thread.name.startswith('array-encode') for thread in threading.enumerate())
+
+
+def test_discard_joins_capture_encoder_without_opening_a_file(tmp_path):
+    path=tmp_path/'discard.h5'
+    writer=ArrayArchiveWriter(path,load_config()['storage']['numeric_export'],encoding_workers=2,
+                              encode_during_capture=True)
+    writer.write(0,{'top/rgb':np.zeros((16,16,3),np.uint8)},{},{})
+    writer.discard()
+    assert writer.closed and writer.file is None and writer._executor is None
+    assert not writer.partial.exists() and not path.exists()

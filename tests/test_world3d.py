@@ -19,7 +19,7 @@ from src.scene import SceneSpec, camera_frame
 from src.sensors import CameraSuite, FingerContactSensor
 from src.world3d import collect_world3d
 from src.world3d import collector
-from src.world3d.points import DepthCloud, SurfaceCloud
+from src.world3d.points import DepthCloud, SurfaceCloud, _voxel_indices
 from src.world3d.scene import fit_workspace_camera
 from src.world3d.tasks import TaskPolicy
 from vis import export_episode
@@ -96,6 +96,12 @@ def test_depth_cloud_applies_camera_axes_workspace_and_multi_view_voxels():
     assert points.dtype==np.float32 and colors.dtype==np.uint8
     images['fixed/depth_valid'][:]=images['wrist/depth_valid'][:]=False
     assert all(array.shape==(0,3) for array in cloud.sample(images,calibration))
+
+
+def test_dense_voxel_table_has_same_priority_order_and_cap_as_sorting():
+    keys=np.array([9,2,9,5,7,2,3,5])
+    for cap in (3,8):
+        np.testing.assert_array_equal(_voxel_indices(keys,cap,10),_voxel_indices(keys,cap))
 
 
 def test_finger_contact_sensor_measures_solved_world_force():
@@ -335,6 +341,7 @@ def test_real_episode_multicamera_and_numeric_copy(tmp_path,point_mode):
     report=collect_world3d(cfg,progress=None)
     assert report['completed'] and report['total_frames']==5
     path,=Path(report['output']).glob('cloth/*.h5')
+    assert not (path.parent/'assets').exists()
     with EpisodeReader(path) as reader:
         assert reader.file.attrs['group']=='random'
         assert reader.length==report['total_frames']

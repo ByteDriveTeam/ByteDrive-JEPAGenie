@@ -1,4 +1,4 @@
-"""统一紧凑回合读写、载荷/基准复用、直接帧回填和有界元数据缓存。
+"""统一紧凑回合读写、载荷复用、采集期间的有界内存编码和帧回填。
 
 模块: data/array_archive.py
 依赖: h5py, numpy, config, data.array_codec, data.hdf5_io, 标准库
@@ -92,7 +92,7 @@ class DeferredValues(MutableMapping):
 
 class ArrayArchiveWriter:
     """在线/离线统一紧凑写入器；支持整回合缓冲和同格式流式写入。"""
-    def __init__(self,path,settings,description=None,attributes=None,asset_bundle=None,write_mode='episode',flush_every=None,encoding_workers=None):
+    def __init__(self,path,settings,description=None,attributes=None,asset_bundle=None,write_mode='episode',flush_every=None,encoding_workers=None,*,encode_during_capture=False):
         self.path=project_path(path)
         self.partial=self.path.with_suffix('.partial.h5')
         self.settings=deepcopy(settings)
@@ -116,6 +116,8 @@ class ArrayArchiveWriter:
         self.flush_every=flush_every
         # 线程数只由调用方传入；不指定时无需创建线程池。
         self.encoding_workers=encoding_workers
+        self.encode_during_capture=encode_during_capture and write_mode=='episode'
+        self._capture_pending=deque()
         self._executor=None
         if self.path.exists() or self.partial.exists():
             raise FileExistsError(f'拒绝覆盖数值导出包: {self.path}')
@@ -248,8 +250,21 @@ class ArrayArchiveWriter:
         if self.write_mode == 'stream':
             self._write_frame(*entry)
         else:
-            self._pending_positions[index]=len(self._pending)
-            self._pending.append(entry)
+            position=len(self._pending)
+            self._pending_positions[index]=position
+            if self.encode_during_capture and not baselines:
+                workers=self.encoding_workers or 1
+                if workers==1:
+                    self._pending.append(self._encode_buffered_frame(*entry))
+                else:
+                    if self._executor is None:
+                        self._executor=ThreadPoolExecutor(max_workers=workers,thread_name_prefix='array-encode')
+                    self._capture_pending.append((position,self._executor.submit(self._encode_buffered_frame,*entry)))
+                    self._pending.append(None)
+                    if len(self._capture_pending)>=2*workers:
+                        self._collect_buffered_frame()
+            else:
+                self._pending.append(entry)
         self._indices.add(index)
         self.original_bytes+=size
         if self.write_mode == 'stream' and self.flush_every and len(self._indices)%self.flush_every == 0:
@@ -262,6 +277,8 @@ class ArrayArchiveWriter:
         copied={name:np.array(value,copy=True) for name,value in arrays.items()}
         if self.write_mode == 'episode':
             position=self._pending_positions[index]
+            while self._pending[position] is None:
+                self._collect_buffered_frame()
             frame_index,values,physics,metadata,baselines=self._pending[position]
             if values.keys() & copied.keys():
                 raise ValueError('模态已存在，拒绝覆盖')
@@ -280,6 +297,25 @@ class ArrayArchiveWriter:
         """用共享编码器压缩一帧，写入已打开的同一 HDF5 文件。"""
         jobs=self._prepare_jobs(arrays,physics,baselines)
         self._commit_frame(index,metadata_json,self._encode_jobs(jobs))
+
+    def _encode_buffered_frame(self,index,arrays,physics,metadata,baselines):
+        """把独立帧压成内存载荷，采集过程中不打开 HDF5。"""
+        jobs=self._prepare_jobs(arrays,physics,baselines)
+        packed={'arrays':{},'physics':{}}
+        for path,packet in self._encode_jobs(jobs):
+            category,name=path.split('/',1)
+            packed[category][name]=_EncodedArray(packet,len(packet))
+        return index,packed['arrays'],packed['physics'],metadata,baselines
+
+    def _collect_buffered_frame(self):
+        position,future=self._capture_pending.popleft()
+        self._pending[position]=future.result()
+
+    def _stop_encoder(self):
+        if self._executor is not None:
+            self._executor.shutdown(wait=True,cancel_futures=True)
+            self._executor=None
+        self._capture_pending.clear()
 
     def _prepare_jobs(self,arrays,physics,baselines):
         """HDF5 基准只在拥有文件的线程准备；每帧合并成一个编码任务。"""
@@ -335,6 +371,7 @@ class ArrayArchiveWriter:
         """释放尚未写盘的回合缓冲。"""
         if self.closed or self.file is not None:
             raise RuntimeError('仅支持丢弃尚未打开 HDF5 的回合')
+        self._stop_encoder()
         self._pending.clear()
         self._pending_positions.clear()
         self._raw_baselines.clear()
@@ -347,9 +384,14 @@ class ArrayArchiveWriter:
     def __exit__(self,kind,value,trace):
         started=time.perf_counter()
         try:
+            if self.encode_during_capture:
+                while self._capture_pending:
+                    self._collect_buffered_frame()
+                self._stop_encoder()
             if self.file is None:
                 self._open_file()
-            if self.write_mode == 'episode' and self.encoding_workers is not None and self.encoding_workers > 1:
+            if (self.write_mode=='episode' and not self.encode_during_capture and
+                    self.encoding_workers is not None and self.encoding_workers>1):
                 self._executor=ThreadPoolExecutor(max_workers=self.encoding_workers,thread_name_prefix='array-encode')
             pending=deque()
             def commit_one():
@@ -376,9 +418,7 @@ class ArrayArchiveWriter:
             else:
                 self.file.flush()
         finally:
-            if self._executor is not None:
-                self._executor.shutdown(wait=True,cancel_futures=True)
-                self._executor=None
+            self._stop_encoder()
             if self.file is not None and self.file.id.valid:
                 self.file.close()
             self._pending.clear();self._pending_positions.clear();self._raw_baselines.clear();self._encoded_baselines.clear()

@@ -25,7 +25,7 @@
 - `src/control/__init__.py` — 导出动作、任务指标及控制器接口。
 - `src/control/policy.py` — 实现默认几何反馈、可选预测推动、持续随机 WASD 及按动作段混合探索。
 - `src/sensors/__init__.py` — 导出相机模态、联合渲染、稠密力估计和指端接触力接口。
-- `src/sensors/camera.py` — 生成对齐相机模态、标定和深度基准，并支持世界工作区裁剪。
+- `src/sensors/camera.py` — 生成对齐相机模态、标定和深度基准，复用同尺寸离屏资源与固定机位裁剪光线。
 - `src/sensors/contact.py` — 将当帧求解的碰撞力按指端汇总为法向载荷和世界系合力。
 - `src/sensors/rendering.py` — 使用公开 OpenGL 接口联合绘制和读回 Depth/Seg，兼容独立相机模态。
 - `src/sensors/force.py` — 按穿透权重生成力图，复用网格/工作区并跳过无接触面计算。
@@ -36,22 +36,22 @@
 - `src/world3d/scene.py` — 组装 ALOHA 任务场景、按工作区取景的相机和环境光。
 - `src/world3d/control.py` — 解算有界双臂动作，通过关节执行器和抓持力推动物理仿真。
 - `src/world3d/tasks.py` — 定义任务分阶段策略、失败恢复、分段偏好随机动作及物理成功条件。
-- `src/world3d/points.py` — 直接采样刚体和柔体，或反投影融合多视角 RGB-D，按任务框裁剪着色点云。
+- `src/world3d/points.py` — 直接采样几何或反投影融合 RGB-D，裁剪并按体素取样后着色。
 - `src/reconstruction/__init__.py` — 导出统一帧解析、派生数据及几何光流接口。
 - `src/reconstruction/resolver.py` — 按需加载状态/仿真资源，以载荷或一次量化结果补齐同格式回合。
 - `src/reconstruction/flow.py` — 按逐几何姿态计算前向光流，精确匹配后复用静态投影并逐帧检查可见性。
 - `src/reconstruction/cache.py` — 校验源文件、渲染参数和数值精度，跨编码表示复用完整派生缓存。
 - `data/__init__.py` — 导出回合、资产、紧凑数值包、标准化与训练数据接口。
-- `data/storage.py` — 适配统一紧凑采集、延迟资产绑定、延迟物理读取、并发资产发布及旧版兼容。
+- `data/storage.py` — 适配紧凑采集与延迟物理读取，支持自包含资产、共享资产发布和旧版兼容。
 - `data/hdf5_io.py` — 将完整内存 HDF5 镜像单次写为新磁盘文件并拒绝覆盖。
 - `data/array_codec.py` — 编解码 RGB/深度/光流及无损数组，复用一次量化整数并校验载荷。
-- `data/array_archive.py` — 统一紧凑读写、内存回合丢弃、延迟视图、有界按帧编码和载荷复用。
+- `data/array_archive.py` — 统一紧凑读写、采集期间有界内存编码、延迟视图和载荷复用。
 - `data/checks/__init__.py` — 导出输出帧数据契约检查。
 - `data/checks/frame_checks.py` — 检查物理数组的维度、精度和有限性。
 - `vis/__init__.py` — 导出单回合与数据集批量可视化接口。
 - `vis/export.py` — 通过统一解析器按需导出数值/视频，复用同设置载荷并跳过无消费者的显示图。
 - `vis/batch.py` — 递归发现回合，有界并行导出并按源顺序记录成功、跳过和失败清单。
-- `vis/presentation.py` — 生成深度、标签和光流显示图，管理相机与点云组合布局。
+- `vis/presentation.py` — 生成深度、标签和光流显示图，管理组合布局及重复曝光图块复用。
 - `vis/world3d.py` — 定尺显示记录点云，并沿用低频点云和相机的最近源帧。
 - `scripts/__init__.py` — 声明独立验证与外部示例脚本包。
 - `scripts/external_example.py` — 演示外部场景工厂和状态式动作插件。
@@ -68,7 +68,7 @@
 - `tests/test_optical_flow.py` — 验证光流投影、缓存失效、相机运动、可见性、标签与着色契约。
 - `tests/test_scene_coverage.py` — 验证采样/探索/动态目标、无预演反馈及预测工作区隔离。
 - `tests/test_array_archive.py` — 验证数值误差、基准/载荷复用校验、物理无损及新旧格式兼容。
-- `tests/test_episode_buffering.py` — 验证内存缓冲、稀疏帧直接回填、单次写盘、并行一致和 HDF5 线程约束。
+- `tests/test_episode_buffering.py` — 验证采集期间编码和回合丢弃、稀疏回填、单次写盘和 HDF5 线程约束。
 - `tests/test_unified_episode.py` — 验证在线/离线编码一致、独立资产、稀疏帧号、旧版迁移和相机/精度覆盖。
 - `tests/test_target_visibility.py` — 验证目标隐藏贯穿采集/重建/导出/缓存与外部场景，目标仅保留元数据。
 - `tests/test_collection_pipeline.py` — 验证联合渲染精度、固定编码、回合重叠及各模态独立采集/重建/导出。

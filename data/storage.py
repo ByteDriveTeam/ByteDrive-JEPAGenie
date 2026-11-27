@@ -28,12 +28,11 @@ def _json(value):
     return json.dumps(value,ensure_ascii=False,separators=(',',':'),allow_nan=False)
 
 
-def save_bundle(root,spec,model):
-    """共享保存 XML、原始资产和精确编译模型；返回 SHA256 标识。"""
+def _bundle_contents(spec,model):
     buffer = np.empty(mujoco.mj_sizeModel(model),np.uint8)
     mujoco.mj_saveModel(model,None,buffer)
     description = _json(spec.description()).encode('utf-8')
-    entries = {'scene.xml':spec.xml.encode('utf-8'),'model.mjb':buffer.tobytes(),'description.json':description}
+    entries = {'scene.xml':spec.xml.encode('utf-8'),'model.mjb':memoryview(buffer),'description.json':description}
     for name,content in spec.assets.items():
         asset_path = Path(name)
         if asset_path.is_absolute() or '..' in asset_path.parts:
@@ -42,15 +41,24 @@ def save_bundle(root,spec,model):
     digest = hashlib.sha256()
     for name,content in sorted(entries.items()):
         digest.update(name.encode()); digest.update(b'\x00'); digest.update(len(content).to_bytes(8,'little')); digest.update(content)
-    key = digest.hexdigest()
+    return digest.hexdigest(),entries
+
+
+def _write_bundle(target,entries):
+    with zipfile.ZipFile(target,'w',zipfile.ZIP_DEFLATED,compresslevel=6) as archive:
+        for name,content in entries.items():
+            archive.writestr(name,content)
+
+
+def save_bundle(root,spec,model):
+    """共享保存 XML、原始资产和精确编译模型；返回 SHA256 标识。"""
+    key,entries=_bundle_contents(spec,model)
     assets = Path(root)/'assets'; assets.mkdir(parents=True,exist_ok=True)
     path = assets/(key+'.zip')
     if not path.exists():
         temporary = path.with_suffix('.'+uuid.uuid4().hex+'.partial')
         try:
-            with zipfile.ZipFile(temporary,'w',zipfile.ZIP_DEFLATED,compresslevel=6) as archive:
-                for name,content in entries.items():
-                    archive.writestr(name,content)
+            _write_bundle(temporary,entries)
             if not path.exists():
                 try:
                     temporary.replace(path)
@@ -72,7 +80,7 @@ def frame_metadata(frame,calibration,sources,diagnostics,flow_pair=None):
 
 class EpisodeWriter:
     """在线采集适配器；与离线合成共用 ArrayArchiveWriter 编码。"""
-    def __init__(self,path,cfg,bundle_id,spec,seed):
+    def __init__(self,path,cfg,bundle_id,spec,seed,*,encode_during_capture=False):
         from config import load_export_config
         from .array_archive import ArrayArchiveWriter
         self.path=Path(path)
@@ -98,7 +106,8 @@ class EpisodeWriter:
             attributes.pop('bundle_id')
         self.archive=ArrayArchiveWriter(self.path,settings,spec.description(),attributes,bundle,
                                        cfg['storage'].get('write_mode','episode'),cfg['storage']['flush_every'],
-                                       effective['storage']['encoding_workers'])
+                                       effective['storage']['encoding_workers'],
+                                       encode_during_capture=encode_during_capture)
 
     @property
     def file(self):
@@ -109,11 +118,13 @@ class EpisodeWriter:
         self.archive.set_attributes(**values)
 
     def attach_bundle(self, spec, model):
-        """为确定要保存的内存回合绑定场景资产。"""
+        """把延迟绑定的场景资产直接内嵌到自包含的回合。"""
         if not self._needs_bundle or self.closed:
             raise RuntimeError('仅可为开放的延迟资产回合绑定一次资产')
-        key=save_bundle(self.path.parent,spec,model)
-        self.archive.asset_bundle=(self.path.parent/'assets'/(key+'.zip')).read_bytes()
+        key,entries=_bundle_contents(spec,model)
+        with io.BytesIO() as target:
+            _write_bundle(target,entries)
+            self.archive.asset_bundle=target.getvalue()
         self.set_attributes(bundle_id=key)
         self._needs_bundle=False
 
@@ -190,13 +201,16 @@ class EpisodeReader:
                 raise FileNotFoundError(f'缺失场景资产包: {bundle}')
             with zipfile.ZipFile(io.BytesIO(self.bundle_bytes)) as archive:
                 digest=hashlib.sha256()
+                scene={}
                 for name in sorted(archive.namelist()):
                     content=archive.read(name)
                     digest.update(name.encode()); digest.update(b'\x00'); digest.update(len(content).to_bytes(8,'little')); digest.update(content)
+                    if name in ('model.mjb','description.json'):
+                        scene[name]=content
                 if digest.hexdigest() != self.bundle_id:
                     raise ValueError('资产包内容哈希与回合记录不符')
-                self.model_bytes = archive.read('model.mjb')
-                self.description = json.loads(archive.read('description.json'))
+                self.model_bytes=scene['model.mjb']
+                self.description=json.loads(scene['description.json'])
             if self.file.attrs['mujoco_version'] != mujoco.__version__:
                 raise ValueError('精确回放要求与采集相同的 MuJoCo 版本')
             self.length = int(self.file.attrs['committed_frames'])
