@@ -14,7 +14,7 @@ from .presentation import modality_images
 
 
 class World3DDisplay:
-    """按固定任务框绘制点云，并为低频相机复用最近一次曝光。"""
+    """按固定任务框绘制点云，并为稀疏视图复用最近一次采样。"""
 
     point_view='point_cloud/view'
     point_position='point_cloud/xyz'
@@ -35,6 +35,7 @@ class World3DDisplay:
                     self.camera_paths[f'{camera}/{label}']=path
         self.camera_cache={}
         if self.has_points:
+            self.point_cache=(-1,None)
             # 使用同一个正交视点和比例，避免物体运动时自动取景漂移。
             view=np.array([1.,-1.5,1.2])
             view/=np.linalg.norm(view)
@@ -67,6 +68,22 @@ class World3DDisplay:
             image.reshape(-1,3)[indices]=colors[point_ids]
         return image
 
+    def _point_sample(self,index,arrays):
+        if self.point_position in arrays:
+            image=self._point_image(arrays[self.point_position],arrays.get(self.point_color))
+            self.point_cache=(index,image)
+            return self.point_cache
+        previous,image=self.point_cache
+        if previous>=index:
+            previous,image=-1,None
+        for sample in range(index-1,previous,-1):
+            points=self.reader.modality(sample,self.point_position)
+            if points is not None:
+                colors=self.reader.modality(sample,self.point_color) if self.has_colors else None
+                self.point_cache=(sample,self._point_image(points,colors))
+                return self.point_cache
+        return previous,image if image is not None else self._point_image(None,None)
+
     def _camera_image(self,index,name,images):
         if name in images:
             self.camera_cache[name]=(index,images[name])
@@ -91,12 +108,11 @@ class World3DDisplay:
         return previous,image
 
     def frame(self,index,arrays,images):
-        """返回固定布局的显示图和相机图像各自的源帧号。"""
+        """返回固定布局的显示图和各自的源帧号。"""
         shown,samples={},{}
         if self.has_points:
-            points=arrays.get(self.point_position)
-            colors=arrays.get(self.point_color)
-            shown[self.point_view]=self._point_image(points,colors)
+            source,shown[self.point_view]=self._point_sample(index,arrays)
+            samples[self.point_view]=int(self.reader.source_indices[source]) if source>=0 else None
         for name in self.camera_paths:
             source,shown[name]=self._camera_image(index,name,images)
             samples[name]=int(self.reader.source_indices[source]) if source>=0 else None

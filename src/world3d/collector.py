@@ -21,10 +21,10 @@ from data import EpisodeWriter
 from src.execution import episode_map
 from src.physics import snapshot
 from src.scene.checks import validate_aloha_assets
-from src.sensors import CameraSuite
+from src.sensors import CameraSuite, FingerContactSensor
 
 from .control import ArmControl
-from .points import SurfaceCloud
+from .points import DepthCloud, SurfaceCloud
 from .scene import build_scene, environment_lights
 from .tasks import TaskPolicy
 
@@ -81,6 +81,31 @@ def world_cameras(model,settings,description,entities):
                        geom_groups=(0,1,2),flex_entities=flex,workspace=description['workspace'])
 
 
+def _render_observation(cameras,obs,index,terminal,cloud_sources):
+    """每台相机在同一帧只渲染一次，单独标记只供点云消费的图像。"""
+    by_modalities={}
+    transient=set()
+    for name,camera in cameras.cameras.items():
+        modalities=set(camera['modalities']) if index%camera['every']==0 or terminal else set()
+        if name in cloud_sources:
+            for modality in {'rgb','depth'}-modalities:
+                transient.add(f'{name}/{modality}')
+                if modality=='depth':
+                    transient.add(f'{name}/depth_valid')
+            modalities.update(('rgb','depth'))
+        if modalities:
+            by_modalities.setdefault(frozenset(modalities),[]).append(name)
+    model=cameras.model
+    clip=(model.vis.map.znear,model.vis.map.zfar)
+    rendered={}
+    try:
+        for modalities,names in by_modalities.items():
+            rendered.update(cameras.render(obs,modalities,camera_names=names))
+    finally:
+        model.vis.map.znear,model.vis.map.zfar=clip
+    return rendered,transient
+
+
 def _attempt(cfg,task,attempt_group,seed,path,failure_capacity):
     settings=cfg['world3d']
     simulation=cfg['simulation']
@@ -93,13 +118,20 @@ def _attempt(cfg,task,attempt_group,seed,path,failure_capacity):
     if task=='box':
         data.qpos[model.joint('lid_hinge').qposadr]=3.10
     control=ArmControl(model,data,settings,spec.task['workspace'])
+    contact_sensor=FingerContactSensor(model,control.finger_sites)
     control.initialize()
     counters={'physics_steps':0,'simulated_frames':0,'point_s':0.,'render_s':0.}
     if not _advance(control,None,round(simulation['settle_s']*simulation['physics_hz']),counters):
         return None,dict(counters,status=counters['invalid_reason'],seed=seed)
     data.time=0
-    cloud=SurfaceCloud(model,data,*spec.task['workspace'],settings['point_spacing_m'],settings['max_points'],
-                       environment_lights(settings),top_only=spec.task['point_cloud']['top_only_geoms'])
+    point_settings=spec.task['point_cloud']
+    geometry_cloud=depth_cloud=None
+    if point_settings['mode']=='geometry':
+        geometry_cloud=SurfaceCloud(model,data,*spec.task['workspace'],settings['point_spacing_m'],settings['max_points'],
+                                    environment_lights(settings),top_only=point_settings['top_only_geoms'])
+    elif point_settings['mode']=='depth':
+        depth_cloud=DepthCloud(spec.task['workspace'],settings['point_spacing_m'],settings['max_points'],
+                               point_settings['cameras'])
     policy=TaskPolicy(control,spec.task,attempt_group,np.random.default_rng(policy_seed),settings)
     writer=EpisodeWriter(path,cfg,None,spec,seed)
     writer.set_attributes(pipeline='world3d',task=task,attempt_group=attempt_group,**_state_attributes(model))
@@ -132,24 +164,24 @@ def _attempt(cfg,task,attempt_group,seed,path,failure_capacity):
                     return None,dict(counters,status=outcome,seed=seed,discarded=True,
                                      failure_observed=policy.failure_frame is not None)
                 frame,obs=snapshot(model,data,list(spec.entities),'STOP' if terminal else 'CARTESIAN',terminal)
+                force,positions=contact_sensor.sample(obs,frame['contacts'])
+                arrays={ARM_ACTION:action,ARM_STATE:control.observed(),
+                        'robot/finger_contact_force':force,'robot/finger_contact_position':positions}
+                calibration=cameras.calibration(obs)
+                sample_depth=depth_cloud is not None and (index%point_settings['depth_every']==0 or terminal)
                 start=time.perf_counter()
-                xyz,colors=cloud.sample(obs)
-                counters['point_s']+=time.perf_counter()-start
-                arrays={POINT_POS:xyz,POINT_COLOR:colors,ARM_ACTION:action,ARM_STATE:control.observed()}
-                start=time.perf_counter()
-                clip=(model.vis.map.znear,model.vis.map.zfar)
-                try:
-                    by_modalities={}
-                    for name,camera in settings['cameras'].items():
-                        if camera['modalities'] and (index%camera['every']==0 or terminal):
-                            key=frozenset(camera['modalities'])
-                            by_modalities.setdefault(key,[]).append(name)
-                    for modalities,names in by_modalities.items():
-                        arrays.update(cameras.render(obs,modalities,camera_names=names))
-                finally:
-                    model.vis.map.znear,model.vis.map.zfar=clip
+                rendered,transient=_render_observation(cameras,obs,index,terminal,
+                                                       depth_cloud.camera_names if sample_depth else ())
                 counters['render_s']+=time.perf_counter()-start
-                writer.append(frame,arrays,{}, {},cameras.calibration(obs),event)
+                if geometry_cloud is not None or sample_depth:
+                    start=time.perf_counter()
+                    points=depth_cloud.sample(rendered,calibration) if sample_depth else geometry_cloud.sample(obs)
+                    arrays[POINT_POS],arrays[POINT_COLOR]=points
+                    counters['point_s']+=time.perf_counter()-start
+                for name in transient:
+                    rendered.pop(name)
+                arrays.update(rendered)
+                writer.append(frame,arrays,{}, {},calibration,event)
                 if terminal:
                     break
                 if not _advance(control,commands,substeps,counters):

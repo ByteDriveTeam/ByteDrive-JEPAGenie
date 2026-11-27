@@ -3,13 +3,13 @@
 模块: config/__init__.py
 依赖: PyYAML, config.schema
 读取配置: config/default.yaml 及显式覆盖
-对外接口: load_config, merge_config, load_export_config, target_is_hidden, project_path, ROOT
+对外接口: load_config, merge_config, load_export_config, target_is_hidden, project_path, world3d_workspace, ROOT
 """
 
 from copy import deepcopy
 from pathlib import Path
 import yaml
-from .schema import validate_config
+from .schema import validate_config, world3d_workspace
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -27,6 +27,9 @@ def project_path(path) -> Path:
 
 def _merge(base, override, prefix=''):
     for key, value in override.items():
+        if prefix=='world3d.point_cloud.' and key=='mode' and value is False:
+            # PyYAML 按 YAML 1.1 将未加引号的 off 解析为 False。
+            value='off'
         if key not in base:
             # 相机名称是用户定义的键；相机字段仍按模板验证。
             if prefix in ('cameras.', 'world3d.cameras.'):
@@ -35,6 +38,9 @@ def _merge(base, override, prefix=''):
                 base[key] = template
                 continue
             if prefix.startswith('world3d.limits.') and prefix.endswith('.quotas.'):
+                base[key] = value
+                continue
+            if key in ('lower','upper') and prefix.startswith('world3d.limits.') and prefix.count('.')==3:
                 base[key] = value
                 continue
             raise ValueError(f'未知配置字段: {prefix}{key}')
@@ -86,6 +92,9 @@ def load_export_config(recorded, overrides=None):
     result = deepcopy(recorded)
     current = load_config()
     if 'world3d' in result:
+        # 旧式回合没有点云模式字段，当时采集的是几何点云。
+        legacy_cloud={**current['world3d']['point_cloud'],'mode':'geometry'}
+        result['world3d'].setdefault('point_cloud',legacy_cloud)
         for key,value in current['world3d'].items():
             result['world3d'].setdefault(key,deepcopy(value))
     result['export'] = current['export']

@@ -1,13 +1,59 @@
-"""从 MuJoCo 当前几何直接采样任务工作区表面。
+"""从 MuJoCo 几何或同步 RGB-D 生成任务工作区内的彩色点云。
 
 模块: src/world3d/points.py
 依赖: mujoco, numpy
 读取配置: 调用方传入 world3d 采样参数
-对外接口: SurfaceCloud
+对外接口: SurfaceCloud, DepthCloud
 """
 
 import numpy as np
 import mujoco
+
+
+def _voxel_strides(lower,upper,spacing):
+    extents=np.ceil((upper-lower)/spacing).astype(np.int64)+1
+    return np.array((extents[1]*extents[2],extents[2],1),np.int64)
+
+
+def _voxel_indices(keys,max_points):
+    _,indices=np.unique(keys,return_index=True)
+    indices.sort()
+    if len(indices)>max_points:
+        indices=indices[np.linspace(0,len(indices)-1,max_points,dtype=np.intp)]
+    return indices
+
+
+class DepthCloud:
+    """按米制轴向深度反投影同一时刻的相机，合并到任务世界坐标。"""
+
+    def __init__(self,workspace,spacing,max_points,names):
+        self.lower,self.upper=np.asarray(workspace,dtype=np.float64)
+        self.spacing=spacing
+        self.max_points=max_points
+        self.camera_names=tuple(names)
+        self.voxel_strides=_voxel_strides(self.lower,self.upper,spacing)
+
+    def sample(self,images,calibration):
+        """使用量化前的米制深度和配准 RGB，无有效像素时返回空数组。"""
+        positions=[]
+        colors=[]
+        for name in self.camera_names:
+            camera=calibration[name]
+            intrinsics=camera['K']
+            y,x=np.nonzero(images[f'{name}/depth_valid'])
+            depth=images[f'{name}/depth'][y,x]
+            # 相机外参使用 OpenGL 坐标架，图像的 +Y 和深度的 +Z 与其相反。
+            rays=np.column_stack(((x-intrinsics[0][2])/intrinsics[0][0],
+                                  (intrinsics[1][2]-y)/intrinsics[1][1],np.full(len(y),-1.)))
+            rotation=np.asarray(camera['camera_to_world_R'])
+            xyz=(rays@rotation.T*depth[:,None]+camera['camera_to_world_t']).astype(np.float32)
+            inside=((xyz>=self.lower)&(xyz<=self.upper)).all(axis=1)
+            positions.append(xyz[inside])
+            colors.append(images[f'{name}/rgb'][y[inside],x[inside]])
+        points=np.concatenate(positions)
+        keys=np.floor((points-self.lower)/self.spacing).astype(np.int64)@self.voxel_strides
+        indices=_voxel_indices(keys,self.max_points)
+        return points[indices],np.concatenate(colors)[indices]
 
 
 def _grid(length, spacing):
@@ -131,8 +177,7 @@ class SurfaceCloud:
         self.spacing=spacing
         self.max_points=max_points
         self.lighting=lighting
-        extents=np.ceil((self.upper-self.lower)/self.spacing).astype(np.int64)+1
-        self.voxel_strides=np.array((extents[1]*extents[2],extents[2],1),np.int64)
+        self.voxel_strides=_voxel_strides(self.lower,self.upper,self.spacing)
         rng=np.random.default_rng(0)
         static=[]
         self.dynamic=[]
@@ -229,10 +274,7 @@ class SurfaceCloud:
             chunks.append(self._crop(points,normals,color,two_sided=dim==2))
         points,colors=self._join(chunks)
         keys=np.concatenate((self._voxel_keys(points),self.static_voxels))
-        _,indices=np.unique(keys,return_index=True)
-        indices=np.sort(indices)
-        if len(indices)>self.max_points:
-            indices=indices[np.linspace(0,len(indices)-1,self.max_points,dtype=np.intp)]
+        indices=_voxel_indices(keys,self.max_points)
         dynamic=indices[indices<len(points)]
         static=indices[len(dynamic):]-len(points)
         return (np.concatenate((points[dynamic],self.static_points[static])),

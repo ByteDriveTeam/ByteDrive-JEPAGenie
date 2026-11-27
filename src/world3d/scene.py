@@ -12,7 +12,7 @@ from itertools import product
 from xml.etree.ElementTree import Element, SubElement, fromstring, tostring
 
 import numpy as np
-from config import project_path
+from config import project_path, world3d_workspace
 from src.scene import SceneSpec, camera_frame
 
 ARM_NAMES=('left','right')
@@ -177,8 +177,7 @@ def _add_objects(task,world,rng):
 def build_scene(cfg,task,rng):
     """使用原版机器人 XML 资源，动态组装任务桌和传感器。"""
     settings=cfg['world3d']
-    limits=settings['limits'][task]
-    workspace=[limits['lower'],limits['upper']]
+    workspace=world3d_workspace(settings,task)
     path=project_path(settings['robot_assets'])
     xml,assets,license_text,actuator_xml,digest=_robot_assets(path)
     root=fromstring(xml)
@@ -269,8 +268,11 @@ def build_scene(cfg,task,rng):
                     'role':'table' if index==1 else ('robot' if index in (2,3) else 'object')}
               for index,name in enumerate(names,1)}
     entities['task_table']['class_name']='table'
+    point_cloud={'mode':'geometry','top_only_geoms':['worktop'],**settings.get('point_cloud',{})}
+    if point_cloud['mode']=='depth' and not point_cloud['cameras']:
+        point_cloud['cameras']=[name for name,camera in cameras.items() if camera['modalities']]
     description={'kind':'world3d','name':task,'workspace':workspace,'cameras':cameras,
-                 'point_cloud':{'top_only_geoms':['worktop']},**task_data}
+                 'point_cloud':point_cloud,**task_data}
     files={**assets,'aloha-LICENSE.txt':license_text,'aloha-original.xml':xml,
            'joint_position_actuators.xml':actuator_xml}
     return SceneSpec(tostring(root,encoding='unicode'),entities,[],description,files,

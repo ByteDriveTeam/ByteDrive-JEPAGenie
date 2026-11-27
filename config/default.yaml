@@ -182,61 +182,85 @@ export:
     # 远→近的 RGB 色带；固定深度对应固定颜色，不按对象或逐帧重新调色。
     color_stops: [[54, 45, 103], [47, 87, 143], [36, 135, 157], [61, 177, 148], [142, 200, 109], [224, 205, 92], [249, 231, 146]]
 
+# ALOHA 双臂采集。路径相对项目根目录，长度、角速度和时长分别使用 m、rad/s 和 s。
 world3d:
-  output: output/3dworldsimulator
-  robot_assets: output/3dws-menagerie/aloha
+  output: output/3dworldsimulator  # 每次采集自动创建一个 run 目录
+  robot_assets: output/3dws-menagerie/aloha  # 包含 aloha.xml、执行器 XML 和 LICENSE
   tasks: [assembly, cloth, pusht, box, rope, marker]
-  frame_hz: 50
-  success_hold_s: 0.20
-  phase_timeout_s: 5.0
-  max_speed_m_s: 0.18
-  max_rotation_rad_s: 2.0
-  ik_damping: 0.025
-  workspace_margin_m: 0.004
+  frame_hz: 50  # 动作、关节状态和指端力的记录频率，须整除 simulation.physics_hz
+  success_hold_s: 0.20  # 成功判据连续满足该时长后结束回合
+  phase_timeout_s: 5.0  # 专家策略单阶段的推进时限
+  max_speed_m_s: 0.18  # 末端平移限速
+  max_rotation_rad_s: 2.0  # 末端转动限速
+  ik_damping: 0.025  # 逆运动学阻尼
+  workspace_margin_m: 0.004  # 末端运动目标距有效任务边界的安全余量
+
+  # 夹爪开度为单指滑轨位置。抓持辅助参数用于物体跟随，指端力只读碰撞求解结果。
   servo:
     position_gains: [360, 1250, 950, 290, 430, 180]  # 腰、肩、肘、前臂滚转、腕角和腕滚转
     jaw_open_m: 0.024
     jaw_closed_m: 0.002
-    grasp_radius_m: 0.031
-    lead_m: 0.045
-    phase_tolerance_m: 0.016
+    grasp_radius_m: 0.031  # 抓持辅助触发的最大距离
+    lead_m: 0.045  # 位置命令可领先实测末端的最大距离
+    phase_tolerance_m: 0.016  # 专家阶段的末端到位判据
+    # 刚体抓持辅助的平移、转动增益及加速度限幅。
     linear_gain: 2600
     linear_damping: 48
     max_acceleration_m_s2: 52
     angular_gain: 600
     angular_damping: 44
     max_angular_acceleration_rad_s2: 260
-    hinge_grasp_gain: 195
+    hinge_grasp_gain: 195  # 可动盒盖抓持辅助的增益、阻尼和力上限
     hinge_grasp_damping: 2.2
     hinge_grasp_force_n: 7.0
   random_hold_s: [0.22, 0.62]  # 兼容已有配置；纯随机使用按帧动作偏好
-  random_preference_frames: 20
+  random_preference_frames: 20  # 每段重采目标和动作概率，此后逐帧从该分布抽样
   random_probability_ratio: 1.30  # 最大动作概率 / 最小动作概率
   random_action_offset_m: 0.015  # 候选动作相对该段目标的最大横向偏移
-  random_span_m: [0.085, 0.065, 0.064]
-  random_boundary_margin_m: 0.035
-  fault_random_hold_s: [0.25, 0.50]
-  random_grasp_probability: 0.45
-  point_spacing_m: 0.0025
-  max_points: 24576
-  camera_workspace_margin: 0.06  # 固定相机自动取景的视锥余量
-  light_intensity: 1.25
-  light_fill: 0.44
+  random_span_m: [0.085, 0.065, 0.064]  # 随机目标相对停靠点在 XYZ 各轴的最大偏移
+  random_boundary_margin_m: 0.035  # 随机目标距边界的余量上限
+  fault_random_hold_s: [0.25, 0.50]  # 混合专家中释放故障持续时间的范围
+  random_grasp_probability: 0.45  # 随机模式补选抓取目标的概率
+
+  point_cloud:
+    mode: depth  # depth 同步反投影 RGB-D，geometry 每帧直接采样几何，off 跳过点云
+    cameras: []  # depth 专用。空列表选用所有配置了图像模态的相机，也可指定相机名
+    depth_every: 5  # 每隔多少个输出帧采一次同步点云，末帧总会采，默认 10 Hz
+  point_spacing_m: 0.0025  # 两种点云的体素去重间距，也是几何表面采样间距
+  max_points: 24576  # 两种点云单次采样的最大点数
+  camera_workspace_margin: 0.06  # 固定机位自动取景时，给视锥增加的比例余量
+  light_intensity: 1.25  # 八方向环境灯的漫反射倍率
+  light_fill: 0.44  # 环境补光强度
+
+  # 六项任务默认共用世界 XYZ 盒。桌面 Z=0，X/Y 以桌面中心对称，覆盖 58×54 cm。
+  # 同时用于末端边界、固定机位取景、相机工作区裁剪和点云裁剪。
+  workspace:
+    lower: [-0.29, -0.27, -0.03]
+    upper: [ 0.29,  0.27,  0.28]
+
+  # 三组回合目标数、每个目标的额外尝试次数、两种专家共用的失败留存上限。
   quotas: {expert: 1, expert_mixed: 1, random: 1, retries: 4, failure_limit: 3}
+  # duration_s 是回合上限。可用 quotas 覆盖组别配额，也可用 lower/upper 覆盖共享边界。
   limits:
-    assembly: {duration_s: 45.0, lower: [-0.37, -0.125, -0.085], upper: [0.27, 0.15, 0.315], quotas: {}}
-    cloth: {duration_s: 45.0, lower: [-0.38, -0.19, -0.09], upper: [0.38, 0.29, 0.30], quotas: {}}
-    pusht: {duration_s: 30.0, lower: [-0.51, -0.40, -0.10], upper: [0.41, 0.40, 0.22], quotas: {}}
-    box: {duration_s: 40.0, lower: [-0.51, -0.38, -0.09], upper: [0.42, 0.40, 0.32], quotas: {}}
-    rope: {duration_s: 60.0, lower: [-0.38, -0.24, -0.09], upper: [0.38, 0.25, 0.33], quotas: {}}
-    marker: {duration_s: 50.0, lower: [-0.37, -0.23, -0.09], upper: [0.35, 0.23, 0.34], quotas: {}}
-  # 腕部相机的三个方向向量使用挂载 body 的局部坐标。
+    assembly: {duration_s: 45.0, quotas: {}}
+    cloth: {duration_s: 45.0, quotas: {}}
+    pusht: {duration_s: 30.0, quotas: {}}
+    box: {duration_s: 40.0, quotas: {}}
+    rope: {duration_s: 60.0, quotas: {}}
+    marker: {duration_s: 50.0, quotas: {}}
+
+  # world 使用世界坐标，left/right 使用相应夹爪的局部坐标。
+  # position/lookat 是镜头位置和目标点，up 是画面向上方向，fovy 是垂直视场角（度）。
+  # near/far 是轴向深度裁剪面（米），every 是输出帧间隔，末帧总会记录已启用的图像。
+  # fit_workspace 仅对固定机位生效，自动替换 lookat 和 fovy。clip_workspace 裁掉框外像素。
+  # modalities: [] 关闭相机图像存档，仍可在 point_cloud.cameras 中显式选作深度源。
   cameras:
-    overhead: {mount: world, position: [0, 0, 1.40], lookat: [0, 0, 0], up: [0, 1, 0], fovy: 55, width: 256, height: 256, near: 0.01, far: 2.0, every: 5, modalities: [rgb, depth], fit_workspace: true, clip_workspace: true}
-    front_left: {mount: world, position: [-0.74, -0.93, 0.74], lookat: [0, 0, 0.05], up: [0, 0, 1], fovy: 52, width: 256, height: 192, near: 0.02, far: 2.5, every: 5, modalities: [rgb, depth], fit_workspace: true, clip_workspace: true}
-    front_right: {mount: world, position: [0.74, -0.93, 0.74], lookat: [0, 0, 0.05], up: [0, 0, 1], fovy: 52, width: 256, height: 192, near: 0.02, far: 2.5, every: 5, modalities: [rgb, depth], fit_workspace: true, clip_workspace: true}
-    wrist_left: {mount: left, position: [0.075, 0.04, 0.03], lookat: [0.19, 0, 0], up: [0, 0, 1], fovy: 65, width: 192, height: 144, near: 0.008, far: 1.2, every: 5, modalities: [], fit_workspace: false, clip_workspace: true}
-    wrist_right: {mount: right, position: [0.075, -0.04, 0.03], lookat: [0.19, 0, 0], up: [0, 0, 1], fovy: 65, width: 192, height: 144, near: 0.008, far: 1.2, every: 5, modalities: [], fit_workspace: false, clip_workspace: true}
+    overhead: {mount: world, position: [0, 0, 1.40], lookat: [0, 0, 0], up: [0, 1, 0], fovy: 55, width: 848, height: 480, near: 0.01, far: 2.0, every: 5, modalities: [rgb, depth], fit_workspace: true, clip_workspace: true}
+    front_left: {mount: world, position: [-0.74, -0.93, 0.74], lookat: [0, 0, 0.05], up: [0, 0, 1], fovy: 52, width: 848, height: 480, near: 0.02, far: 2.5, every: 5, modalities: [rgb, depth], fit_workspace: true, clip_workspace: true}
+    front_right: {mount: world, position: [0.74, -0.93, 0.74], lookat: [0, 0, 0.05], up: [0, 0, 1], fovy: 52, width: 848, height: 480, near: 0.02, far: 2.5, every: 5, modalities: [rgb, depth], fit_workspace: true, clip_workspace: true}
+    # 左右腕部使用相同局部机位。从指间上方斜看抓取区，保持夹爪在画面下沿。
+    wrist_left: {mount: left, position: [0.111, 0, 0.063], lookat: [0.189, 0, -0.010], up: [0, 0, 1], fovy: 65, width: 848, height: 480, near: 0.008, far: 1.2, every: 5, modalities: [rgb, depth], fit_workspace: false, clip_workspace: true}
+    wrist_right: {mount: right, position: [0.111, 0, 0.063], lookat: [0.189, 0, -0.010], up: [0, 0, 1], fovy: 65, width: 848, height: 480, near: 0.008, far: 1.2, every: 5, modalities: [rgb, depth], fit_workspace: false, clip_workspace: true}
 
 # 模型与训练不改变原始采集格式；torch 仅为训练依赖。
 model:

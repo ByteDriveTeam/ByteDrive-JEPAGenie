@@ -213,7 +213,11 @@ def export_episode(path,output=None,indices=None,video=None,save_arrays=True,der
                             append_video(name, image, 'videos/'+name+'.mp4')
                     entry = {'index':index,'time':float(frame['time']),'sources':sources}
                     if samples:
-                        entry['camera_samples']=samples
+                        camera_samples={name:source for name,source in samples.items() if name!=World3DDisplay.point_view}
+                        if camera_samples:
+                            entry['camera_samples']=camera_samples
+                        if World3DDisplay.point_view in samples:
+                            entry['point_cloud_sample']=samples[World3DDisplay.point_view]
                     if flow_pair is not None:
                         entry['flow_pair'] = {key:value for key,value in flow_pair.items() if key != 'calibration'}
                     manifest['frames'].append(entry)

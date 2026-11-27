@@ -9,8 +9,8 @@
 - `requirements-dev.txt` — 声明开发测试依赖。
 - `requirements-lock.txt` — 固定验收环境中的精确依赖版本。
 - `config/default.yaml` — 集中维护仿真、场景、传感、存储、导出及模型训练默认值。
-- `config/schema.py` — 校验统一配置的字段、范围与跨字段约束。
-- `config/__init__.py` — 提供统一加载、递归覆盖、目标隐藏/控制策略历史兼容及项目路径解析。
+- `config/schema.py` — 校验统一配置及跨字段约束，解析双臂任务的共享和局部工作区。
+- `config/__init__.py` — 提供统一加载、递归覆盖、历史回合配置兼容及项目路径解析。
 - `src/__init__.py` — 声明采集、世界模型与训练核心包职责。
 - `src/execution.py` — 有界调度独立回合进程，传播失败并回收资源，不传递仿真或文件句柄。
 - `src/cli.py` — 提供采集、重建、导出、离线统计、训练、验证及潜变量采样入口。
@@ -24,18 +24,19 @@
 - `src/physics/snapshot.py` — 记录同一时刻的完整状态、加速度、实体运动与接触结果。
 - `src/control/__init__.py` — 导出动作、任务指标及控制器接口。
 - `src/control/policy.py` — 实现默认几何反馈、可选预测推动、持续随机 WASD 及按动作段混合探索。
-- `src/sensors/__init__.py` — 导出相机模态、联合渲染和稠密力估计接口。
+- `src/sensors/__init__.py` — 导出相机模态、联合渲染、稠密力估计和指端接触力接口。
 - `src/sensors/camera.py` — 生成对齐相机模态、标定和深度基准，并支持世界工作区裁剪。
+- `src/sensors/contact.py` — 将当帧求解的碰撞力按指端汇总为法向载荷和世界系合力。
 - `src/sensors/rendering.py` — 使用公开 OpenGL 接口联合绘制和读回 Depth/Seg，兼容独立相机模态。
 - `src/sensors/force.py` — 按穿透权重生成力图，复用网格/工作区并跳过无接触面计算。
 - `src/recording/__init__.py` — 导出完整采集流程和外部记录会话。
 - `src/recording/collector.py` — 协调持续采集、目标事件、跨回合重叠/独立进程，管理物理和渲染资源。
 - `src/world3d/__init__.py` — 导出 ALOHA 双臂点云数据采集入口。
-- `src/world3d/collector.py` — 采集双臂轨迹、维护组别配额和帧计数、发布紧凑回合。
+- `src/world3d/collector.py` — 同步采集双臂轨迹、指端接触力及图像和点云，维护配额并发布紧凑回合。
 - `src/world3d/scene.py` — 组装 ALOHA 任务场景、按工作区取景的相机和环境光。
 - `src/world3d/control.py` — 解算有界双臂动作，通过关节执行器和抓持力推动物理仿真。
 - `src/world3d/tasks.py` — 定义任务分阶段策略、失败恢复、分段偏好随机动作及物理成功条件。
-- `src/world3d/points.py` — 直接采样刚体和柔体，复用静态采样和体素索引，支持桌板上表面采样。
+- `src/world3d/points.py` — 直接采样刚体和柔体，或反投影融合多视角 RGB-D，按任务框裁剪着色点云。
 - `src/reconstruction/__init__.py` — 导出统一帧解析、派生数据及几何光流接口。
 - `src/reconstruction/resolver.py` — 按需加载状态/仿真资源，以载荷或一次量化结果补齐同格式回合。
 - `src/reconstruction/flow.py` — 按逐几何姿态计算前向光流，精确匹配后复用静态投影并逐帧检查可见性。
@@ -51,7 +52,7 @@
 - `vis/export.py` — 通过统一解析器按需导出数值/视频，复用同设置载荷并跳过无消费者的显示图。
 - `vis/batch.py` — 递归发现回合，有界并行导出并按源顺序记录成功、跳过和失败清单。
 - `vis/presentation.py` — 生成深度、标签和光流显示图，管理相机与点云组合布局。
-- `vis/world3d.py` — 定尺渲染记录点云，并按源帧同步低频相机画面。
+- `vis/world3d.py` — 定尺显示记录点云，并沿用低频点云和相机的最近源帧。
 - `scripts/__init__.py` — 声明独立验证与外部示例脚本包。
 - `scripts/external_example.py` — 演示外部场景工厂和状态式动作插件。
 - `scripts/benchmark.py` — 关闭探索混合，测量固定种子下初始单目标反馈策略成功率。
@@ -59,7 +60,7 @@
 - `scripts/profile_replay.py` — 基于真实回合分开测量初始化、重建、导出及可选性能剖析。
 - `scripts/profile_pipeline.py` — 对单/多回合采集、冷重建和已存读取计时，支持实现快照及数值/载荷对照。
 - `tests/test_system.py` — 验证配置、随机化、加速度、接触力、存储及重建契约。
-- `tests/test_world3d.py` — 验证直接点云与桌面采样、分组配额、动作偏好、工作区相机及 3D 导出。
+- `tests/test_world3d.py` — 验证点云配置、共享和历史工作区、指端力、分组配额、工作区相机及 3D 导出。
 - `tests/test_clutter_segmentation.py` — 验证杂物物理、同类多实例和两种 Seg 独立采集及重建。
 - `tests/test_replay_performance_contract.py` — 验证力图/渲染/缓存契约、无重复帧读取和编码载荷复用。
 - `tests/test_visual_export.py` — 验证 RGB/Depth 主视图面积、深度增强及独立视频的原始尺寸和数值契约。

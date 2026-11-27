@@ -11,15 +11,15 @@ import pytest
 import imageio.v2 as imageio
 from PIL import Image
 
-from config import load_config, project_path
+from config import load_config, load_export_config, project_path, world3d_workspace
 from data import EpisodeReader, EpisodeWriter
 from src.physics import snapshot
 from src.reconstruction import reconstruct
 from src.scene import SceneSpec, camera_frame
-from src.sensors import CameraSuite
+from src.sensors import CameraSuite, FingerContactSensor
 from src.world3d import collect_world3d
 from src.world3d import collector
-from src.world3d.points import SurfaceCloud
+from src.world3d.points import DepthCloud, SurfaceCloud
 from src.world3d.scene import fit_workspace_camera
 from src.world3d.tasks import TaskPolicy
 from vis import export_episode
@@ -78,10 +78,76 @@ def test_tabletop_sampling_keeps_object_surfaces_and_physics():
     np.testing.assert_allclose(model.geom('worktop').size,[.2,.18,.03])
 
 
+def test_depth_cloud_applies_camera_axes_workspace_and_multi_view_voxels():
+    workspace=[[-.4,-.3,-.01],[.55,.3,.01]]
+    cloud=DepthCloud(workspace,.01,10,['fixed','wrist'])
+    intrinsics=[[2,0,1],[0,2,.5],[0,0,1]]
+    calibration={'fixed':{'K':intrinsics,'camera_to_world_R':np.eye(3),
+                          'camera_to_world_t':[0,0,1]},
+                 'wrist':{'K':intrinsics,'camera_to_world_R':[[0,-1,0],[1,0,0],[0,0,1]],
+                          'camera_to_world_t':[.25,.25,1]}}
+    images={'fixed/depth':np.ones((2,3),np.float32),'wrist/depth':np.ones((2,3),np.float32),
+            'fixed/depth_valid':np.array([[True,True,False],[False,True,False]]),
+            'wrist/depth_valid':np.array([[False,True,False],[False,True,False]]),
+            'fixed/rgb':np.full((2,3,3),96,np.uint8),'wrist/rgb':np.full((2,3,3),192,np.uint8)}
+    points,colors=cloud.sample(images,calibration)
+    np.testing.assert_array_equal(points,[[0,.25,0],[0,-.25,0],[.5,.25,0]])
+    np.testing.assert_array_equal(colors[:,0],[96,96,192])
+    assert points.dtype==np.float32 and colors.dtype==np.uint8
+    images['fixed/depth_valid'][:]=images['wrist/depth_valid'][:]=False
+    assert all(array.shape==(0,3) for array in cloud.sample(images,calibration))
+
+
+def test_finger_contact_sensor_measures_solved_world_force():
+    model=mujoco.MjModel.from_xml_string("""
+        <mujoco><worldbody>
+          <geom type="plane" size="1 1 .1"/>
+          <body name="finger" pos="0 0 .095"><freejoint/>
+            <geom type="sphere" size=".1" mass="1"/>
+            <site name="pad" pos="0 0 -.098"/>
+          </body>
+        </worldbody></mujoco>
+    """)
+    frame,observation=snapshot(model,mujoco.MjData(model),[],'STOP')
+    sensor=FingerContactSensor(model,[[model.site('pad').id]])
+    force,position=sensor.sample(observation,frame['contacts'])
+    assert force[0,0,0]>0
+    np.testing.assert_allclose(force[0,0,1:],[0,0,force[0,0,0]])
+    np.testing.assert_allclose(position[0,0],[0,0,-.003],atol=1e-8)
+    assert not sensor.sample(observation,frame['contacts'][:0])[0].any()
+
+
+def test_world3d_shared_bounds_accept_task_overrides_and_preserve_legacy_recordings(tmp_path):
+    shared_lower=load_config()['world3d']['workspace']['lower']
+    upper=[.32,.30,.32]
+    cloth_lower=[-.31,-.29,-.04]
+    cfg=load_config(overrides={'world3d':{'workspace':{'upper':upper},
+                                         'limits':{'cloth':{'lower':cloth_lower}}}})
+    world=cfg['world3d']
+    assert world['point_cloud']['mode']=='depth'
+    assert world3d_workspace(world,'cloth')==[cloth_lower,upper]
+    assert world3d_workspace(world,'box')==[shared_lower,upper]
+    # 历史回合禁用相机时仍应允许直接读取当时的几何点云。
+    world.pop('point_cloud')
+    world.pop('workspace')
+    for task in world['limits'].values():
+        task.update(lower=[-.5,-.3,-.1],upper=[.45,.30,.3])
+    for camera in world['cameras'].values():
+        camera['modalities']=[]
+    recorded=load_export_config(cfg)['world3d']
+    assert recorded['point_cloud']['mode']=='geometry'
+    assert world3d_workspace(recorded,'box')==[[-.5,-.3,-.1],[.45,.3,.3]]
+    override=tmp_path/'no-cloud.yaml'
+    override.write_text('world3d:\n  point_cloud: {mode: off}\n',encoding='utf-8')
+    assert load_config(override)['world3d']['point_cloud']['mode']=='off'
+
+
 def test_fixed_camera_fits_task_workspace_in_its_aspect_ratio():
     cfg=load_config()['world3d']
-    for limits in cfg['limits'].values():
-        workspace=[limits['lower'],limits['upper']]
+    for task in cfg['limits']:
+        workspace=world3d_workspace(cfg,task)
+        np.testing.assert_array_equal(workspace,[cfg['workspace']['lower'],cfg['workspace']['upper']])
+        np.testing.assert_array_equal(np.sum(workspace,axis=0)[:2],[0,0])
         corners=np.array(list(product(*zip(*workspace))))
         for camera in cfg['cameras'].values():
             if camera['mount']!='world':
@@ -142,10 +208,11 @@ def test_world3d_export_keeps_sparse_camera_timing_and_fixed_point_layout(tmp_pa
     for index in range(5):
         data.time=index/50
         frame,_=snapshot(model,data,[],'CARTESIAN',index==4)
-        arrays={'point_cloud/xyz':np.array([[.011*index,.01,.03],[.08,.09,.11]],np.float32),
-                'point_cloud/color':np.array([[155,30,25],[20,235,200]],np.uint8)}
+        arrays={}
         if index in (0,2,4):
-            arrays['overhead/rgb']=np.full((30,40,3),28+index*43,np.uint8)
+            arrays={'point_cloud/xyz':np.array([[.011*index,.01,.03],[.08,.09,.11]],np.float32),
+                    'point_cloud/color':np.array([[155,30,25],[20,235,200]],np.uint8),
+                    'overhead/rgb':np.full((30,40,3),28+index*43,np.uint8)}
         writer.append(frame,arrays,{}, {},{}, {})
     writer.attach_bundle(spec,model)
     writer.finish('timeout')
@@ -154,6 +221,7 @@ def test_world3d_export_keeps_sparse_camera_timing_and_fixed_point_layout(tmp_pa
     report=json.loads((root/'manifest.json').read_text(encoding='utf-8'))
     assert report['completed'] and report['pipeline']=='world3d'
     assert [row['camera_samples']['overhead/rgb'] for row in report['frames']]==[0,2,2]
+    assert [row['point_cloud_sample'] for row in report['frames']]==[0,2,2]
     images=[np.asarray(Image.open(root/f'preview_{index:08d}.png')) for index in [1,2,3]]
     assert all(image.shape==images[0].shape for image in images)
     assert np.any(images[1][:, :256]!=images[0][:, :256])
@@ -166,10 +234,12 @@ def test_world3d_export_keeps_sparse_camera_timing_and_fixed_point_layout(tmp_pa
         np.testing.assert_array_equal(video.get_data(1),video.get_data(2))
     with EpisodeReader(root/'arrays.h5') as reader:
         assert reader.modality(0,'overhead/rgb') is None
+        assert reader.modality(0,'point_cloud/xyz') is None
         assert reader.modality(1,'overhead/rgb').shape==(30,40,3)
     subset=export_episode(root/'arrays.h5',tmp_path/'subset',save_arrays=False)
     manifest=json.loads((subset/'manifest.json').read_text(encoding='utf-8'))
     assert [frame['camera_samples']['overhead/rgb'] for frame in manifest['frames']]==[None,2,2]
+    assert [frame['point_cloud_sample'] for frame in manifest['frames']]==[None,2,2]
 
 
 def test_quota_caps_failures_keeps_random_and_counts_published_frames(tmp_path,monkeypatch):
@@ -202,7 +272,7 @@ def test_quota_caps_failures_keeps_random_and_counts_published_frames(tmp_path,m
 
 def test_random_preferences_hold_for_twenty_frames_and_preserve_direction():
     settings=load_config()['world3d']
-    lower,upper=np.asarray([settings['limits']['pusht'][key] for key in ('lower','upper')])
+    lower,upper=np.asarray(world3d_workspace(settings,'pusht'))
     position=np.array([[-.168,-.054,.106],[.152,-.054,.106]])
     control=SimpleNamespace(model=None,data=None,lower=lower,upper=upper,safe_lower=lower+.004,
                             safe_upper=upper-.004,park=position.copy(),
@@ -249,15 +319,18 @@ def test_random_preferences_hold_for_twenty_frames_and_preserve_direction():
     assert len(draws)==60 and len({tuple(block) for block in blocks})==3
 
 
-def test_real_episode_multicamera_and_numeric_copy(tmp_path):
+@pytest.mark.parametrize('point_mode',('geometry','depth','off'))
+def test_real_episode_multicamera_and_numeric_copy(tmp_path,point_mode):
     default=load_config()['world3d']
     if not (project_path(default['robot_assets'])/'aloha.xml').is_file():
         pytest.skip('需要 README 指定的 ALOHA 资产')
     cameras={name:{'modalities':[]} for name in default['cameras']}
     cameras['overhead'].update(width=64,height=48,every=2,modalities=['depth'])
     cameras['wrist_left'].update(width=56,height=40,near=.023,far=.38,every=3,modalities=['rgb'])
+    cameras['wrist_right'].update(width=56,height=40)
     cfg=load_config(overrides={'world3d':{'output':str(tmp_path),'tasks':['cloth'],
         'max_points':512,'point_spacing_m':.012,'limits':{'cloth':{'duration_s':.08}},
+        'point_cloud':{'mode':point_mode,'depth_every':3,'cameras':['overhead','wrist_left','wrist_right']},
         'quotas':{'expert':0,'expert_mixed':0,'random':1,'failure_limit':0},'cameras':cameras}})
     report=collect_world3d(cfg,progress=None)
     assert report['completed'] and report['total_frames']==5
@@ -273,8 +346,21 @@ def test_real_episode_multicamera_and_numeric_copy(tmp_path):
         assert reader.modality(0,'overhead/depth').shape==(48,64)
         assert reader.frame(1)['calibration']['wrist_left']['near']==.023
         assert reader.modality(0,'robot/cartesian_action').shape==(2,10)
+        assert reader.modality(0,'robot/finger_contact_force').shape==(2,2,4)
+        assert reader.modality(0,'robot/finger_contact_position').shape==(2,2,3)
+        assert reader.modality(0,'overhead/rgb') is None
+        assert reader.modality(0,'wrist_left/depth') is None
+        assert reader.modality(0,'wrist_right/rgb') is None
+        if point_mode=='depth':
+            assert [frame for frame in range(reader.length) if reader.modality(frame,'point_cloud/xyz') is not None]==[0,3,4]
+            assert reader.modality(3,'overhead/depth') is None
         xyz=reader.modality(0,'point_cloud/xyz')
-        target=reconstruct(path,tmp_path/'points.h5',names=['point_cloud','robot'],indices=[0])
+        if point_mode=='off':
+            assert xyz is None and 'point_cloud/color' not in reader.modality_names()
+        else:
+            assert len(xyz)>0
+        names=['robot'] if point_mode=='off' else ['point_cloud','robot']
+        target=reconstruct(path,tmp_path/'points.h5',names=names,indices=[0])
     with EpisodeReader(target) as result:
         np.testing.assert_array_equal(result.modality(0,'point_cloud/xyz'),xyz)
         assert result.modality(0,'wrist_left/rgb') is None

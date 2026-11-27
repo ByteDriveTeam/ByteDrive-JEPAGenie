@@ -3,7 +3,7 @@
 模块: config/schema.py
 依赖: config.checks, 标准库
 读取配置: 全部
-对外接口: validate_config(cfg, *, include_learning=True) -> None
+对外接口: validate_config, world3d_workspace
 """
 
 import math
@@ -207,6 +207,13 @@ def validate_config(cfg: dict, *, include_learning=True) -> None:
         validate_learning_config(cfg)
 
 
+def world3d_workspace(settings,task):
+    """返回任务的有效世界 XYZ 边界；旧配置可直接提供逐任务边界。"""
+    shared=settings.get('workspace',{})
+    limit=settings['limits'][task]
+    return [limit.get(bound,shared.get(bound)) for bound in ('lower','upper')]
+
+
 def _validate_world3d(settings,positive):
     tasks=settings['tasks']
     if not isinstance(tasks,list) or not tasks or any(name not in settings['limits'] for name in tasks) or len(set(tasks))!=len(tasks):
@@ -266,16 +273,25 @@ def _validate_world3d(settings,positive):
         if not isinstance(value,list) or len(value)!=3 or any(type(x) not in (int,float) or not math.isfinite(x) for x in value):
             raise ValueError(f'{path} 必须是有限三维向量')
 
+    def workspace(bounds,path):
+        lower,upper=bounds
+        vector(lower,path+'.lower')
+        vector(upper,path+'.upper')
+        if any(hi-lo<=2*settings['workspace_margin_m'] for lo,hi in zip(lower,upper)):
+            raise ValueError(f'{path} 工作区小于控制边界余量')
+
+    if 'workspace' in settings:
+        shared=settings['workspace']
+        if not isinstance(shared,dict) or set(shared)!={'lower','upper'}:
+            raise ValueError('world3d.workspace 必须提供 lower 和 upper')
+        workspace((shared['lower'],shared['upper']),'world3d.workspace')
     vector(settings['random_span_m'],'world3d.random_span_m')
     for value in settings['random_span_m']:
         positive(value,'world3d.random_span_m')
     for task,limit in settings['limits'].items():
         path=f'world3d.limits.{task}'
         positive(limit['duration_s'],path+'.duration_s')
-        vector(limit['lower'],path+'.lower')
-        vector(limit['upper'],path+'.upper')
-        if any(upper-lower<=2*settings['workspace_margin_m'] for lower,upper in zip(limit['lower'],limit['upper'])):
-            raise ValueError(f'{path} 工作区小于控制边界余量')
+        workspace(world3d_workspace(settings,task),path)
         quotas(limit['quotas'],path+'.quotas')
     for name,camera in settings['cameras'].items():
         path=f'world3d.cameras.{name}'
@@ -293,6 +309,18 @@ def _validate_world3d(settings,positive):
         names=camera['modalities']
         if not isinstance(names,list) or any(value not in ('rgb','depth','seg_semantic','seg_instance') for value in names) or len(set(names))!=len(names):
             raise ValueError(f'{path}.modalities 包含重复或未知项')
+    if 'point_cloud' in settings:
+        cloud=settings['point_cloud']
+        if not isinstance(cloud,dict) or cloud.get('mode') not in ('geometry','depth','off'):
+            raise ValueError('world3d.point_cloud.mode 必须为 geometry、depth 或 off')
+        every=cloud.get('depth_every')
+        if type(every) is not int or every<1:
+            raise ValueError('world3d.point_cloud.depth_every 必须为正整数')
+        cameras=cloud.get('cameras')
+        if not isinstance(cameras,list) or any(not isinstance(name,str) or name not in settings['cameras'] for name in cameras) or len(set(cameras))!=len(cameras):
+            raise ValueError('world3d.point_cloud.cameras 必须为无重复的已配置相机列表')
+        if cloud['mode']=='depth' and not cameras and not any(camera['modalities'] for camera in settings['cameras'].values()):
+            raise ValueError('深度点云需要启用相机或在 world3d.point_cloud.cameras 显式选择相机')
 
 
 def _validate_clutter(clutter, scene, interval):

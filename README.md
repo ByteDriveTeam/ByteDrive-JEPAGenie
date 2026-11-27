@@ -4,7 +4,7 @@
 
 ## 双臂 3D 任务采集
 
-`collect-3d` 使用 ALOHA 2 采集论文附录 C 的装配、叠布、推 T、关盒盖、穿绳和插笔任务。工作区点云直接从 MuJoCo 几何采样。原有 `collect` 仍可用于 Push T 数据采集。
+`collect-3d` 使用 ALOHA 2 采集论文附录 C 的装配、叠布、推 T、关盒盖、穿绳和插笔任务。可记录多视角 RGB-D、双臂连续动作、指端接触力和工作区点云。原有 `collect` 仍可用于 Push T 数据采集。
 
 ```powershell
 git clone --filter=blob:none --sparse https://github.com/google-deepmind/mujoco_menagerie.git output/3dws-menagerie
@@ -19,6 +19,8 @@ git -C output/3dws-menagerie sparse-checkout set aloha
 world3d:
   tasks: [cloth]
   quotas: {expert: 0, expert_mixed: 0, random: 3}
+  workspace: {lower: [-0.29, -0.27, -0.03], upper: [0.29, 0.27, 0.28]}
+  point_cloud: {mode: depth, cameras: [overhead, wrist_left], depth_every: 5}
   limits:
     cloth: {duration_s: 4.0, quotas: {random: 5}}
   cameras:
@@ -26,17 +28,19 @@ world3d:
     wrist_left: {width: 160, height: 120, every: 5, modalities: [rgb, depth]}
 ```
 
-相机可新增名称，并可指定 `mount: world/left/right`、位置、朝向和模态。`modalities: []` 关闭该相机的图像；点云独立采样。运行结果及保存的总帧数写入本次运行目录中的 `summary.json`。可用 `src.cli inspect` 查看回合，也可用 `src.cli reconstruct <episode.h5> --modalities point_cloud,robot` 另存紧凑数组。数据格式详见[架构与数据契约](Doc/架构与数据契约.md)。
+默认启用顶视、左右前视和左右腕部五路 OpenGL RGB-D，以 848×480、10 Hz 采集。每路可分别覆盖尺寸、间隔、`mount`、位置、朝向和模态，也可新增名称。`modalities: []` 关闭该相机的图像存档。固定相机默认围绕任务框取景，`fit_workspace: false` 使用手动 `lookat` 与 `fovy`；`clip_workspace` 可逐相机控制画面裁剪。[论文相机布置](https://jwang771.github.io/3dworldsimulator/#how-it-works) · [公开数据采集规格](https://github.com/jwang771/3d-world-simulator/blob/main/docs/data.md#datasets)
 
-固定相机默认围绕点云工作区自动取景。`fit_workspace: false` 可使用手动设置的 `lookat` 与 `fovy`。`clip_workspace` 控制可见表面是否裁到同一个任务框，固定和腕部相机均可单独设置。
+`world3d.workspace.lower/upper` 设置六项任务共用的世界 XYZ 边界，单位是米，默认在 X/Y 上对称。个别任务可用 `world3d.limits.<任务名>.lower/upper` 覆盖任一侧边界。有效范围决定末端活动边界、固定相机自动取景和点云裁剪。
 
-点云默认以 `world3d.point_spacing_m: 0.0025` 采样，每帧最多保存 `world3d.max_points: 24576` 个 XYZ/RGB 点。桌板仅采样上表面。相机 RGB 使用 OpenGL 渲染，可通过 `world3d.light_intensity` 和 `world3d.light_fill` 调节场景补光。
+`world3d.point_cloud.mode` 默认为 `depth`，按 `depth_every` 同步反投影选定相机的 RGB-D。`cameras: []` 使用全部启用图像采集的相机，也可显式指定仅供点云使用的相机。`geometry` 每帧直接采样表面，桌板仅取上表面。`off` 关闭点云。两种采样模式同样使用 `world3d.point_spacing_m` 和 `world3d.max_points`，默认 2.5 mm 和 24,576 点。相机补光可通过 `world3d.light_intensity` 和 `world3d.light_fill` 调节。
+
+运行结果及保存的总帧数写入 `summary.json`。可用 `src.cli inspect` 查看回合，用 `src.cli reconstruct <episode.h5> --modalities robot` 转存动作、状态和接触力，启用点云的回合还能加入 `point_cloud`。[架构与数据契约](Doc/架构与数据契约.md)
 
 ```powershell
 .\.venv\Scripts\python.exe -B -m src.cli export <episode.h5> --output output/world3d-preview --preview-only
 ```
 
-3D 回合的组合视频包含固定视点的彩色点云、已采集的相机模态和帧时间。低频相机沿用最近曝光，并标明源帧号。使用 `--modalities point_cloud` 可单独查看点云，使用 `--video-mode both` 可另存各视图视频。独立点云视图默认是 512×512，由 `export.point_cloud_view_size` 设置。
+3D 回合的组合视频显示已采集的相机模态、启用的彩色点云和帧时间。低频相机与深度点云沿用最近采样，并标明源帧号。使用 `--modalities point_cloud` 可单独查看点云，使用 `--video-mode both` 可另存各视图视频。独立点云视图默认是 512×512，由 `export.point_cloud_view_size` 设置。
 
 模型、数据契约、依赖安装、离线统计、训练/续训及采样命令见 [模型与训练](Doc/模型与训练.md)。当前v3采用Patch内轻量卷积、动作AdaLN、时间RoPE和只读条件K/V，去噪时间按官方MeanFlow角频率及独立双MLP编码，损失含停止梯度自适应权重与稳定性监控；默认输入约2.44M、全模型约31.37M。旧v1/v2模型检查点需重新训练，采集数据及标准化/投影可复用。训练依赖为可选的 `.[train]`，采集不要求安装PyTorch。现有采集HDF5格式与原始模态精度保持不变。
 
