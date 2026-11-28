@@ -13,6 +13,9 @@ import mujoco
 from src.scene.model import load_factory
 
 
+FINGER_INNER_COSINE = 0.9
+
+
 class ForceEstimator:
     """逐几何体对分配法向和切向合力；每个接触仅归属一个传感面。"""
     def __init__(self,model,surfaces,cfg,sampler_plugin=None):
@@ -22,6 +25,15 @@ class ForceEstimator:
         self.coordinates = {}
         self._world_grids = {}
         self._surface_geoms={surface.name:model.geom(surface.geom).id for surface in surfaces}
+        self._contact_geoms={}
+        for surface in surfaces:
+            gid=self._surface_geoms[surface.name]
+            names=(gid,)
+            if surface.modality=='finger_contact' and not (model.geom_contype[gid] or model.geom_conaffinity[gid]):
+                body=model.geom_bodyid[gid]
+                siblings=np.flatnonzero(model.geom_bodyid==body)
+                names=tuple(siblings[(model.geom_contype[siblings]|model.geom_conaffinity[siblings])!=0])
+            self._contact_geoms[surface.name]=names
         self._weight_buffers={surface.name:np.empty(surface.resolution,np.float64) for surface in surfaces}
         self._field_buffers={surface.name:np.empty((*surface.resolution,3),np.float64) for surface in surfaces}
         for surface in surfaces:
@@ -107,6 +119,11 @@ class ForceEstimator:
         columns,rows=self.coordinates[surface.name]
         for position,force in records:
             projected=np.stack((u,v))@(position-center)
+            if surface.modality=='finger_contact':
+                # 求解接触点是两形状之间的代表点，边沿偏移投影到最邻近指腹格。
+                clamped=np.clip(projected,[columns[0],rows[-1]],[columns[-1],rows[0]])
+                position=position+(clamped-projected)@np.stack((u,v))
+                projected=clamped
             margin=1e-8*(1+np.max(np.abs(position-center)))
             extent=sigma*cutoff*pitch+margin
             xs=np.flatnonzero(np.abs(columns-projected[0]) <= extent[0])
@@ -125,26 +142,41 @@ class ForceEstimator:
         """返回 force/name 数组、逐面合力/退化诊断；contacts 来自保存的原始记录。"""
         active = [s for s in self.surfaces if s.modality in modalities]
         groups = defaultdict(list)
+        surfaces_by_geom = defaultdict(list)
         frames = {}
         for surface in active:
             gid = self._surface_geoms[surface.name]
             rotation = data.geom_xmat[gid].reshape(3,3)
             frames[surface.name] = (gid,rotation,rotation@surface.normal)
+            for contact_geom in self._contact_geoms[surface.name]:
+                surfaces_by_geom[contact_geom].append(surface)
         for contact in contacts:
             g1,g2 = int(contact[0]),int(contact[1])
+            if g1 not in surfaces_by_geom and g2 not in surfaces_by_geom:
+                continue
             contact_axes = contact[6:15].reshape(3,3)
             force_on_second = contact_axes.T@contact[15:18]
             if not np.any(force_on_second):
                 continue
             for own,other,sign in ((g1,g2,-1),(g2,g1,1)):
-                candidates = [s for s in active if frames[s.name][0] == own]
+                candidates = surfaces_by_geom.get(own)
                 if not candidates:
                     continue
                 # geom1 的外法线指向 geom2；相反方向用于 geom2。
                 outward = contact_axes[0] * (-sign)
                 surface = max(candidates,key=lambda s:float(frames[s.name][2]@outward))
-                if float(frames[surface.name][2]@outward) < 0.5:
+                minimum_cosine = FINGER_INNER_COSINE if surface.modality=='finger_contact' else 0.5
+                if float(frames[surface.name][2]@outward) < minimum_cosine:
                     continue  # 例如方块底面接触不应进入四侧力图。
+                gid,rotation,_=frames[surface.name]
+                if own!=gid:
+                    local=rotation.T@(contact[3:6]-data.geom_xpos[gid])-surface.center
+                    if abs(local@surface.u)>surface.size[0]/2 or abs(local@surface.v)>surface.size[1]/2:
+                        continue
+                if surface.modality=='finger_contact' and other>=0:
+                    bodies=self.model.geom_bodyid[[own,other]]
+                    if self.model.body_rootid[bodies[0]]==self.model.body_rootid[bodies[1]]:
+                        continue
                 groups[(surface.name,other)].append((contact[3:6],sign*force_on_second))
         by_surface=defaultdict(list)
         for (name,other),records in groups.items():
@@ -173,8 +205,14 @@ class ForceEstimator:
             for other,records in by_surface[surface.name]:
                 net = np.sum([force for _,force in records],axis=0)
                 values = basis@net
-                weights = self._penetration_weights(surface,data,other,points,u,v)
-                total=float(weights.sum())
+                # 柔体没有刚体 geom ID，网格没有内置 SDF。指腹都沿用接触点核估计。
+                raster_only=(surface.modality=='finger_contact' and
+                             (other<0 or self.model.geom_type[other]==mujoco.mjtGeom.mjGEOM_MESH))
+                if raster_only:
+                    total=0.
+                else:
+                    weights=self._penetration_weights(surface,data,other,points,u,v)
+                    total=float(weights.sum())
                 if total <= self.cfg['penetration_epsilon']:
                     weights=self._fallback_weights(surface,data,points,u,v,records)
                     total=float(weights.sum())

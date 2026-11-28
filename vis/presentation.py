@@ -239,7 +239,7 @@ def compose_world3d_preview(images,samples,cfg,frame,*,tile_cache=None):
     rows=max(1,math.ceil(len(images)/columns))
     canvas=Image.new('RGB',(main*columns,(main+caption)*rows+status),background)
     for index,(name,image) in enumerate(images.items()):
-        tag='Point cloud' if name=='point_cloud/view' else name
+        tag={'point_cloud/view':'Point cloud','robot/finger_contact_view':'Finger contact force'}.get(name,name)
         if name in samples and samples[name]!=frame['source_index']:
             tag+=f"  [{samples[name]}]" if samples[name] is not None else '  [no sample]'
         key=(tag,main,caption,background)

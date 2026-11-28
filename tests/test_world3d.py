@@ -1,9 +1,11 @@
 """验证双臂采集、工作区相机和点云视频导出。"""
 
 from itertools import product
+from dataclasses import replace
 import json
 from pathlib import Path
 from types import SimpleNamespace
+from xml.etree.ElementTree import Element,tostring
 
 import mujoco
 import numpy as np
@@ -15,13 +17,14 @@ from config import load_config, load_export_config, project_path, world3d_worksp
 from data import EpisodeReader, EpisodeWriter
 from src.physics import snapshot
 from src.reconstruction import reconstruct
-from src.scene import SceneSpec, camera_frame
-from src.sensors import CameraSuite, FingerContactSensor
+from src.scene import SceneSpec, SurfaceSpec, camera_frame
+from src.sensors import CameraSuite, FingerContactSensor, ForceEstimator
 from src.world3d import collect_world3d
 from src.world3d import collector
 from src.world3d.points import DepthCloud, SurfaceCloud, _voxel_indices
-from src.world3d.scene import fit_workspace_camera
-from src.world3d.tasks import TaskPolicy
+from src.world3d.control import ArmControl, Command, Grasp
+from src.world3d.scene import build_scene, fit_workspace_camera, _add_objects
+from src.world3d.tasks import Phase, TaskPolicy
 from vis import export_episode
 
 
@@ -104,6 +107,40 @@ def test_dense_voxel_table_has_same_priority_order_and_cap_as_sorting():
         np.testing.assert_array_equal(_voxel_indices(keys,cap,10),_voxel_indices(keys,cap))
 
 
+def test_initial_randomization_repeats_by_seed_and_sets_soft_shape_and_color():
+    cfg=load_config()['world3d']
+    settings=cfg['initial_randomization']
+    for task,limits in settings['tasks'].items():
+        def sample(seed):
+            world=Element('worldbody')
+            _,data,initial=_add_objects(task,world,np.random.default_rng(seed),settings,cfg['cloth'])
+            return world,data,initial
+
+        world,task_data,initial=sample(1)
+        repeated,_,repeat_metadata=sample(1)
+        _,_,different=sample(2)
+        assert tostring(world)==tostring(repeated) and initial==repeat_metadata
+        assert initial['translation_xy_m']!=different['translation_xy_m']
+        assert initial['rgba_palette']!=different['rgba_palette']
+        assert np.all(np.abs(initial['translation_xy_m'])<=limits['xy_m'])
+        assert abs(np.rad2deg(initial['yaw_rad']))<=limits['yaw_deg']
+        if task=='pusht':
+            delta=task_data['goal_yaw']-initial['yaw_rad']
+            assert abs(np.rad2deg(delta))<=settings['pusht_goal_delta_deg']
+        elif task in ('cloth','rope'):
+            points=np.fromstring(world.find('flexcomp').get('point'),sep=' ').reshape(-1,3)
+            if task=='cloth':
+                nx,ny=cfg['cloth']['mesh_size']
+                assert len(points)==nx*ny and np.ptp(points[:,2])==0
+                displaced=(points+task_data['cloth_initial_displacement']).reshape(ny,nx,3)
+                assert np.ptp(displaced[:,:,2])==pytest.approx(initial['cloth_wrinkle_height_m'])
+                np.testing.assert_allclose(np.linalg.norm(np.diff(displaced,axis=0),axis=2),.148/(ny-1),rtol=1e-5)
+                edge=np.asarray(task_data['fold_polygon'])[1]-np.asarray(task_data['fold_polygon'])[0]
+                assert edge[1]==0
+            else:
+                assert np.ptp(points[:,2])==pytest.approx(initial['rope_arch_m'])
+
+
 def test_finger_contact_sensor_measures_solved_world_force():
     model=mujoco.MjModel.from_xml_string("""
         <mujoco><worldbody>
@@ -121,6 +158,157 @@ def test_finger_contact_sensor_measures_solved_world_force():
     np.testing.assert_allclose(force[0,0,1:],[0,0,force[0,0,0]])
     np.testing.assert_allclose(position[0,0],[0,0,-.003],atol=1e-8)
     assert not sensor.sample(observation,frame['contacts'][:0])[0].any()
+
+
+def test_only_inner_pad_load_produces_a_dense_force_field():
+    model=mujoco.MjModel.from_xml_string("""
+        <mujoco><option gravity="0 0 0"/><worldbody>
+          <geom name="pad" type="box" size=".02 .015 .005"/>
+          <body pos="0 0 .014"><freejoint/><geom type="sphere" size=".01" mass="1"/></body>
+        </worldbody></mujoco>
+    """)
+    cfg=load_config()
+    surface=SurfaceSpec('finger','finger_contact','pad',[0,0,.005],[1,0,0],[0,1,0],[0,0,1],[.04,.03],[12,32])
+    estimator=ForceEstimator(model,[surface],cfg['force'])
+    data=mujoco.MjData(model)
+    frame,observation=snapshot(model,data,[],'STOP')
+    fields,diagnostics=estimator.estimate(observation,frame['contacts'],{'finger_contact'})
+    field=fields['force/finger']
+    assert field.shape==(12,32,3) and (field[:,:,0]>0).sum()>1
+    target=diagnostics['finger']['target_nuv_N']
+    assert target[0]>0
+    np.testing.assert_allclose(field.sum(axis=(0,1),dtype=np.float64),target,atol=1e-6)
+
+    data.qpos[2]=-.014
+    frame,observation=snapshot(model,data,[],'STOP')
+    assert len(frame['contacts']) and frame['contacts'][0,15]>0
+    fields,_=estimator.estimate(observation,frame['contacts'],{'finger_contact'})
+    assert not fields['force/finger'].any()
+
+
+def test_grip_requires_the_named_piece_between_both_solved_pad_contacts():
+    model=mujoco.MjModel.from_xml_string("""
+        <mujoco><option gravity="0 0 0"/><worldbody>
+          <geom name="pad_l" type="box" size=".02 .015 .003" pos="0 -.012 0" euler="-90 0 0"/>
+          <geom name="pad_r" type="box" size=".02 .015 .003" pos="0 .012 0" euler="90 0 0"/>
+          <body name="piece"><freejoint/><geom type="sphere" size=".01" mass="1"/></body>
+          <body name="other" pos=".1 0 0"><geom type="sphere" size=".01"/></body>
+        </worldbody></mujoco>
+    """)
+    data=mujoco.MjData(model)
+    servo=load_config()['world3d']['servo']
+    holder=SimpleNamespace(model=model,data=data,servo=servo,
+                           pad_owners={model.geom('pad_l').id:(0,0),model.geom('pad_r').id:(0,1)})
+    command=Command(np.zeros(3),True,Grasp('piece'))
+    idle=Command(np.zeros(3))
+    mujoco.mj_forward(model,data)
+    ArmControl.update_grips(holder,(command,idle))
+    assert holder.grips==['piece',None]
+    ArmControl.update_grips(holder,(replace(command,grasp=Grasp('other')),idle))
+    assert holder.grips==[None,None]
+    data.qpos[1]=.006
+    mujoco.mj_forward(model,data)
+    assert data.ncon==1
+    ArmControl.update_grips(holder,(command,idle))
+    assert holder.grips==[None,None]
+
+
+@pytest.mark.parametrize(('task','target'),[
+    ('assembly','plug'),('cloth','cloth_0'),('pusht','t_object'),('box','lid'),
+    ('rope','rope_0'),('marker','marker'),
+])
+def test_air_grasp_cannot_change_physics_in_any_world3d_task(task,target):
+    cfg=load_config()
+    settings=cfg['world3d']
+    if not (project_path(settings['robot_assets'])/'aloha.xml').is_file():
+        pytest.skip('需要 README 指定的 ALOHA 资产')
+    spec=build_scene(cfg,task,np.random.default_rng(4))
+    model=spec.compile()
+    assert not np.isin(model.eq_type,[mujoco.mjtEq.mjEQ_CONNECT,mujoco.mjtEq.mjEQ_WELD]).any()
+    state_flag=mujoco.mjtState.mjSTATE_INTEGRATION
+
+    def close_jaws(grasp):
+        data=mujoco.MjData(model)
+        control=ArmControl(model,data,settings,spec.task['workspace'])
+        control.park[:,2]=.2
+        control.initialize()
+        commands=tuple(Command(point.copy(),True,grasp) for point in control.positions())
+        counters={'physics_steps':0}
+        substeps=cfg['simulation']['physics_hz']//settings['frame_hz']
+        for _ in range(4):
+            control.apply(commands,1/settings['frame_hz'])
+            assert collector._advance(control,commands,substeps,counters)
+            assert control.grips==[None,None]
+        np.testing.assert_array_equal(data.ctrl[control.fingers],settings['servo']['jaw_closed_m'])
+        assert not data.qfrc_applied.any() and not data.xfrc_applied.any()
+        state=np.empty(mujoco.mj_stateSize(model,state_flag))
+        mujoco.mj_getState(model,data,state,state_flag)
+        return state
+
+    np.testing.assert_array_equal(close_jaws(Grasp(target)),close_jaws(None))
+
+
+def test_expert_retries_when_the_closed_jaws_do_not_have_the_requested_part():
+    settings=load_config()['world3d']
+    position=np.array([[0,0,.1],[.1,0,.1]])
+    commands=(Command(position[0],True,Grasp('plug')),Command(position[1]))
+    policy=TaskPolicy.__new__(TaskPolicy)
+    policy.group='expert'
+    policy.name='assembly'
+    policy.sequence=[Phase('grasp',commands)]
+    policy.phase_index=0
+    policy.phase_started=0.
+    policy.reached_at=None
+    policy.release_until=0.
+    policy.settings=settings
+    policy.data=SimpleNamespace(time=.2)
+    policy.control=SimpleNamespace(positions=lambda:position,grips=[None,None],
+                                   safe_lower=np.full(3,-.3),safe_upper=np.full(3,.3))
+    assert policy.choose(0,{})==commands
+    assert policy.reached_at is None
+    policy.control.grips=['socket',None]
+    policy.data.time=settings['phase_timeout_s']
+    retry=policy.choose(1,{})
+    assert policy.sequence is None and policy.phase_label=='retry_grasp'
+    assert all(not command.closed and command.grasp is None for command in retry)
+
+
+def test_box_recovers_from_lost_support_without_requesting_a_grasp(tmp_path):
+    defaults=load_config()['world3d']
+    if not (project_path(defaults['robot_assets'])/'aloha.xml').is_file():
+        pytest.skip('需要 README 指定的 ALOHA 资产')
+    cfg=load_config(overrides={'world3d':{
+        'output':str(tmp_path),'tasks':['box'],
+        'quotas':{'expert':0,'expert_mixed':1,'random':0,'retries':0,'failure_limit':1},
+        'limits':{'box':{'duration_s':12}},
+        'failure_templates':{'box':['lost_lid_support']},
+        'point_cloud':{'mode':'off'},
+        'cameras':{name:{'modalities':[]} for name in defaults['cameras']},
+    }})
+    result=collect_world3d(cfg,progress=None)
+    assert result['completed']
+    path,=Path(result['output']).glob('box/expert_mixed_*.h5')
+    with EpisodeReader(path) as reader:
+        assert reader.file.attrs['failure_template']=='lost_lid_support'
+        terminal=reader.frame(-1,lazy=True)['event']
+        index=terminal['failure_frame']
+        assert terminal['metrics']['success'] and 0<index<reader.length-1
+        events=[reader.frame(i,lazy=True)['event'] for i in range(reader.length)]
+        assert all(e['contact_grasps']==[None,None] for e in events)
+        assert all(e['requested_grasps']==[None,None] for e in events[:-1])
+        assert all(not reader.modality(i,'robot/cartesian_action')[:,8].any() for i in range(reader.length-1))
+        assert any(e['metrics']['lid_supports']>0 for e in events[:index])
+        failed=events[index]
+        assert failed['failure_type']=='lost_lid_support'
+        assert failed['metrics']['lid_supports']==0 and failed['metrics']['angle_rad']>.35
+        assert any(e['controller_stage']=='failure_random' for e in events[index+1:])
+        assert any(e['metrics']['lid_supports']>0 for e in events[index+1:])
+
+
+def test_failure_template_configuration_requires_supported_unique_choices():
+    for invalid in ([],['lost_lid_support','lost_lid_support'],['short_thread']):
+        with pytest.raises(ValueError,match=r'failure_templates\.box'):
+            load_config(overrides={'world3d':{'failure_templates':{'box':invalid}}})
 
 
 def test_world3d_shared_bounds_accept_task_overrides_and_preserve_legacy_recordings(tmp_path):
@@ -219,6 +407,9 @@ def test_world3d_export_keeps_sparse_camera_timing_and_fixed_point_layout(tmp_pa
             arrays={'point_cloud/xyz':np.array([[.011*index,.01,.03],[.08,.09,.11]],np.float32),
                     'point_cloud/color':np.array([[155,30,25],[20,235,200]],np.uint8),
                     'overhead/rgb':np.full((30,40,3),28+index*43,np.uint8)}
+        forces=np.zeros((2,2,12,32,3),np.float32)
+        forces[0,1,3:9,8:24]=[index*.006,-.015,.020]
+        arrays['robot/finger_contact_field']=forces
         writer.append(frame,arrays,{}, {},{}, {})
     writer.attach_bundle(spec,model)
     writer.finish('timeout')
@@ -234,6 +425,13 @@ def test_world3d_export_keeps_sparse_camera_timing_and_fixed_point_layout(tmp_pa
     assert report['videos']['combined']['fps']==50
     assert report['videos']['point_cloud/view']['representation']=='workspace_point_cloud'
     assert report['videos']['point_cloud/view']['width']==cfg['export']['point_cloud_view_size']
+    contact=report['videos']['robot/finger_contact_view']
+    assert contact['source_array']=='robot/finger_contact_field' and contact['units']=='N/cell'
+    scale=cfg['export']['finger_contact_scale_n']
+    assert contact['display_range']==[[0,scale],[-scale,scale],[-scale,scale]]
+    with imageio.get_reader(root/contact['path']) as video:
+        assert video.count_frames()==3
+        assert np.any(video.get_data(0)!=video.get_data(1))
     with imageio.get_reader(root/'videos/overhead/rgb.mp4') as video:
         assert video.count_frames()==3
         assert video.get_data(0).mean()<video.get_data(1).mean()
@@ -246,6 +444,10 @@ def test_world3d_export_keeps_sparse_camera_timing_and_fixed_point_layout(tmp_pa
     manifest=json.loads((subset/'manifest.json').read_text(encoding='utf-8'))
     assert [frame['camera_samples']['overhead/rgb'] for frame in manifest['frames']]==[None,2,2]
     assert [frame['point_cloud_sample'] for frame in manifest['frames']]==[None,2,2]
+    force_only=export_episode(source,tmp_path/'contact',indices=[0,4],save_arrays=False,
+                              video_mode='separate',modalities=['robot/finger_contact_field'])
+    report=json.loads((force_only/'manifest.json').read_text(encoding='utf-8'))
+    assert list(report['videos'])==['robot/finger_contact_view']
 
 
 def test_quota_caps_failures_keeps_random_and_counts_published_frames(tmp_path,monkeypatch):
@@ -355,6 +557,17 @@ def test_real_episode_multicamera_and_numeric_copy(tmp_path,point_mode):
         assert reader.modality(0,'robot/cartesian_action').shape==(2,10)
         assert reader.modality(0,'robot/finger_contact_force').shape==(2,2,4)
         assert reader.modality(0,'robot/finger_contact_position').shape==(2,2,3)
+        field=reader.modality(0,'robot/finger_contact_field')
+        assert field.shape==(2,2,12,32,3) and field.dtype==np.float32
+        model=reader.model()
+        assert model.opt.iterations==cfg['world3d']['cloth']['solver_iterations']
+        assert all(not (model.equality(i).name or '').startswith('grasp_') for i in range(model.neq))
+        assert reader.description['task']['grasp_model']=='contact'
+        state=mujoco.MjData(model)
+        mujoco.mj_setState(model,state,reader.frame(0)['state'],mujoco.mjtState.mjSTATE_INTEGRATION)
+        mujoco.mj_forward(model,state)
+        assert np.ptp(state.flexvert_xpos[:,2])>.012
+        assert not state.qfrc_applied.any() and not state.xfrc_applied.any()
         assert reader.modality(0,'overhead/rgb') is None
         assert reader.modality(0,'wrist_left/depth') is None
         assert reader.modality(0,'wrist_right/rgb') is None
@@ -370,4 +583,5 @@ def test_real_episode_multicamera_and_numeric_copy(tmp_path,point_mode):
         target=reconstruct(path,tmp_path/'points.h5',names=names,indices=[0])
     with EpisodeReader(target) as result:
         np.testing.assert_array_equal(result.modality(0,'point_cloud/xyz'),xyz)
+        np.testing.assert_array_equal(result.modality(0,'robot/finger_contact_field'),field)
         assert result.modality(0,'wrist_left/rgb') is None

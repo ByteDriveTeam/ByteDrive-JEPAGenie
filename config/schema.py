@@ -154,6 +154,8 @@ def validate_config(cfg: dict, *, include_learning=True) -> None:
     if export['depth_range_m'][0] == export['depth_range_m'][1]:
         raise ValueError('export.depth_range_m: 上界必须大于下界')
     positive(export['force_scale_n'], 'export.force_scale_n')
+    if 'finger_contact_scale_n' in export:
+        positive(export['finger_contact_scale_n'], 'export.finger_contact_scale_n')
     positive(export['video_fps'], 'export.video_fps')
     if 'instance_view' in export and export['instance_view'] not in ('flow', 'instance', 'both'):
         raise ValueError('export.instance_view: 必须为 flow/instance/both')
@@ -225,6 +227,8 @@ def _validate_world3d(settings,positive):
                 'max_rotation_rad_s','ik_damping','workspace_margin_m','point_spacing_m',
                 'max_points','light_intensity','light_fill'):
         positive(settings[key],f'world3d.{key}')
+    if 'max_joint_target_speed_rad_s' in settings:
+        positive(settings['max_joint_target_speed_rad_s'],'world3d.max_joint_target_speed_rad_s')
     if any(type(settings[key]) is not int for key in ('frame_hz','max_points')):
         raise ValueError('world3d.frame_hz 与 max_points 必须为整数')
     servo=settings['servo']
@@ -245,6 +249,23 @@ def _validate_world3d(settings,positive):
             positive(value,f'world3d.{key}')
         if values[0]>values[1]:
             raise ValueError(f'world3d.{key} 范围无效')
+    if 'failure_templates' in settings:
+        supported={
+            'assembly':{'off_axis_insertion','shallow_seating'},
+            'cloth':{'missed_edge','skewed_pull'},
+            'pusht':{'off_center_push','short_push'},
+            'box':{'partial_close_stop','lost_lid_support'},
+            'rope':{'missed_eye','short_thread'},
+            'marker':{'misaligned_insertion','shallow_insertion'},
+        }
+        library=settings['failure_templates']
+        if not isinstance(library,dict) or library.keys()!=supported.keys():
+            raise ValueError('world3d.failure_templates 必须覆盖六项任务')
+        for task,values in library.items():
+            if (not isinstance(values,list) or not values or
+                    any(not isinstance(value,str) or value not in supported[task] for value in values)
+                    or len(set(values))!=len(values)):
+                raise ValueError(f'world3d.failure_templates.{task} 有重复或未知模板')
     probability=settings['random_grasp_probability']
     if type(probability) not in (int,float) or not 0<=probability<=1:
         raise ValueError('world3d.random_grasp_probability 必须在 [0,1]')
@@ -293,6 +314,52 @@ def _validate_world3d(settings,positive):
         positive(limit['duration_s'],path+'.duration_s')
         workspace(world3d_workspace(settings,task),path)
         quotas(limit['quotas'],path+'.quotas')
+    if 'initial_randomization' in settings:
+        initial=settings['initial_randomization']
+        if set(initial['tasks'])!=set(settings['limits']):
+            raise ValueError('world3d.initial_randomization.tasks 必须覆盖所有任务')
+        for task,values in initial['tasks'].items():
+            xy=values['xy_m']
+            if not isinstance(xy,list) or len(xy)!=2:
+                raise ValueError(f'{task}.xy_m 必须有两个半幅')
+            for axis in xy:
+                if type(axis) not in (int,float) or not math.isfinite(axis) or axis<0:
+                    raise ValueError(f'{task}.xy_m 必须为有限非负数')
+            if type(values['yaw_deg']) not in (int,float) or not 0<=values['yaw_deg']<=180:
+                raise ValueError(f'{task}.yaw_deg 必须在 [0,180]')
+        for key,limit in (('rope_arch_m',.1),('saturation',1),('value',1)):
+            values=initial[key]
+            if not isinstance(values,list) or len(values)!=2 or not all(type(x) in (int,float) for x in values) or not 0<=values[0]<=values[1]<=limit:
+                raise ValueError(f'world3d.initial_randomization.{key} 区间无效')
+        delta=initial['pusht_goal_delta_deg']
+        if type(delta) not in (int,float) or not 0<=delta<=180:
+            raise ValueError('world3d.initial_randomization.pusht_goal_delta_deg 必须在 [0,180]')
+    if 'finger_force_resolution' in settings:
+        size=settings['finger_force_resolution']
+        if not isinstance(size,list) or len(size)!=2 or any(type(n) is not int or n<2 for n in size):
+            raise ValueError('world3d.finger_force_resolution 必须是两个不小于 2 的整数')
+    if 'cloth' in settings:
+        cloth=settings['cloth']
+        size=cloth['mesh_size']
+        if not isinstance(size,list) or len(size)!=2 or any(type(n) is not int or n<5 or n%2==0 for n in size):
+            raise ValueError('world3d.cloth.mesh_size 必须是两个不小于 5 的奇数')
+        if type(cloth['solver_iterations']) is not int or cloth['solver_iterations']<1:
+            raise ValueError('world3d.cloth.solver_iterations 必须为正整数')
+        lo,hi=cloth['wrinkle_height_m']
+        if not 0<=lo<=hi<=.025:
+            raise ValueError('world3d.cloth.wrinkle_height_m 区间无效')
+        if not servo['jaw_closed_m']<cloth['jaw_open_m']<=.037:
+            raise ValueError('world3d.cloth.jaw_open_m 超出夹爪执行器范围')
+        positive(cloth['minimum_z_m'],'world3d.cloth.minimum_z_m')
+    if 'rope_pickup_minimum_z_m' in settings:
+        positive(settings['rope_pickup_minimum_z_m'],'world3d.rope_pickup_minimum_z_m')
+    for key in ('assembly_jaw_open_m','box_jaw_open_m'):
+        if key in settings and not servo['jaw_closed_m']<settings[key]<=.037:
+            raise ValueError(f'world3d.{key} 超出夹爪执行器范围')
+    if 'box_lid_initial_rad' in settings and not 0<settings['box_lid_initial_rad']<math.pi:
+        raise ValueError('world3d.box_lid_initial_rad 必须在 0 到 π 之间')
+    if 'box_hinge_friction_nm' in settings:
+        positive(settings['box_hinge_friction_nm'],'world3d.box_hinge_friction_nm')
     for name,camera in settings['cameras'].items():
         path=f'world3d.cameras.{name}'
         for key in ('fit_workspace','clip_workspace'):

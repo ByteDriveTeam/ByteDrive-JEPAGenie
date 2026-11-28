@@ -21,7 +21,7 @@ from data import EpisodeWriter
 from src.execution import episode_map
 from src.physics import snapshot
 from src.scene.checks import validate_aloha_assets
-from src.sensors import CameraSuite, FingerContactSensor
+from src.sensors import CameraSuite, ForceEstimator
 
 from .control import ArmControl
 from .points import DepthCloud, SurfaceCloud
@@ -64,8 +64,8 @@ def _advance(control,commands,count,counters):
             counters['invalid_reason']='invalid_workspace'
             return False
         counters['physics_steps']+=1
-        if commands is not None:
-            control.apply_grasps(commands)
+    if commands is not None:
+        control.update_grips(commands)
     mujoco.mj_fwdPosition(model,data)
     finite=bool(np.isfinite(data.qpos).all() and np.isfinite(data.qvel).all())
     if not finite:
@@ -116,13 +116,38 @@ def _attempt(cfg,task,attempt_group,seed,path,failure_capacity):
     model=spec.compile()
     data=mujoco.MjData(model)
     if task=='box':
-        data.qpos[model.joint('lid_hinge').qposadr]=3.10
-    control=ArmControl(model,data,settings,spec.task['workspace'])
-    contact_sensor=FingerContactSensor(model,control.finger_sites)
+        data.qpos[model.joint('lid_hinge').qposadr]=settings['box_lid_initial_rad']
+    workspace=spec.task['workspace']
+    opening=settings.get(f'{task}_jaw_open_m',settings['servo']['jaw_open_m'])
+    minimum_z=.023
+    if task=='cloth':
+        opening=settings['cloth']['jaw_open_m']
+        minimum_z=settings['cloth']['minimum_z_m']
+    elif task=='rope':
+        minimum_z=settings['rope_pickup_minimum_z_m']
+    control_settings={**settings,'servo':{**settings['servo'],'jaw_open_m':opening}}
+    control=ArmControl(model,data,control_settings,workspace,minimum_z_m=minimum_z)
+    pad_estimator=ForceEstimator(model,spec.surfaces,cfg['force'])
+    pad_bases=np.asarray([[pad.normal,pad.u,pad.v] for pad in spec.surfaces]).reshape(2,2,3,3)
+    pad_bases[:,:,0]*=-1
     control.initialize()
     counters={'physics_steps':0,'simulated_frames':0,'point_s':0.,'render_s':0.}
     if not _advance(control,None,round(simulation['settle_s']*simulation['physics_hz']),counters):
         return None,dict(counters,status=counters['invalid_reason'],seed=seed)
+    if model.nflex:
+        # 机械臂沉降结束后设置软体起形，避免未记录的沉降提前把折痕和拱形压平。
+        joints=np.flatnonzero(np.isin(model.jnt_bodyid,model.flex_vertbodyid))
+        qpos=model.jnt_qposadr[joints]
+        dofs=model.jnt_dofadr[joints]
+        data.qpos[qpos]=model.qpos0[qpos]
+        if task=='cloth':
+            vertices=model.flex_vertbodyid
+            node_joints=model.body_jntadr[vertices,None]+np.arange(3)
+            displacement=np.asarray(spec.task['cloth_initial_displacement'])
+            data.qpos[model.jnt_qposadr[node_joints]]=np.einsum('vij,vj->vi',model.jnt_axis[node_joints],displacement)
+        data.qvel[dofs]=0
+        data.qacc_warmstart[dofs]=0
+        mujoco.mj_forward(model,data)
     data.time=0
     point_settings=spec.task['point_cloud']
     geometry_cloud=depth_cloud=None
@@ -154,19 +179,32 @@ def _attempt(cfg,task,attempt_group,seed,path,failure_capacity):
                     commands=policy.choose(index,metrics)
                     action=control.apply(commands,dt)
                 event={'metrics':metrics,'controller_stage':policy.phase_label,'action_valid':not terminal,
+                       'contact_grasps':control.grips.copy(),
                        'failure_frame':policy.failure_frame,
-                       'failure_type':policy.faults[task] if policy.failure_frame is not None else None}
+                       'failure_type':policy.failure_template if policy.failure_frame is not None else None}
+                if commands is not None:
+                    event['requested_grasps']=[command.grasp.body if command.closed and command.grasp is not None else None
+                                                for command in commands]
                 if not terminal and policy.random_action is not None:
                     event['random_action']=policy.random_action
                 counters['simulated_frames']+=1
-                if terminal and not succeeded and attempt_group!='random' and not failure_capacity:
+                mixed_missing=attempt_group=='expert_mixed' and policy.failure_frame is None
+                if terminal and (not succeeded or mixed_missing) and attempt_group!='random' and not failure_capacity:
                     writer.discard()
-                    return None,dict(counters,status=outcome,seed=seed,discarded=True,
+                    return None,dict(counters,status='missing_failure' if succeeded else outcome,seed=seed,discarded=True,
                                      failure_observed=policy.failure_frame is not None)
                 frame,obs=snapshot(model,data,list(spec.entities),'STOP' if terminal else 'CARTESIAN',terminal)
-                force,positions=contact_sensor.sample(obs,frame['contacts'])
+                fields,force_diagnostics=pad_estimator.estimate(obs,frame['contacts'],{'finger_contact'})
+                force=np.empty((2,2,4),np.float32)
+                local=np.array([force_diagnostics[pad.name]['target_nuv_N'] for pad in spec.surfaces]).reshape(2,2,3)
+                rotation=obs.geom_xmat[control.pads].reshape(2,2,3,3)
+                force[:,:,0]=local[:,:,0]
+                force[:,:,1:]=np.einsum('...ij,...kj,...i->...k',pad_bases,rotation,local)
+                positions=obs.site_xpos[control.finger_sites].astype(np.float32)
                 arrays={ARM_ACTION:action,ARM_STATE:control.observed(),
-                        'robot/finger_contact_force':force,'robot/finger_contact_position':positions}
+                        'robot/finger_contact_force':force,'robot/finger_contact_position':positions,
+                        'robot/finger_contact_field':np.stack([fields['force/'+surface.name] for surface in spec.surfaces]
+                                                              ).reshape(2,2,*settings['finger_force_resolution'],3)}
                 calibration=cameras.calibration(obs)
                 sample_depth=depth_cloud is not None and (index%point_settings['depth_every']==0 or terminal)
                 start=time.perf_counter()
@@ -181,21 +219,23 @@ def _attempt(cfg,task,attempt_group,seed,path,failure_capacity):
                 for name in transient:
                     rendered.pop(name)
                 arrays.update(rendered)
-                writer.append(frame,arrays,{}, {},calibration,event)
+                writer.append(frame,arrays,{},force_diagnostics,calibration,event)
                 if terminal:
                     break
                 if not _advance(control,commands,substeps,counters):
                     writer.discard()
                     return None,dict(counters,status=counters['invalid_reason'],seed=seed)
-        group=attempt_group if succeeded or attempt_group=='random' else FAILURE
         eligible=succeeded and (attempt_group!='expert_mixed' or policy.failure_frame is not None)
+        group=attempt_group if eligible or attempt_group=='random' else FAILURE
         writer.set_attributes(group=group,outcome='success' if succeeded else 'failure',
                               termination='success' if succeeded else 'time_limit',
-                              failure_observed=policy.failure_frame is not None)
+                              failure_observed=policy.failure_frame is not None,
+                              failure_template=policy.failure_template or '')
         writer.attach_bundle(spec,model)
         return writer,dict(counters,status=outcome,seed=seed,group=group,path=str(path),frames=writer.count,
                            quota_eligible=eligible,failure_frame=policy.failure_frame,
-                           fault_attempted=policy.fault_attempted,failure_metrics=policy.failure_metrics,
+                           fault_attempted=policy.fault_attempted,failure_template=policy.failure_template,
+                           failure_metrics=policy.failure_metrics,
                            recovered=bool(succeeded and policy.failure_frame is not None),terminal_metrics=metrics)
     except BaseException:
         if not writer.closed:

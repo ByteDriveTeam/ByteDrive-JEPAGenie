@@ -27,6 +27,11 @@ def _video_description(name, image, relative, settings):
     if name==World3DDisplay.point_view:
         entry.update(source_arrays=[World3DDisplay.point_position,World3DDisplay.point_color],
                      representation='workspace_point_cloud')
+    elif name==World3DDisplay.contact_view:
+        scale=settings['finger_contact_scale_n']
+        entry.update(source_array=World3DDisplay.contact_field,representation='finger_pad_force_field',
+                     units='N/cell',channels=['Fn','Fu','Fv'],display_range=[[0,scale],[-scale,scale],[-scale,scale]],
+                     overlays=True)
     elif name.startswith('force/'):
         component = name.rsplit('/',1)[1]
         entry.update(source_array=name.rsplit('/',1)[0], channel={'fn':0,'fu':1,'fv':2}[name.rsplit('/',1)[1]],
@@ -140,9 +145,10 @@ def export_episode(path,output=None,indices=None,video=None,save_arrays=True,der
             world_tiles={}
             if world3d and needs_images:
                 names=resolver.world3d_modality_names(requested)
-                world_display=World3DDisplay(reader,names,cameras,settings['point_cloud_view_size'],depth_display)
-                if enabled_video and not (world_display.has_points or world_display.camera_paths):
-                    raise ValueError('没有可显示的 3D 点云或相机模态')
+                world_display=World3DDisplay(reader,names,cameras,settings['point_cloud_view_size'],depth_display,
+                                              finger_contact_scale_n=settings['finger_contact_scale_n'])
+                if enabled_video and not (world_display.has_points or world_display.camera_paths or world_display.contact_chart):
+                    raise ValueError('没有可显示的 3D 点云、相机或指端力模态')
             context=reader.archive_context(cfg)
             archive=numeric_stack.enter_context(ArrayArchiveWriter(root/'arrays.h5',numeric,**context,
                 encoding_workers=cfg['storage'].get('encoding_workers'))) if save_arrays and numeric['format'] in ('compact','both') else None
@@ -203,6 +209,8 @@ def export_episode(path,output=None,indices=None,video=None,save_arrays=True,der
                                     Image.fromarray(images[display_name]).save(directory/(stem+'.png'))
                             if World3DDisplay.point_view in shown:
                                 Image.fromarray(shown[World3DDisplay.point_view]).save(directory/'point_cloud.png')
+                            if World3DDisplay.contact_view in shown:
+                                Image.fromarray(shown[World3DDisplay.contact_view]).save(directory/'finger_contact_force.png')
                     if enabled_video and mode in ('combined', 'both'):
                         canvas=(compose_world3d_preview(shown,samples,cfg,frame,tile_cache=world_tiles) if world_display else
                                 compose_preview(images,cfg,frame,reader.description['surfaces']))

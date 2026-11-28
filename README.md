@@ -40,7 +40,15 @@ world3d:
 .\.venv\Scripts\python.exe -B -m src.cli export <episode.h5> --output output/world3d-preview --preview-only
 ```
 
-3D 回合的组合视频显示已采集的相机模态、启用的彩色点云和帧时间。低频相机与深度点云沿用最近采样，并标明源帧号。使用 `--modalities point_cloud` 可单独查看点云，使用 `--video-mode both` 可另存各视图视频。独立点云视图默认是 512×512，由 `export.point_cloud_view_size` 设置。
+3D 回合的组合视频显示已采集的相机、彩色点云、四块内侧指腹的稠密接触力图和帧时间。使用 `--modalities robot/finger_contact_field --video-mode separate` 可单独导出 Fn、Fu、Fv，`export.finger_contact_scale_n` 为每格牛顿数的显示满量程。使用 `--modalities point_cloud` 可单独查看点云，`--video-mode both` 可另存各视图。独立点云视图默认是 512×512，由 `export.point_cloud_view_size` 设置。低频相机与深度点云沿用最近采样，并标明源帧号。
+
+`world3d.initial_randomization` 按任务给出初始平移和偏航半幅，并配置道具配色和绳索起拱高度。`world3d.cloth` 控制未展平褶皱、网格和求解精度。叠布专家先尝试展开并沿桌面坐标摆正，再执行折叠。回合的 `randomization.initial_state` 保存实际采样值。`robot/cartesian_action` 保存逐帧双臂动作，`event.action_valid` 区分可执行动作与末帧记录。
+
+所有 3D 任务仅由关节驱动、碰撞和摩擦改变物体状态。两侧内指腹都对同一任务物体施加足够法向载荷时，`event.contact_grasps` 才记录持物。抓空或夹持丢失的专家阶段按时限重试。新回合以 `description.task.grasp_model=contact` 标识，历史回合仍保留其原始模型与轨迹。
+
+所有 3D 任务的末端姿态仅控制俯仰和偏航，滚转指令固定为零。`world3d.max_joint_target_speed_rad_s` 限制关节位置指令的变化率。关盖用两臂末端的球头接触盒盖，随实测铰链角度扶推。
+
+混合专家每回合从 `world3d.failure_templates.<任务名>` 抽取一种故障。可设为单元素列表定向采集，例如 `box: [lost_lid_support]`。物理指标确认故障后，记录故障帧与类型，经一段随机扰动继续操作，满足成功条件后计入混合专家配额。[失败模板和判据](Doc/架构与数据契约.md)
 
 模型、数据契约、依赖安装、离线统计、训练/续训及采样命令见 [模型与训练](Doc/模型与训练.md)。当前v3采用Patch内轻量卷积、动作AdaLN、时间RoPE和只读条件K/V，去噪时间按官方MeanFlow角频率及独立双MLP编码，损失含停止梯度自适应权重与稳定性监控；默认输入约2.44M、全模型约31.37M。旧v1/v2模型检查点需重新训练，采集数据及标准化/投影可复用。训练依赖为可选的 `.[train]`，采集不要求安装PyTorch。现有采集HDF5格式与原始模态精度保持不变。
 

@@ -49,7 +49,8 @@ class FrameResolver:
             self.cfg['modalities'][name]['resolution'] == reader.cfg['modalities'][name]['resolution'] for name in ('cube_force','table_force'))
         self.surfaces=[SurfaceSpec(**value) for value in reader.description['surfaces']]
         for surface in self.surfaces:
-            surface.resolution=self.cfg['modalities'][surface.modality]['resolution']
+            if surface.modality!='finger_contact':
+                surface.resolution=self.cfg['modalities'][surface.modality]['resolution']
         self.cache = DerivedCache(reader, self.cfg, derived_paths)
         self._last_frame = None
         self._flow_resolver=None

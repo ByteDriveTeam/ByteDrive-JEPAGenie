@@ -11,6 +11,7 @@ from dataclasses import dataclass
 import mujoco
 import numpy as np
 
+from src.sensors import FINGER_INNER_COSINE
 from .scene import ARM_NAMES
 
 
@@ -20,8 +21,6 @@ class Grasp:
 
     body: str
     site: str | None = None
-    rigid: bool = False
-    orientation: np.ndarray | None = None
 
 
 @dataclass(frozen=True)
@@ -32,6 +31,8 @@ class Command:
     closed: bool = False
     grasp: Grasp | None = None
     pitch: float = 0.0
+    yaw: float = 0.0
+    speed_scale: float = 1.0
 
 
 def _rotation_error(current,target):
@@ -44,10 +45,14 @@ def _rotation_error(current,target):
     return current@axis_angle
 
 
-def _orientation(side,pitch):
+def _orientation(side,pitch,yaw=0.):
     c,s=np.cos(pitch),np.sin(pitch)
     sign=1 if side==0 else -1
-    return np.array([[sign*c,0,sign*s],[0,sign,0],[-s,0,c]])
+    base=np.array([[sign*c,0,sign*s],[0,sign,0],[-s,0,c]])
+    if yaw:
+        a,b=np.cos(yaw),np.sin(yaw)
+        base=np.array([[a,-b,0],[b,a,0],[0,0,1]])@base
+    return base
 
 
 def _bounded_delta(delta,limit):
@@ -55,18 +60,18 @@ def _bounded_delta(delta,limit):
 
 
 class ArmControl:
-    """使用可达的增量逆解和位置执行器，运行期间只施加控制与抓持力。"""
+    """使用可达的增量逆解和位置执行器，通过双方指腹接触验证抓持。"""
 
     joint_names=('waist','shoulder','elbow','forearm_roll','wrist_angle','wrist_rotate')
 
-    def __init__(self,model,data,settings,workspace):
+    def __init__(self,model,data,settings,workspace,*,minimum_z_m=.023):
         self.model,self.data,self.settings=model,data,settings
         self.servo=settings['servo']
         self.lower,self.upper=np.asarray(workspace,dtype=float)
         margin=settings['workspace_margin_m']
         self.safe_lower=self.lower+margin
         self.safe_upper=self.upper-margin
-        self.safe_lower[2]=max(self.safe_lower[2],0.023)
+        self.safe_lower[2]=max(self.safe_lower[2],minimum_z_m)
         self.sites=[model.site(arm+'/interaction').id for arm in ARM_NAMES]
         self.finger_sites=np.array([[model.site(f'{arm}/{finger}_finger').id for finger in ARM_NAMES] for arm in ARM_NAMES])
         self.joints=[[model.joint(f'{arm}/{joint}').id for joint in self.joint_names] for arm in ARM_NAMES]
@@ -74,11 +79,9 @@ class ArmControl:
         self.dofs=model.jnt_dofadr[self.joints]
         self.actuators=np.array([[model.actuator(f'{arm}/{name}').id for name in self.joint_names] for arm in ARM_NAMES])
         self.fingers=np.array([model.actuator(arm+'/gripper').id for arm in ARM_NAMES])
-        self.grasp_constraints=[mujoco.mj_name2id(model,mujoco.mjtObj.mjOBJ_EQUALITY,'grasp_'+arm)
-                                for arm in ARM_NAMES]
-        for constraint in self.grasp_constraints:
-            if constraint>=0:
-                model.eq_data[constraint,:6]=[.13,0,-.003,0,0,0]
+        self.pads=np.array([[model.geom(f'{arm}_{finger}_pad').id for finger in ARM_NAMES] for arm in ARM_NAMES])
+        self.bases=np.array([model.body(arm+'/base_link').id for arm in ARM_NAMES])
+        self.pad_owners={int(gid):divmod(index,2) for index,gid in enumerate(self.pads.flat)}
         self.grips=[None,None]
         self.ik=mujoco.MjData(model)
         self.position_jacobian=np.empty((3,model.nv))
@@ -131,46 +134,49 @@ class ArmControl:
         locations=np.concatenate((self.positions(),self.data.site_xpos[self.finger_sites.ravel()]))
         return bool(np.any(locations<self.lower) or np.any(locations>self.upper))
 
-    def _apply_grasp(self,arm,command):
-        grasp=command.grasp
-        if not command.closed or grasp is None:
-            self.grips[arm]=None
-            if self.grasp_constraints[arm]>=0:
-                self.data.eq_active[self.grasp_constraints[arm]]=False
+    def update_grips(self,commands):
+        """从刚求解的碰撞检测同一目标在两块内侧指腹间承受的夹持力。"""
+        model,data=self.model,self.data
+        self.grips=[None,None]
+        targets={}
+        for arm,command in enumerate(commands):
+            if not command.closed or command.grasp is None:
+                continue
+            grasp=command.grasp
+            body=model.body(grasp.body).id
+            flex_name=grasp.body.rsplit('_',1)[0]
+            flex=mujoco.mj_name2id(model,mujoco.mjtObj.mjOBJ_FLEX,flex_name)
+            point=data.site_xpos[model.site(grasp.site).id] if grasp.site else data.xpos[body]
+            targets[arm]=(body,flex,point)
+        if not targets:
             return
-        data,model=self.data,self.model
-        body=model.body(grasp.body).id
-        point=data.site_xpos[model.site(grasp.site).id] if grasp.site else data.xpos[body]
-        delta=data.site_xpos[self.sites[arm]]-point
-        if self.grips[arm]!=grasp.body:
-            if np.linalg.norm(delta)>self.servo['grasp_radius_m']:
-                self.grips[arm]=None
-                return
-            self.grips[arm]=grasp.body
-        if self.grasp_constraints[arm]>=0:
-            data.eq_active[self.grasp_constraints[arm]]=True
-            return
-        # 力从真实末端位姿传到物体，抓持不改变 qpos 或对象轨迹。
-        velocity=np.zeros(6)
-        mujoco.mj_objectVelocity(model,data,mujoco.mjtObj.mjOBJ_BODY,body,velocity,0)
-        point_velocity=velocity[3:]+np.cross(velocity[:3],point-data.xipos[body])
-        torque=np.zeros(3)
-        if grasp.rigid:
-            desired=grasp.orientation if grasp.orientation is not None else np.eye(3)
-            angular=_rotation_error(data.xmat[body].reshape(3,3),desired)
-            mass=model.body_mass[body]
-            linear_acceleration=(self.servo['linear_gain']*delta
-                                 -self.servo['linear_damping']*point_velocity-model.opt.gravity)
-            force=mass*_bounded_delta(linear_acceleration,self.servo['max_acceleration_m_s2'])
-            inertia_frame=data.ximat[body].reshape(3,3)
-            acceleration=_bounded_delta(self.servo['angular_gain']*angular-self.servo['angular_damping']*velocity[:3],
-                                       self.servo['max_angular_acceleration_rad_s2'])
-            torque=inertia_frame@(model.body_inertia[body]*(inertia_frame.T@acceleration))
-            point=data.xipos[body]
-        else:
-            force=_bounded_delta(self.servo['hinge_grasp_gain']*delta-self.servo['hinge_grasp_damping']*point_velocity,
-                                 self.servo['hinge_grasp_force_n'])
-        mujoco.mj_applyFT(model,data,force,torque,point,body,data.qfrc_applied)
+        normals=np.zeros((2,2))
+        wrench=np.empty(6)
+        for index in range(data.ncon):
+            contact=data.contact[index]
+            if contact.efc_address<0:
+                continue
+            for side,sign in ((0,1),(1,-1)):
+                pad=int(contact.geom[side])
+                owner=self.pad_owners.get(pad)
+                if owner is None or owner[0] not in targets:
+                    continue
+                arm,finger=owner
+                body,flex,point=targets[arm]
+                other=int(contact.geom[1-side])
+                if flex>=0:
+                    if contact.flex[1-side]!=flex or np.linalg.norm(contact.pos-point)>self.servo['grasp_radius_m']:
+                        continue
+                elif other<0 or model.geom_bodyid[other]!=body:
+                    continue
+                outward=sign*contact.frame[:3]
+                if outward@data.geom_xmat[pad].reshape(3,3)[:,2]<FINGER_INNER_COSINE:
+                    continue
+                mujoco.mj_contactForce(model,data,index,wrench)
+                normals[arm,finger]+=wrench[0]
+        for arm in targets:
+            if np.min(normals[arm])>self.servo['grasp_min_normal_n']:
+                self.grips[arm]=commands[arm].grasp.body
 
     def apply(self,commands,dt):
         """计算输出帧动作，仅更新未来积分所用的控制，不移动仿真状态。"""
@@ -184,34 +190,27 @@ class ArmControl:
             minimum[2]=self.safe_lower[2]
             goal=np.clip(command.position,minimum,maximum)
             setpoint=self.desired[arm]
-            setpoint+=_bounded_delta(goal-setpoint,dt*self.settings['max_speed_m_s'])
+            setpoint+=_bounded_delta(goal-setpoint,dt*self.settings['max_speed_m_s']*command.speed_scale)
             setpoint[:]=current+_bounded_delta(setpoint-current,self.servo['lead_m'])
             target=np.clip(setpoint,minimum,maximum)
-            current_rotation=self.data.site_xmat[self.sites[arm]].reshape(3,3)
-            rotation=_orientation(arm,command.pitch)
-            angular=_bounded_delta(_rotation_error(current_rotation,rotation),dt*self.settings['max_rotation_rad_s'])
-            magnitude=np.linalg.norm(angular)
-            incremental=np.array([1.0,0,0,0])
-            if magnitude>1.e-9:
-                mujoco.mju_axisAngle2Quat(incremental,angular/magnitude,magnitude)
-            increment=np.empty(9)
-            mujoco.mju_quat2Mat(increment,incremental)
-            rotation=increment.reshape(3,3)@current_rotation
+            forward=self.data.site_xmat[self.sites[arm]].reshape(3,3)[:,0]
+            sign=1 if arm==0 else -1
+            pitch=np.arctan2(-forward[2],np.hypot(forward[0],forward[1]))
+            yaw=np.arctan2(sign*forward[1],sign*forward[0])
+            yaw_error=(command.yaw-yaw+np.pi)%(2*np.pi)-np.pi
+            angular=_bounded_delta(np.array([command.pitch-pitch,yaw_error]),dt*self.settings['max_rotation_rad_s'])
+            rotation=_orientation(arm,pitch+angular[0],yaw+angular[1])
             joints=self._solve(arm,target,rotation,5,0.08)
             acts=self.actuators[arm]
             bias=self.data.qfrc_bias[self.dofs[arm]]/self.model.actuator_gainprm[acts,0]
             limits=self.model.actuator_ctrlrange[acts]
-            self.data.ctrl[acts]=np.clip(joints+bias,limits[:,0],limits[:,1])
+            previous=self.data.ctrl[acts]
+            step=dt*self.settings['max_joint_target_speed_rad_s']
+            limited=previous+np.clip(joints+bias-previous,-step,step)
+            self.data.ctrl[acts]=np.clip(limited,limits[:,0],limits[:,1])
             self.data.ctrl[self.fingers[arm]]=self.servo['jaw_closed_m' if command.closed else 'jaw_open_m']
             result[arm]=np.r_[target,rotation[:,:2].T.ravel(),float(not command.closed)]
-        self.apply_grasps(commands)
         return result
-
-    def apply_grasps(self,commands):
-        """刷新抓持力以跟随物理子步中的相对运动。"""
-        self.data.qfrc_applied.fill(0)
-        for arm,command in enumerate(commands):
-            self._apply_grasp(arm,command)
 
     def observed(self):
         """返回与点云同步的实际末端位置、6D 旋转和夹爪开度。"""

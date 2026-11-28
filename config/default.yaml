@@ -153,6 +153,7 @@ export:
   output: output/exports
   episode_workers: 1  # 目录批量导出的独立回合进程数；可用 --workers 显式覆盖
   force_scale_n: 0.01
+  finger_contact_scale_n: 0.03  # 3D 指腹力场每格的显示满量程，单位 N/格
   depth_range_m: [0.8, 1.6]
   video_fps: 30
   video: true
@@ -191,19 +192,21 @@ world3d:
   success_hold_s: 0.20  # 成功判据连续满足该时长后结束回合
   phase_timeout_s: 5.0  # 专家策略单阶段的推进时限
   max_speed_m_s: 0.18  # 末端平移限速
-  max_rotation_rad_s: 2.0  # 末端转动限速
+  max_rotation_rad_s: 2.0  # 末端俯仰与偏航的合成变化率，滚转指令固定为零
+  max_joint_target_speed_rad_s: 3.0  # 单关节位置指令变化率上限
   ik_damping: 0.025  # 逆运动学阻尼
   workspace_margin_m: 0.004  # 末端运动目标距有效任务边界的安全余量
 
-  # 夹爪开度为单指滑轨位置。抓持辅助参数用于物体跟随，指端力只读碰撞求解结果。
+  # 夹爪开度为单指滑轨位置，抓持判定使用两侧指腹的碰撞求解结果。
   servo:
     position_gains: [360, 1250, 950, 290, 430, 180]  # 腰、肩、肘、前臂滚转、腕角和腕滚转
     jaw_open_m: 0.024
     jaw_closed_m: 0.002
-    grasp_radius_m: 0.031  # 抓持辅助触发的最大距离
+    grasp_radius_m: 0.031  # 柔性物体接触点归入目标顶点邻域的半径
+    grasp_min_normal_n: 0.015  # 两侧指腹各自确认抓持所需的法向力
     lead_m: 0.045  # 位置命令可领先实测末端的最大距离
     phase_tolerance_m: 0.016  # 专家阶段的末端到位判据
-    # 刚体抓持辅助的平移、转动增益及加速度限幅。
+    # 兼容旧配置的字段，物理抓持不读取这些力辅助参数。
     linear_gain: 2600
     linear_damping: 48
     max_acceleration_m_s2: 52
@@ -220,6 +223,14 @@ world3d:
   random_span_m: [0.085, 0.065, 0.064]  # 随机目标相对停靠点在 XYZ 各轴的最大偏移
   random_boundary_margin_m: 0.035  # 随机目标距边界的余量上限
   fault_random_hold_s: [0.25, 0.50]  # 混合专家中释放故障持续时间的范围
+  # 混合专家按回合种子从对应列表抽一个。只配一个名称可定向采集该失败。
+  failure_templates:
+    assembly: [off_axis_insertion, shallow_seating]
+    cloth: [missed_edge, skewed_pull]
+    pusht: [off_center_push, short_push]
+    box: [partial_close_stop, lost_lid_support]
+    rope: [missed_eye, short_thread]
+    marker: [misaligned_insertion, shallow_insertion]
   random_grasp_probability: 0.45  # 随机模式补选抓取目标的概率
 
   point_cloud:
@@ -231,6 +242,33 @@ world3d:
   camera_workspace_margin: 0.06  # 固定机位自动取景时，给视锥增加的比例余量
   light_intensity: 1.25  # 八方向环境灯的漫反射倍率
   light_fill: 0.44  # 环境补光强度
+  finger_force_resolution: [12, 32]  # [H, W]。每臂两块内侧指腹，通道 Fn / Fu / Fv
+  cloth:
+    mesh_size: [17, 13]  # 沿布面 X/Y 的顶点数
+    solver_iterations: 180
+    wrinkle_height_m: [0.008, 0.013]  # 褶皱波幅，保留平面静止边长
+    jaw_open_m: 0.015  # 容许两指先跨过褶皱，再闭合捏起
+    minimum_z_m: 0.006  # 指腹接近布料褶皱时的交互中心高度下限
+  assembly_jaw_open_m: 0.031  # 开爪越过装配件手柄
+  box_jaw_open_m: 0.012  # 关盖时收窄夹爪，给扶盖头留出空间
+  box_lid_initial_rad: 2.25  # 盒盖初始打开角，约 129°
+  box_hinge_friction_nm: 0.041  # 被动铰链的静摩擦力矩
+  rope_pickup_minimum_z_m: 0.009  # 穿绳的指腹需能接近贴桌的绳端
+
+  # 初态以米和度采样。xy_m、yaw_deg 分别是关于标称初态的对称半幅。
+  # 关盖的双手抓持对盒体位置和偏航敏感。推 T 目标偏航随物块偏航再叠加小角度扰动。
+  initial_randomization:
+    tasks:
+      assembly: {xy_m: [0.05, 0.05], yaw_deg: 25}
+      cloth:    {xy_m: [0.05, 0.05], yaw_deg: 20}
+      pusht:    {xy_m: [0.05, 0.05], yaw_deg: 25}
+      box:      {xy_m: [0.018, 0.012], yaw_deg: 4}
+      rope:     {xy_m: [0.05, 0.05], yaw_deg: 30}
+      marker:   {xy_m: [0.05, 0.05], yaw_deg: 25}
+    pusht_goal_delta_deg: 5
+    rope_arch_m: [0.018, 0.035]  # 绳段起拱高度
+    saturation: [0.58, 0.80]
+    value: [0.70, 0.92]  # 每回合随机 HSV 色相，同场道具色相错开
 
   # 六项任务默认共用世界 XYZ 盒。桌面 Z=0，X/Y 以桌面中心对称，覆盖 58×54 cm。
   # 同时用于末端边界、固定机位取景、相机工作区裁剪和点云裁剪。

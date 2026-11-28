@@ -28,13 +28,13 @@
 - `src/sensors/camera.py` — 生成对齐相机模态、标定和深度基准，复用同尺寸离屏资源与固定机位裁剪光线。
 - `src/sensors/contact.py` — 将当帧求解的碰撞力按指端汇总为法向载荷和世界系合力。
 - `src/sensors/rendering.py` — 使用公开 OpenGL 接口联合绘制和读回 Depth/Seg，兼容独立相机模态。
-- `src/sensors/force.py` — 按穿透权重生成力图，复用网格/工作区并跳过无接触面计算。
+- `src/sensors/force.py` — 生成合力约束的稠密力图，包含两臂内指腹及柔体接触点核估计。
 - `src/recording/__init__.py` — 导出完整采集流程和外部记录会话。
 - `src/recording/collector.py` — 协调持续采集、目标事件、跨回合重叠/独立进程，管理物理和渲染资源。
 - `src/world3d/__init__.py` — 导出 ALOHA 双臂点云数据采集入口。
 - `src/world3d/collector.py` — 同步采集双臂轨迹、指端接触力及图像和点云，维护配额并发布紧凑回合。
-- `src/world3d/scene.py` — 组装 ALOHA 任务场景、按工作区取景的相机和环境光。
-- `src/world3d/control.py` — 解算有界双臂动作，通过关节执行器和抓持力推动物理仿真。
+- `src/world3d/scene.py` — 组装并随机化 ALOHA 任务初态、按工作区取景的相机和环境光。
+- `src/world3d/control.py` — 解算有界双臂动作并输出关节控制，读取两个内侧指腹的接触确认抓持。
 - `src/world3d/tasks.py` — 定义任务分阶段策略、失败恢复、分段偏好随机动作及物理成功条件。
 - `src/world3d/points.py` — 直接采样几何或反投影融合 RGB-D，裁剪并按体素取样后着色。
 - `src/reconstruction/__init__.py` — 导出统一帧解析、派生数据及几何光流接口。
@@ -52,7 +52,7 @@
 - `vis/export.py` — 通过统一解析器按需导出数值/视频，复用同设置载荷并跳过无消费者的显示图。
 - `vis/batch.py` — 递归发现回合，有界并行导出并按源顺序记录成功、跳过和失败清单。
 - `vis/presentation.py` — 生成深度、标签和光流显示图，管理组合布局及重复曝光图块复用。
-- `vis/world3d.py` — 定尺显示记录点云，并沿用低频点云和相机的最近源帧。
+- `vis/world3d.py` — 同步显示四指接触力、点云和相机记录，并保留低频观测的最近源帧。
 - `scripts/__init__.py` — 声明独立验证与外部示例脚本包。
 - `scripts/external_example.py` — 演示外部场景工厂和状态式动作插件。
 - `scripts/benchmark.py` — 关闭探索混合，测量固定种子下初始单目标反馈策略成功率。
@@ -60,7 +60,7 @@
 - `scripts/profile_replay.py` — 基于真实回合分开测量初始化、重建、导出及可选性能剖析。
 - `scripts/profile_pipeline.py` — 对单/多回合采集、冷重建和已存读取计时，支持实现快照及数值/载荷对照。
 - `tests/test_system.py` — 验证配置、随机化、加速度、接触力、存储及重建契约。
-- `tests/test_world3d.py` — 验证点云配置、共享和历史工作区、指端力、分组配额、工作区相机及 3D 导出。
+- `tests/test_world3d.py` — 验证初态采样、点云、工作区、指端力及 3D 数值和视频导出。
 - `tests/test_clutter_segmentation.py` — 验证杂物物理、同类多实例和两种 Seg 独立采集及重建。
 - `tests/test_replay_performance_contract.py` — 验证力图/渲染/缓存契约、无重复帧读取和编码载荷复用。
 - `tests/test_visual_export.py` — 验证 RGB/Depth 主视图面积、深度增强及独立视频的原始尺寸和数值契约。

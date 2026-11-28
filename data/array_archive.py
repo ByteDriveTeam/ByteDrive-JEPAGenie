@@ -319,12 +319,13 @@ class ArrayArchiveWriter:
 
     def _prepare_jobs(self,arrays,physics,baselines):
         """HDF5 基准只在拥有文件的线程准备；每帧合并成一个编码任务。"""
-        for key,packet in baselines.items():
+        # 串行和跨进程导出以相同路径顺序建包，避免哈希迭代顺序改变 HDF5 分配。
+        for key,packet in sorted(baselines.items()):
             if isinstance(packet,bytes) and 'baselines/'+key not in self.file:
                 self.file.create_dataset('baselines/'+key,data=np.frombuffer(packet,np.uint8))
         jobs=[]
         for category,values in (('arrays',arrays),('physics',physics)):
-            for name,array in values.items():
+            for name,array in sorted(values.items()):
                 arguments=None if isinstance(array,_EncodedArray) else self._encoding_arguments(category,name,baselines)
                 jobs.append((category+'/'+name,array,arguments))
         return jobs
