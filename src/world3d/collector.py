@@ -32,7 +32,7 @@ from .points import DepthCloud, SurfaceCloud
 from .scene import build_scene, environment_lights
 from .tasks import TaskPolicy
 
-GROUPS=('expert','expert_mixed','random')
+GROUPS=('expert','expert_mixed','random','expert_random')
 FAILURE='failure'
 POINT_POS='point_cloud/xyz'
 POINT_COLOR='point_cloud/color'
@@ -195,8 +195,11 @@ def _attempt(cfg,task,attempt_group,seed,path,failure_capacity,*,rgb_worker=None
                 if not terminal and policy.random_action is not None:
                     event['random_action']=policy.random_action
                 counters['simulated_frames']+=1
+                if terminal and attempt_group=='expert_random' and not policy.random_frames:
+                    writer.discard()
+                    return None,dict(counters,status='missing_random',seed=seed,discarded=True)
                 mixed_missing=attempt_group=='expert_mixed' and policy.failure_frame is None
-                if terminal and (not succeeded or mixed_missing) and attempt_group!='random' and not failure_capacity:
+                if terminal and (not succeeded or mixed_missing) and attempt_group in ('expert','expert_mixed') and not failure_capacity:
                     writer.discard()
                     return None,dict(counters,status='missing_failure' if succeeded else outcome,seed=seed,discarded=True,
                                      failure_observed=policy.failure_frame is not None)
@@ -234,6 +237,9 @@ def _attempt(cfg,task,attempt_group,seed,path,failure_capacity,*,rgb_worker=None
                     writer.discard()
                     return None,dict(counters,status=counters['invalid_reason'],seed=seed)
         eligible=succeeded and (attempt_group!='expert_mixed' or policy.failure_frame is not None)
+        if attempt_group=='expert_random':
+            eligible=policy.random_frames>0
+            counters['random_frames']=policy.random_frames
         group=attempt_group if eligible or attempt_group=='random' else FAILURE
         writer.set_attributes(group=group,outcome='success' if succeeded else 'failure',
                               termination='success' if succeeded else 'time_limit',
@@ -263,10 +269,12 @@ def _collect_task(cfg,task,root,progress=None,executor=None):
 def _collect_task_episodes(cfg,task,root,progress,executor,attempt):
     settings=cfg['world3d']
     targets={**settings['quotas'],**settings['limits'][task]['quotas']}
+    targets.setdefault('expert_random',0)
     counters={group:{'target':targets[group if group!=FAILURE else 'failure_limit'],
                      'counted':0,'attempts':0,'episodes':0,'frames':0,'successes':0,'timeouts':0,
                      'invalid':0,'discarded':0}
               for group in (*GROUPS,FAILURE)}
+    counters['expert_random']['missing_random']=0
     simulated_frames=0
     failure_saved=0
     pending=None
@@ -321,6 +329,8 @@ def _collect_task_episodes(cfg,task,root,progress,executor,attempt):
             else:
                 bucket['discarded']+=bool(result.get('discarded'))
                 bucket['invalid']+=result['status'] in ('invalid_workspace','invalid_physics')
+                if result['status']=='missing_random':
+                    bucket['missing_random']+=1
             if by_duration:
                 intervals=result['frames']-1 if counted else 0
                 recorded_intervals+=intervals

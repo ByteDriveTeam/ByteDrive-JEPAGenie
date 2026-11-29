@@ -46,6 +46,8 @@ def _rotation_error(current,target):
 
 
 def _orientation(side,pitch,yaw=0.):
+    # 保持俯仰在零滚转的表示区间，避免越过竖直方向后出现等效 180° 滚转。
+    pitch=max(-np.pi/2,min(np.pi/2,pitch))
     c,s=np.cos(pitch),np.sin(pitch)
     sign=1 if side==0 else -1
     base=np.array([[sign*c,0,sign*s],[0,sign,0],[-s,0,c]])

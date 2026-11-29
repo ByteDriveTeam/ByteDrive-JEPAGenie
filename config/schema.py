@@ -8,6 +8,15 @@
 
 import math
 
+WORLD3D_EXTRA_FAILURE_TEMPLATES={
+    'assembly':('plug_grasp_miss','plug_dropped','tilted_plug','socket_shifted'),
+    'cloth':('both_edges_missed','edge_slipped','incomplete_unfold','misregistered_fold'),
+    'pusht':('missed_contact','wrong_direction_push','sideways_push','overshoot_target'),
+    'box':('missed_lid_contact','one_sided_support','stalled_hinge_under_load','contact_wrong_surface'),
+    'rope':('rope_end_grasp_miss','lost_anchor_hold','withdraw_after_crossing','rim_contact_stall'),
+    'marker':('marker_handoff_miss','marker_dropped','tilted_marker','pulled_back_after_insertion'),
+}
+
 
 def validate_config(cfg: dict, *, include_learning=True) -> None:
     """拒绝非法频率、尺寸、范围和模态配置，错误包含字段路径。"""
@@ -299,13 +308,15 @@ def _validate_world3d(settings,positive):
         if not isinstance(library,dict) or library.keys()!=supported.keys():
             raise ValueError('world3d.failure_templates 必须覆盖六项任务')
         for task,values in library.items():
+            allowed=supported[task].union(WORLD3D_EXTRA_FAILURE_TEMPLATES[task])
             if (not isinstance(values,list) or not values or
-                    any(not isinstance(value,str) or value not in supported[task] for value in values)
+                    any(not isinstance(value,str) or value not in allowed for value in values)
                     or len(set(values))!=len(values)):
                 raise ValueError(f'world3d.failure_templates.{task} 有重复或未知模板')
-    probability=settings['random_grasp_probability']
-    if type(probability) not in (int,float) or not 0<=probability<=1:
-        raise ValueError('world3d.random_grasp_probability 必须在 [0,1]')
+    for key,probability in (('random_grasp_probability',settings['random_grasp_probability']),
+                            ('expert_random_probability',settings.get('expert_random_probability',.25))):
+        if type(probability) not in (int,float) or not 0<=probability<=1:
+            raise ValueError(f'world3d.{key} 必须在 [0,1]')
     frames=settings['random_preference_frames']
     if type(frames) is not int or frames<1:
         raise ValueError('world3d.random_preference_frames 必须为正整数')
@@ -318,10 +329,10 @@ def _validate_world3d(settings,positive):
     if type(margin) not in (int,float) or not 0<=margin<=1:
         raise ValueError('world3d.camera_workspace_margin 必须在 [0,1]')
     quota_keys={'expert','expert_mixed','random','retries','failure_limit'}
-    seconds_keys={'expert_seconds','expert_mixed_seconds'}
+    seconds_keys={'expert_seconds','expert_mixed_seconds','expert_random_seconds'}
 
     def quotas(values,path):
-        if not isinstance(values,dict) or set(values)-(quota_keys|seconds_keys):
+        if not isinstance(values,dict) or set(values)-(quota_keys|seconds_keys|{'expert_random'}):
             raise ValueError(f'{path} 包含未知配额字段')
         for key,value in values.items():
             if key in seconds_keys:

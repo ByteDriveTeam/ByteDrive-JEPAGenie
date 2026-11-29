@@ -23,7 +23,7 @@ from src.sensors import CameraSuite, FingerContactSensor, ForceEstimator
 from src.world3d import collect_world3d
 from src.world3d import collector
 from src.world3d.points import DepthCloud, SurfaceCloud, _voxel_indices
-from src.world3d.control import ArmControl, Command, Grasp
+from src.world3d.control import ArmControl, Command, Grasp, _orientation
 from src.world3d.scene import build_scene, fit_workspace_camera, _add_objects
 from src.world3d.tasks import Phase, TaskPolicy
 from vis import export_episode
@@ -748,3 +748,100 @@ def test_real_episode_multicamera_and_numeric_copy(tmp_path,point_mode):
         np.testing.assert_array_equal(result.modality(0,'point_cloud/xyz'),xyz)
         np.testing.assert_array_equal(result.modality(0,'robot/finger_contact_field'),field)
         assert result.modality(0,'wrist_left/rgb') is None
+
+
+@pytest.mark.parametrize('intervals,probability,expected',[
+    (4,0,()),(6,0,(4,5)),(14,0,(4,5,6,7)),(14,1,(4,5,6,7,12,13)),
+])
+def test_expert_random_timeout_and_action_stream(tmp_path,intervals,probability,expected):
+    default=load_config()['world3d']
+    if not (project_path(default['robot_assets'])/'aloha.xml').is_file():
+        pytest.skip('需要 README 指定的 ALOHA 资产')
+    cfg=load_config(overrides={'world3d':{
+        'output':str(tmp_path),'tasks':['cloth'],'rgb_backend':'opengl',
+        'point_cloud':{'mode':'off'},
+        'cameras':{name:{'modalities':[]} for name in default['cameras']},
+        'random_preference_frames':4,'expert_random_probability':probability,
+        'limits':{'cloth':{'duration_s':intervals/default['frame_hz'],'quotas':{'expert_random':1}}},
+        'quotas':{'expert':0,'expert_mixed':0,'random':0,'retries':0,'failure_limit':0},
+    }})
+    report=collect_world3d(cfg,progress=None)
+    group=report['tasks']['cloth']['groups']['expert_random']
+    assert report['completed']==bool(expected)
+    assert group['attempts']==1
+    paths=list(Path(report['output']).glob('cloth/*.h5'))
+    if not expected:
+        assert group['discarded']==1 and not paths
+        assert group['missing_random']==1
+        return
+    assert group['timeouts']==1 and group['counted']==1
+    path,=paths
+    with EpisodeReader(path) as reader:
+        assert reader.file.attrs['group']==reader.file.attrs['attempt_group']=='expert_random'
+        events=[reader.frame(i,lazy=True)['event'] for i in range(reader.length)]
+        actual=tuple(i for i,event in enumerate(events) if 'random_action' in event)
+        assert actual==expected
+        assert all(events[i]['controller_stage']=='expert_random' for i in actual)
+        assert all(events[i]['random_action']['block_start']==i-i%4 for i in actual)
+        assert all(event['failure_frame'] is None and event['failure_type'] is None for event in events)
+        assert not events[-1]['action_valid']
+        for i in range(reader.length-1):
+            action=reader.modality(i,'robot/cartesian_action')
+            assert not action[:,8].any()
+            assert (np.cross(action[:,3:6],action[:,6:9])[:,2]>0).all()
+
+
+def test_tool_orientation_saturates_pitch_without_roll():
+    for arm in (0,1):
+        for pitch in (-2.,2.):
+            rotation=_orientation(arm,pitch,yaw=.61)
+            assert rotation[2,1]==0
+            assert rotation[2,2]>0
+            assert np.arctan2(rotation[2,1],rotation[2,2])==0
+
+
+def test_expert_random_quota_round_trips_and_rejects_invalid_probability():
+    from config import load_export_config
+
+    recorded=load_config()
+    world=recorded['world3d']
+    assert world['quotas']['expert_random']==world['quotas']['expert_random_seconds']==0
+    del world['quotas']['expert_random']
+    del world['quotas']['expert_random_seconds']
+    del world['expert_random_probability']
+    world['failure_templates']['assembly']=['off_axis_insertion','shallow_seating']
+    restored=load_export_config(recorded)
+    assert restored['world3d']['quotas']['expert_random']==0
+    assert restored['world3d']['quotas']['expert_random_seconds']==0
+    assert restored['world3d']['expert_random_probability']==.25
+    assert restored['world3d']['failure_templates']['assembly']==['off_axis_insertion','shallow_seating']
+    with pytest.raises(ValueError,match='expert_random_probability'):
+        load_config(overrides={'world3d':{'expert_random_probability':1.1}})
+
+
+def test_strategic_grasp_miss_archives_observed_evidence(tmp_path):
+    default=load_config()['world3d']
+    if not (project_path(default['robot_assets'])/'aloha.xml').is_file():
+        pytest.skip('需要 README 指定的 ALOHA 资产')
+    cfg=load_config(overrides={'world3d':{
+        'output':str(tmp_path),'tasks':['assembly'],'rgb_backend':'opengl',
+        'point_cloud':{'mode':'off'},
+        'cameras':{name:{'modalities':[]} for name in default['cameras']},
+        'limits':{'assembly':{'duration_s':12}},
+        'failure_templates':{'assembly':['plug_grasp_miss']},
+        'quotas':{'expert':0,'expert_mixed':1,'random':0,'retries':0,'failure_limit':0},
+    }})
+    report=collect_world3d(cfg,progress=None)
+    assert report['completed']
+    path,=Path(report['output']).glob('assembly/expert_mixed_*.h5')
+    with EpisodeReader(path) as reader:
+        final=reader.frame(-1,lazy=True)['event']
+        observed=reader.frame(final['failure_frame'],lazy=True)['event']
+        assert observed['failure_type']=='plug_grasp_miss'
+        assert observed['contact_grasps'][1] is None
+        assert observed['metrics']['empty_gripper_rise_m']>.012
+        assert observed['metrics']['object_rise_m']<.010
+        assert final['metrics']['success']
+        assert any(reader.frame(i,lazy=True)['event']['controller_stage']=='failure_random'
+                   for i in range(final['failure_frame']+1,reader.length))
+        assert all(not reader.modality(i,'robot/cartesian_action')[:,8].any() for i in range(reader.length-1))

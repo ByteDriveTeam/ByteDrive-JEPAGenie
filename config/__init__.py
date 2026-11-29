@@ -101,7 +101,8 @@ def load_export_config(recorded, overrides=None):
         result['world3d'].setdefault('point_cloud',legacy_cloud)
         for key,value in current['world3d'].items():
             result['world3d'].setdefault(key,deepcopy(value))
-        for key in ('expert_seconds','expert_mixed_seconds'):
+        result['world3d']['quotas'].setdefault('expert_random',0)
+        for key in ('expert_seconds','expert_mixed_seconds','expert_random_seconds'):
             result['world3d']['quotas'].setdefault(key,0.0)
         # 外部渲染运行机可以与采集机不同；质量配置保留记录或显式覆盖。
         result['world3d']['blender_dir']=current['world3d']['blender_dir']

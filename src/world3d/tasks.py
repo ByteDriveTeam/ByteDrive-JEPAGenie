@@ -13,6 +13,7 @@ import numpy as np
 from PIL import Image, ImageDraw
 
 from .control import Command, Grasp, _orientation
+from .failures import StrategicFailure
 
 
 @dataclass(frozen=True)
@@ -57,6 +58,7 @@ class TaskPolicy:
         if group=='expert_mixed':
             templates=settings['failure_templates'][self.name]
             self.failure_template=templates[int(rng.integers(len(templates)))]
+        self.strategic_failure=StrategicFailure(self) if self.failure_template in StrategicFailure.templates else None
         self.phase_index=0
         self.phase_started=0.0
         self.reached_at=None
@@ -72,6 +74,9 @@ class TaskPolicy:
         self.previous_end=None
         self.random_block_start=None
         self.random_action=None
+        self.expert_frames=0
+        self.random_until=0
+        self.random_frames=0
         span=np.asarray(settings['random_span_m'])
         margin=np.minimum(settings['random_boundary_margin_m'],0.20*(control.upper-control.lower))
         self.random_lower=np.maximum(control.park-span,control.safe_lower+margin)
@@ -264,14 +269,14 @@ class TaskPolicy:
                        Phase('release_clear',(_command(insert+[0,0,0.04]),park[1]),0.35)))
         return stages
 
-    def _insertion_pose(self,arm,command,piece,fixture,axis_length,height,offset=0.):
+    def _insertion_pose(self,arm,command,piece,fixture,axis_length,height,offset=0.,tilt=0.):
         """从实测物体到夹爪的相对姿态求竖直对孔的末端命令。"""
         body=self.model.body(piece).id
         axis=self.data.xmat[body].reshape(3,3)[:,2]
         site=self.control.sites[arm]
         wrist_rotation=self.data.site_xmat[site].reshape(3,3)
         local_axis=wrist_rotation.T@axis
-        pitch=-np.arctan2(local_axis[0],np.hypot(*local_axis[1:]))
+        pitch=tilt-np.arctan2(local_axis[0],np.hypot(*local_axis[1:]))
         tip=self.data.xpos[body]-axis*axis_length
         tip_in_wrist=wrist_rotation.T@(tip-self.data.site_xpos[site])
         goal=self.position(fixture)+[offset,0,height]-_orientation(arm,pitch,command.yaw)@tip_in_wrist
@@ -352,10 +357,10 @@ class TaskPolicy:
             stages.append(Phase('guide_lid_closed',self._lid_support(0.,.018),.25,lid_goal=0.))
         return stages
 
-    def _rope(self,fault):
+    def _rope(self,fault,grip_indices=None):
         rope=self._flex('rope')
         first,end=self.spec['rope_fixed'],self.spec['rope_end']
-        right_index,left_index=first+2,end-1
+        right_index,left_index=grip_indices or (first+2,end-1)
         right=Grasp(f'rope_{right_index}')
         left=Grasp(f'rope_{left_index}')
         eye=self.position('eye')
@@ -385,6 +390,13 @@ class TaskPolicy:
         xy=np.asarray(self.spec['goal_xy'])
         vector=xy-center[:2]
         direction=vector/max(np.linalg.norm(vector),1.e-9)
+        if fault=='wrong_direction_push':
+            direction=-direction
+        elif fault=='sideways_push':
+            direction=np.array([-direction[1],direction[0]])
+        elif fault=='overshoot_target':
+            direction=direction+.40*np.array([-direction[1],direction[0]])
+            direction/=np.linalg.norm(direction)
         perpendicular=np.array([-direction[1],direction[0]])
         start=center[:2]-direction*0.100
         side=int(direction[0]<-0.12)
@@ -399,6 +411,15 @@ class TaskPolicy:
             moving=_command(point,True,pitch=.34,yaw=yaw)
             return (moving,park) if side==0 else (park,moving)
         z=0.031
+        if fault in StrategicFailure.templates:
+            if fault=='missed_contact':
+                start=start+.105*perpendicular
+                z=.074
+            distance=.21 if fault=='overshoot_target' else .138
+            stop=start+direction*distance
+            return [Phase('approach_fault_push',pair([*start,.077])),
+                    Phase('prepare_fault_push',pair([*start,z])),
+                    Phase('strategic_failure',pair([*stop,z]),.35)]
         if fault:
             offset=perpendicular*float(self.rng.uniform(0.004,0.008)) if fault=='off_center_push' else np.zeros(2)
             stop=start+direction*(.086 if fault=='off_center_push' else .101)
@@ -414,10 +435,19 @@ class TaskPolicy:
 
     def _plan(self):
         fault=self.failure_template if not self.fault_attempted else None
-        phases=getattr(self,'_'+self.name)(fault)
+        strategic=self.strategic_failure if fault else None
+        if strategic and self.name=='rope':
+            phases=self._rope(None,strategic.next_rope_grips())
+        else:
+            phases=getattr(self,'_'+self.name)(None if strategic else fault)
+        if strategic:
+            phases=strategic.plan(phases)
         plan=[]
         holding=(None,None)
         for phase in phases:
+            if phase.name=='strategic_failure':
+                plan.append(phase)
+                continue
             next_holding=tuple(command.grasp if command.closed else None for command in phase.arms)
             acquiring=tuple(arm for arm in range(2) if next_holding[arm] is not None and next_holding[arm]!=holding[arm])
             if acquiring:
@@ -473,9 +503,10 @@ class TaskPolicy:
         self.random_template=commands
         self.random_block_start=block_start
 
-    def _random(self,index):
-        span=self.settings['random_preference_frames']
-        block_start=index-index%span
+    def _random(self,index,block_start=None):
+        if block_start is None:
+            span=self.settings['random_preference_frames']
+            block_start=index-index%span
         if self.random_block_start!=block_start:
             self._sample_random_block(block_start)
         choice=int(self.rng.choice(len(self.random_targets),p=self.random_probabilities))
@@ -483,6 +514,20 @@ class TaskPolicy:
                             'choice':choice}
         return tuple(replace(command,position=point)
                      for command,point in zip(self.random_template,self.random_targets[choice]))
+
+    def _explore(self,index):
+        span=self.settings['random_preference_frames']
+        if index<self.random_until:
+            return self._random(index,self.random_until-span)
+        if self.expert_frames==span:
+            self.expert_frames=0
+            if not self.random_frames or self.rng.random()<self.settings.get('expert_random_probability',.25):
+                self.random_until=index+span
+                self.sequence=None
+                self.insertion_release=None
+                return self._random(index,index)
+        self.expert_frames+=1
+        return None
 
     def _random_grasps(self,arm):
         if self.name=='assembly':
@@ -520,9 +565,16 @@ class TaskPolicy:
 
     def choose(self,index,metrics):
         """执行当前阶段，插入可测故障后从实时状态恢复。"""
+        self.random_action=None
         if self.group=='random':
             self.phase_label='random'
             return self._random(index)
+        if self.group=='expert_random':
+            commands=self._explore(index)
+            if commands is not None:
+                self.phase_label='expert_random'
+                self.random_frames+=1
+                return commands
         if self.data.time<self.release_until:
             self.phase_label='failure_random'
             return self.release_pose
@@ -543,6 +595,20 @@ class TaskPolicy:
                 phase=replace(phase,arms=tuple(replace(command,speed_scale=.33) for command in phase.arms))
         if phase.name=='induce_failure' and self.fault_entry is None:
             self.fault_entry=metrics.copy()
+        if phase.name=='strategic_failure':
+            phase,observed=self.strategic_failure.step(phase,metrics)
+            self.phase_label=phase.name
+            now=float(self.data.time)
+            if observed:
+                self._observe_failure(index,metrics,phase,now)
+                self.phase_index+=1
+                if self.phase_index>=len(self.sequence):
+                    self.sequence=None
+                self.phase_started=now
+                self.reached_at=None
+            elif now-self.phase_started>=self.settings['phase_timeout_s']:
+                self.sequence=None
+            return phase.arms
         if phase.acquisition:
             commands=list(phase.arms)
             for arm in phase.acquisition:
@@ -567,7 +633,8 @@ class TaskPolicy:
                 phase=replace(phase,arms=(phase.arms[0],command))
         marker_insert=self.name=='marker' and phase.name=='insert'
         if self.name=='marker':
-            heights={'align':.102,'retract':.102,'induce_failure':.041,'insert':.014}
+            heights={'align':.102,'retract':.102,'induce_failure':.041,'insert':.014,
+                     'recover_marker_alignment':.077}
             if phase.name in heights and self.control.grips[0]=='marker':
                 height=heights[phase.name]
                 offset=0.
@@ -607,6 +674,8 @@ class TaskPolicy:
                            for arm,command in enumerate(phase.arms) if command.closed and command.grasp is not None)
         if marker_insert:
             reached &= metrics['radial_m']<.006 and .018<metrics['depth_m']<.048 and metrics['vertical_alignment']>.97
+        if phase.name=='recover_marker_alignment':
+            reached &= metrics['radial_m']<.012 and metrics['vertical_alignment']>.97
         aligning=self.name=='cloth' and phase.name=='align_cloth'
         if aligning:
             reached &= metrics['aligned_now']
@@ -633,22 +702,13 @@ class TaskPolicy:
                 self.insertion_release=replace(phase.arms[0],closed=False,grasp=None)
             if phase.name=='induce_failure':
                 if self._failure_observed(metrics):
-                    self.fault_attempted=True
-                    self.failure_frame=index
-                    self.failure_metrics=metrics.copy()
+                    self._observe_failure(index,metrics,phase,now)
                     if self.name=='pusht':
                         self.failure_metrics['displacement_m']=float(np.linalg.norm(self.position('t_object')[:2]-self.fault_start[:2]))
                     elif self.name=='box':
                         self.failure_metrics['start_angle_rad']=self.fault_start
                     elif self.name=='cloth':
                         self.failure_metrics['start_edge_yaw_deg']=self.fault_entry['edge_yaw_deg']
-                    self.release_until=now+float(self.rng.uniform(*self.settings['fault_random_hold_s']))
-                    self.release_pose=tuple(
-                        replace(command,position=point+self.rng.uniform(-0.014,0.014,3))
-                        for point,command in zip(self.control.positions(),phase.arms))
-                    if self.name=='pusht':
-                        self.release_pose=tuple(replace(command,position=point+[*self.rng.uniform(-0.005,0.005,2),0.035])
-                                                for point,command in zip(self.control.positions(),phase.arms))
                 else:
                     self.sequence=None
             if self.sequence is not None:
@@ -658,3 +718,15 @@ class TaskPolicy:
             self.phase_started=now
             self.reached_at=None
         return phase.arms
+
+    def _observe_failure(self,index,metrics,phase,now):
+        self.fault_attempted=True
+        self.failure_frame=index
+        self.failure_metrics=metrics.copy()
+        self.release_until=now+float(self.rng.uniform(*self.settings['fault_random_hold_s']))
+        self.release_pose=tuple(
+            replace(command,position=point+self.rng.uniform(-0.014,0.014,3))
+            for point,command in zip(self.control.positions(),phase.arms))
+        if self.name=='pusht':
+            self.release_pose=tuple(replace(command,position=point+[*self.rng.uniform(-0.005,0.005,2),0.035])
+                                    for point,command in zip(self.control.positions(),phase.arms))

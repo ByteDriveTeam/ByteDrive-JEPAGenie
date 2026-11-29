@@ -37,6 +37,7 @@
 - `src/world3d/scene.py` — 组装并随机化 ALOHA 任务初态、按工作区取景的相机和环境光。
 - `src/world3d/control.py` — 解算有界双臂动作并输出关节控制，读取两个内侧指腹的接触确认抓持。
 - `src/world3d/tasks.py` — 定义任务分阶段策略、失败恢复、分段偏好随机动作及物理成功条件。
+- `src/world3d/failures.py` — 构造额外的策略性失败阶段，读取物体位移、接触和任务指标确认故障。
 - `src/world3d/points.py` — 直接采样几何或反投影融合 RGB-D，裁剪并按体素取样后着色。
 - `src/world3d/blender.py` — 保留 Blender 可执行文件解析及持久 EEVEE 工作进程接口。
 - `src/world3d/blender_replay.py` — 保留 Blender 重放类名，由统一 RGB 重放器恢复状态并取色。

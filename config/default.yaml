@@ -238,6 +238,7 @@ world3d:
     hinge_grasp_force_n: 7.0
   random_hold_s: [0.22, 0.62]  # 兼容已有配置；纯随机使用按帧动作偏好
   random_preference_frames: 20  # 每段重采目标和动作概率，此后逐帧从该分布抽样
+  expert_random_probability: 0.25  # 首个随机段之后，每个专家段结束时插入随机段的概率
   random_probability_ratio: 1.30  # 最大动作概率 / 最小动作概率
   random_action_offset_m: 0.015  # 候选动作相对该段目标的最大横向偏移
   random_span_m: [0.085, 0.065, 0.064]  # 随机目标相对停靠点在 XYZ 各轴的最大偏移
@@ -245,12 +246,14 @@ world3d:
   fault_random_hold_s: [0.25, 0.50]  # 混合专家中释放故障持续时间的范围
   # 混合专家按回合种子从对应列表抽一个。只配一个名称可定向采集该失败。
   failure_templates:
-    assembly: [off_axis_insertion, shallow_seating]
-    cloth: [missed_edge, skewed_pull]
-    pusht: [off_center_push, short_push]
-    box: [partial_close_stop, lost_lid_support]
-    rope: [missed_eye, short_thread]
-    marker: [misaligned_insertion, shallow_insertion]
+    assembly: [off_axis_insertion, shallow_seating, plug_grasp_miss, plug_dropped, tilted_plug, socket_shifted]
+    cloth: [missed_edge, skewed_pull, both_edges_missed]
+    pusht: [off_center_push, short_push, missed_contact, wrong_direction_push, sideways_push, overshoot_target]
+    box: [partial_close_stop, lost_lid_support, missed_lid_contact, one_sided_support, stalled_hinge_under_load, contact_wrong_surface]
+    rope: [missed_eye, short_thread, rope_end_grasp_miss, lost_anchor_hold, withdraw_after_crossing,
+           rim_contact_stall]
+    marker: [misaligned_insertion, shallow_insertion, marker_handoff_miss, marker_dropped, tilted_marker,
+             pulled_back_after_insertion]
   random_grasp_probability: 0.45  # 随机模式补选抓取目标的概率
 
   point_cloud:
@@ -297,13 +300,15 @@ world3d:
     lower: [-0.29, -0.27, -0.03]
     upper: [ 0.29,  0.27,  0.28]
 
-  # 专家组各自达到回合数和累计仿真秒数两个下限后停止。0 表示对应项不设下限。
+  # 有时长配额的组分别达到回合数和仿真秒数两个下限后停止。0 表示该项不设下限。
   quotas:
     expert: 1
     expert_mixed: 1
     random: 1
+    expert_random: 0
     expert_seconds: 0.0
     expert_mixed_seconds: 0.0
+    expert_random_seconds: 0.0
     retries: 4  # 时长配额启用时，每次成功后重新获得这组重试次数
     failure_limit: 3  # 两种专家共用的失败留存上限
   # duration_s 是回合上限。可用 quotas 覆盖组别配额，也可用 lower/upper 覆盖共享边界。
