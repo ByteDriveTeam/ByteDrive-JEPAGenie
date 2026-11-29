@@ -55,11 +55,13 @@ def snapshot(model, data, entity_names, action, terminal=False):
     mujoco.mj_forward(model,obs)
     mujoco.mj_rnePostConstraint(model,obs)
     contacts = np.empty((obs.ncon,CONTACT_WIDTH),np.float64)
+    source = obs.contact
+    contacts[:,:2] = source.geom
+    contacts[:,2] = source.dist
+    contacts[:,3:6] = source.pos
+    contacts[:,6:15] = source.frame
     for i in range(obs.ncon):
-        contact = obs.contact[i]
-        force = np.zeros(6,np.float64)
-        mujoco.mj_contactForce(model,obs,i,force)
-        contacts[i] = np.concatenate(([contact.geom1,contact.geom2,contact.dist],contact.pos,contact.frame,force))
+        mujoco.mj_contactForce(model,obs,i,contacts[i,15:])
     bodies = np.empty((len(entity_names),19),np.float64)
     # body ID 传给空间运动接口时使用质心坐标架。转换为明确的 xyz/wxyz 顺序。
     for i,name in enumerate(entity_names):
@@ -80,8 +82,9 @@ def snapshot(model, data, entity_names, action, terminal=False):
 
 def advance(model,data,steps):
     """用已设定控制推进整数个物理步。"""
-    for _ in range(steps):
-        mujoco.mj_step(model,data)
+    count=len(range(steps))
+    if count:
+        mujoco.mj_step(model,data,nstep=count)
     if not np.isfinite(data.qpos).all() or not np.isfinite(data.qvel).all():
         raise FloatingPointError('物理状态出现非有限数')
 

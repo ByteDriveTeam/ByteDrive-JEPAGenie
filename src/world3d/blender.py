@@ -91,8 +91,9 @@ class BlenderWorker:
         return reply
 
     def _request(self,kind,data):
-        with gzip.open(self.path/'request.json.gz','wt',encoding='utf-8',compresslevel=1) as stream:
-            json.dump(data,stream,separators=(',',':'),allow_nan=False)
+        payload=json.dumps(data,separators=(',',':'),allow_nan=False).encode('utf-8')
+        with gzip.open(self.path/'request.json.gz','wb',compresslevel=1) as stream:
+            stream.write(payload)
         try:
             self.process.stdin.write(kind+'\n')
             self.process.stdin.flush()

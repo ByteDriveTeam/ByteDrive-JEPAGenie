@@ -11,7 +11,7 @@
 - `config/default.yaml` — 集中维护仿真、场景、传感、存储、导出及模型训练默认值。
 - `config/world3d-cloth-4h.yaml` — 使用 Blender Vulkan 采集叠布纯专家与混合专家各两小时。
 - `config/schema.py` — 校验统一配置及跨字段约束，解析双臂任务的共享和局部工作区。
-- `config/__init__.py` — 提供统一加载、递归覆盖、历史回合配置兼容及项目路径解析。
+- `config/__init__.py` — 安全加载 YAML（优先 LibYAML），提供递归覆盖、历史回合配置兼容及项目路径解析。
 - `src/__init__.py` — 声明采集、世界模型与训练核心包职责。
 - `src/execution.py` — 有界调度独立回合进程，传播失败并回收资源，不传递仿真或文件句柄。
 - `src/cli.py` — 提供采集、重建、导出、离线统计、训练、验证及潜变量采样入口。
@@ -64,6 +64,7 @@
 - `scripts/profile_replay.py` — 基于真实回合分开测量初始化、重建、导出及可选性能剖析。
 - `scripts/profile_pipeline.py` — 对单/多回合采集、冷重建和已存读取计时，支持实现快照及数值/载荷对照。
 - `tests/test_system.py` — 验证配置、随机化、加速度、接触力、存储及重建契约。
+- `tests/test_config_loading.py` — 验证两种安全 YAML 加载器的语义、独立配置、文件更新及不安全标签拒绝。
 - `tests/test_world3d.py` — 验证初态采样、点云、工作区、指端力及 3D 数值和视频导出。
 - `tests/test_clutter_segmentation.py` — 验证杂物物理、同类多实例和两种 Seg 独立采集及重建。
 - `tests/test_replay_performance_contract.py` — 验证力图/渲染/缓存契约、无重复帧读取和编码载荷复用。

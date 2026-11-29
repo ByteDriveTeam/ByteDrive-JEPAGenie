@@ -33,9 +33,9 @@ def _command(position,closed=False,grasp=None,pitch=0.14,yaw=0.):
 def _mask(polygons,origin,scale,shape):
     image=Image.new('1',shape)
     draw=ImageDraw.Draw(image)
-    for polygon in polygons:
-        points=np.rint((np.asarray(polygon)-origin)*scale).astype(int)
-        draw.polygon([tuple(point) for point in points],fill=1)
+    pixels=np.rint((np.asarray(polygons)-origin)*scale).astype(int)
+    for points in pixels.reshape(len(pixels),-1).tolist():
+        draw.polygon(points,fill=1)
     return np.asarray(image)
 
 

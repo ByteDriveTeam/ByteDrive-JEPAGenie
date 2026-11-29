@@ -131,8 +131,9 @@ class ArrayArchiveWriter:
             raise FileExistsError(f'拒绝覆盖数值导出包: {self.path}')
         if self.partial.exists():
             raise FileExistsError(f'拒绝覆盖数值导出包: {self.partial}')
+        # 批量扩容内存镜像，发布时只提取已使用的字节。
         self.file=(h5py.File(self.partial,'x') if self.write_mode == 'stream' else
-                   h5py.File(str(self.partial),'w',driver='core',backing_store=False))
+                   h5py.File(str(self.partial),'w',driver='core',backing_store=False,block_size=4*1024**2))
         self.file.attrs.update(self.attributes)
         if 'config' in self.file.attrs:
             cfg=json.loads(self.file.attrs['config'])
@@ -339,8 +340,12 @@ class ArrayArchiveWriter:
     def _commit_frame(self,index,metadata_json,packets):
         group=self.file.create_group(f'frames/{index:08d}')
         group.create_dataset('metadata',data=metadata_json,dtype=h5py.string_dtype('utf-8'))
+        parents={}
         for path,packet in packets:
-            group.create_dataset(path,data=np.frombuffer(packet,np.uint8))
+            parent,_,name=path.rpartition('/')
+            if parent not in parents:
+                parents[parent]=group.require_group(parent)
+            parents[parent].create_dataset(name,data=np.frombuffer(packet,np.uint8))
 
     def _encode_dataset(self,group,category,name,array,baselines):
         packet=encode_array(array,*self._encoding_arguments(category,name,baselines))

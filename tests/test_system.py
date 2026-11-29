@@ -70,6 +70,24 @@ def test_snapshot_does_not_mutate_live_and_acceleration_is_same_time():
     assert frame['bodies'].shape == (len(spec.entities),19)
 
 
+def test_snapshot_contact_rows_match_mujoco_order_and_wrenches():
+    model=mujoco.MjModel.from_xml_string("""
+    <mujoco><worldbody>
+        <geom type="plane" size="1 1 .01" margin=".02" gap=".01"/>
+        <body pos="-.1 0 .025"><freejoint/><geom size=".03"/></body>
+            <body pos=".1 0 .055"><freejoint/><geom size=".03"/></body>
+    </worldbody></mujoco>
+    """)
+    frame,obs=snapshot(model,mujoco.MjData(model),[],'STOP')
+    assert obs.ncon == 2
+    assert any(contact.efc_address < 0 for contact in obs.contact)
+    for index,contact in enumerate(obs.contact):
+        force=np.zeros(6,np.float64)
+        mujoco.mj_contactForce(model,obs,index,force)
+        expected=np.concatenate(([contact.geom1,contact.geom2,contact.dist],contact.pos,contact.frame,force))
+        assert frame['contacts'][index].tobytes() == expected.tobytes()
+
+
 def test_static_support_and_dense_force():
     cfg=load_config(); spec=load_scene(cfg,np.random.default_rng(1)); model=spec.compile(); data=mujoco.MjData(model)
     advance(model,data,600)

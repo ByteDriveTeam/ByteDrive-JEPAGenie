@@ -1,4 +1,4 @@
-"""提供递归覆盖、字段校验和项目根目录路径解析。
+"""安全加载 YAML（优先 LibYAML），提供递归覆盖、字段校验和项目路径解析。
 
 模块: config/__init__.py
 依赖: PyYAML, config.schema
@@ -12,6 +12,7 @@ import yaml
 from .schema import validate_config, world3d_workspace
 
 ROOT = Path(__file__).resolve().parent.parent
+_SAFE_LOADER = getattr(yaml, 'CSafeLoader', yaml.SafeLoader)
 
 
 def target_is_hidden(cfg):
@@ -52,9 +53,10 @@ def _merge(base, override, prefix=''):
 
 def load_config(path=None, overrides=None) -> dict:
     """加载默认 YAML 并递归合并覆盖；返回独立配置对象。"""
-    cfg = yaml.safe_load((ROOT / 'config/default.yaml').read_text(encoding='utf-8'))
+    # LibYAML 使用相同安全构造器；仍逐次读文件并返回独立配置，避免缓存过期。
+    cfg = yaml.load((ROOT / 'config/default.yaml').read_text(encoding='utf-8'), Loader=_SAFE_LOADER)
     if path is not None:
-        loaded = yaml.safe_load(project_path(path).read_text(encoding='utf-8'))
+        loaded = yaml.load(project_path(path).read_text(encoding='utf-8'), Loader=_SAFE_LOADER)
         if not isinstance(loaded, dict):
             raise ValueError('配置文件必须包含映射')
         _merge(cfg, loaded)

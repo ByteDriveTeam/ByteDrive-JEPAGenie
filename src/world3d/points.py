@@ -59,7 +59,8 @@ class DepthCloud:
             if key not in self.pixel_axes:
                 self.pixel_axes[key]=((np.arange(width)-cx)/fx,(cy-np.arange(height))/fy)
             u,v=self.pixel_axes[key]
-            y,x=np.nonzero(valid)
+            flat=np.flatnonzero(valid)
+            y,x=np.divmod(flat,width)
             # 相机外参使用 OpenGL 坐标架，图像的 +Y 和深度的 +Z 与其相反。
             rays=np.empty((len(y),3),np.float64)
             rays[:,0]=u[x]
@@ -67,15 +68,16 @@ class DepthCloud:
             rays[:,2]=-1
             rotation=np.asarray(camera['camera_to_world_R'])
             world=rays@rotation.T
-            world*=images[f'{name}/depth'][y,x,None]
+            world*=images[f'{name}/depth'].ravel()[flat,None]
             world+=camera['camera_to_world_t']
             xyz=world.astype(np.float32)
             inside=np.ones(len(xyz),dtype=bool)
             for axis in range(3):
                 component=xyz[:,axis].astype(np.float64)
                 inside &= (component>=self.lower[axis]) & (component<=self.upper[axis])
-            positions.append(xyz[inside])
-            pixels.append((y[inside],x[inside]))
+            kept=np.flatnonzero(inside)
+            positions.append(xyz[kept])
+            pixels.append(flat[kept])
             voxel=np.floor((positions[-1]-self.lower)/self.spacing).astype(np.int64)
             key_parts.append(voxel@self.voxel_strides)
         ends=np.cumsum([len(points) for points in positions],dtype=np.intp)
@@ -83,10 +85,11 @@ class DepthCloud:
         selected=np.split(indices,np.searchsorted(indices,ends[:-1]))
         points=[]
         colors=[]
-        for name,xyz,(y,x),selection,offset in zip(self.camera_names,positions,pixels,selected,(0,*ends[:-1])):
+        for name,xyz,flat,selection,offset in zip(self.camera_names,positions,pixels,selected,(0,*ends[:-1])):
             local=selection-offset
             points.append(xyz[local])
-            colors.append(images[f'{name}/rgb'][y[local],x[local]])
+            y,x=np.divmod(flat[local],images[f'{name}/depth_valid'].shape[1])
+            colors.append(images[f'{name}/rgb'][y,x])
         return np.concatenate(points),np.concatenate(colors)
 
 
