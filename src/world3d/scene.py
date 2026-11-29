@@ -9,10 +9,12 @@
 from colorsys import hsv_to_rgb
 from functools import lru_cache
 import hashlib
+from io import BytesIO
 from itertools import product
 from xml.etree.ElementTree import Element, SubElement, fromstring, tostring
 
 import numpy as np
+from PIL import Image
 from config import project_path, world3d_workspace
 from src.scene import SceneSpec, SurfaceSpec, camera_frame
 
@@ -72,6 +74,32 @@ def _flex(world,name,points,elements,color,dimension,radius):
     SubElement(flex,'contact',selfcollide='auto' if name=='cloth' else 'none',
                friction='0.9 0.005 0.001',condim='3')
     SubElement(flex,'edge',equality='true',damping='0.04')
+
+
+def cloth_uv(mesh_size):
+    """UV 固定在布料的静止网格上，随柔体顶点移动。"""
+    nx,ny=mesh_size
+    return np.stack(np.meshgrid(np.linspace(0,1,nx),np.linspace(0,1,ny)),axis=-1).reshape(-1,2)
+
+
+@lru_cache(maxsize=1)
+def _cloth_weave():
+    axis=2*np.pi*32*np.arange(512)/512
+    warp=np.sin(axis)[None,:]
+    weft=np.sin(axis)[:,None]
+    levels=np.rint(255*(.935+.042*warp*weft+.012*(warp+weft))).astype(np.uint8)
+    texture=BytesIO()
+    Image.fromarray(np.repeat(levels[:,:,None],3,axis=2)).save(texture,format='PNG')
+    return texture.getvalue(),levels.mean()/255
+
+
+def flex_base_color(model,index):
+    """返回不含织纹细节的柔体基色，补回纹理反射率的平均值。"""
+    rgba=model.flex_rgba[index].copy()
+    material=model.flex_matid[index]
+    if material>=0 and model.material(material).name=='world3d_cloth':
+        rgba[:3]*=_cloth_weave()[1]
+    return rgba
 
 
 def environment_lights(settings):
@@ -227,6 +255,10 @@ def build_scene(cfg,task,rng):
     xml,assets,license_text,actuator_xml,digest=_robot_assets(path)
     root=fromstring(xml)
     root.set('model','aloha_'+task)
+    asset=root.find('asset')
+    arm_material=asset.find("material[@name='black']")
+    if arm_material is not None:
+        arm_material.attrib.update(specular='0.23',shininess='0.61')
     compiler=root.find('compiler')
     compiler.attrib.pop('meshdir',None)
     option=root.find('option')
@@ -332,5 +364,15 @@ def build_scene(cfg,task,rng):
                  'point_cloud':point_cloud,**task_data}
     files={**assets,'aloha-LICENSE.txt':license_text,'aloha-original.xml':xml,
            'joint_position_actuators.xml':actuator_xml}
+    if task=='cloth':
+        texture,mean=_cloth_weave()
+        files['world3d-cloth-weave.png']=texture
+        SubElement(asset,'texture',name='world3d_cloth_weave',type='2d',file='world3d-cloth-weave.png')
+        SubElement(asset,'material',name='world3d_cloth',texture='world3d_cloth_weave',specular='0.06',shininess='0.24')
+        flex=world.find("flexcomp[@name='cloth']")
+        rgba=np.fromstring(flex.get('rgba'),sep=' ')
+        rgba[:3]=np.minimum(rgba[:3]/mean,1.0)
+        flex.attrib.update(material='world3d_cloth',rgba=vector(rgba),
+                           texcoord=vector(cloth_uv(settings['cloth']['mesh_size']).ravel()))
     return SceneSpec(tostring(root,encoding='unicode'),entities,surfaces,description,files,
                      randomization={'robot_assets_sha256':digest,'initial_state':initial})

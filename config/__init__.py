@@ -97,6 +97,9 @@ def load_export_config(recorded, overrides=None):
         result['world3d'].setdefault('point_cloud',legacy_cloud)
         for key,value in current['world3d'].items():
             result['world3d'].setdefault(key,deepcopy(value))
+        # 运行 Blender 的机器可以与采集机不同。
+        result['world3d']['blender_dir']=current['world3d']['blender_dir']
+        result['world3d']['blender_gpu_backend']=current['world3d']['blender_gpu_backend']
         if 'cloth' not in recorded['world3d']:
             # 历史布料尺寸由内嵌场景决定。
             result['world3d']['cloth'].pop('size_m',None)

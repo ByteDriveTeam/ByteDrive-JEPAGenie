@@ -61,8 +61,9 @@ class World3DDisplay:
     contact_view='robot/finger_contact_view'
     contact_field='robot/finger_contact_field'
 
-    def __init__(self,reader,names,cameras,size,depth_display,*,finger_contact_scale_n=None):
+    def __init__(self,reader,names,cameras,size,depth_display,*,finger_contact_scale_n=None,sample_modality=None):
         self.reader,self.cameras=reader,cameras
+        self.sample_modality=sample_modality or reader.modality
         self.depth_display=depth_display
         self.size=size
         self.has_points=self.point_position in names
@@ -122,7 +123,7 @@ class World3DDisplay:
         for sample in range(index-1,previous,-1):
             points=self.reader.modality(sample,self.point_position)
             if points is not None:
-                colors=self.reader.modality(sample,self.point_color) if self.has_colors else None
+                colors=self.sample_modality(sample,self.point_color) if self.has_colors else None
                 self.point_cache=(sample,self._point_image(points,colors))
                 return self.point_cache
         return previous,image if image is not None else self._point_image(None,None)
@@ -137,7 +138,7 @@ class World3DDisplay:
         path=self.camera_paths[name]
         camera=path.rsplit('/',1)[0]
         for sample in range(index-1,previous,-1):
-            value=self.reader.modality(sample,path)
+            value=self.sample_modality(sample,path)
             if value is not None:
                 arrays={path:value}
                 if path.endswith('/depth'):

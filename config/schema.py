@@ -150,6 +150,8 @@ def validate_config(cfg: dict, *, include_learning=True) -> None:
     if cfg['force']['method'] != 'penetration_weighted_net_force_v1':
         raise ValueError('force.method: 不支持的估计模型')
     export = cfg['export']
+    if export.get('world3d_rgb_backend','recorded') not in ('recorded','blender'):
+        raise ValueError('export.world3d_rgb_backend 必须为 recorded 或 blender')
     interval(export['depth_range_m'], 'export.depth_range_m')
     if export['depth_range_m'][0] == export['depth_range_m'][1]:
         raise ValueError('export.depth_range_m: 上界必须大于下界')
@@ -217,6 +219,12 @@ def world3d_workspace(settings,task):
 
 
 def _validate_world3d(settings,positive):
+    if settings.get('rgb_backend','opengl') not in ('opengl','blender'):
+        raise ValueError('world3d.rgb_backend 必须为 opengl 或 blender')
+    if 'blender_dir' in settings and (not isinstance(settings['blender_dir'],str) or not settings['blender_dir'].strip()):
+        raise ValueError('world3d.blender_dir 必须为 Blender 安装目录')
+    if settings.get('blender_gpu_backend','auto') not in ('auto','opengl','vulkan'):
+        raise ValueError('world3d.blender_gpu_backend 必须为 auto、opengl 或 vulkan')
     tasks=settings['tasks']
     if not isinstance(tasks,list) or not tasks or any(name not in settings['limits'] for name in tasks) or len(set(tasks))!=len(tasks):
         raise ValueError('world3d.tasks 必须为六种已知任务的非空无重复列表')

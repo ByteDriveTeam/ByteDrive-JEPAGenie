@@ -4,6 +4,7 @@ from itertools import product
 from dataclasses import replace
 import json
 from pathlib import Path
+import sys
 from types import SimpleNamespace
 from xml.etree.ElementTree import Element,tostring
 
@@ -26,6 +27,108 @@ from src.world3d.control import ArmControl, Command, Grasp
 from src.world3d.scene import build_scene, fit_workspace_camera, _add_objects
 from src.world3d.tasks import Phase, TaskPolicy
 from vis import export_episode
+
+
+@pytest.mark.parametrize('task',['assembly','cloth','pusht','box','rope','marker'])
+def test_blender_scene_transfers_visible_mujoco_geometry(task):
+    from src.world3d.blender import BlenderScene
+
+    cfg=load_config()
+    path=project_path(cfg['world3d']['robot_assets'])
+    if not (path/'aloha.xml').is_file():
+        pytest.skip('需要 ALOHA 2 资产')
+    spec=build_scene(cfg,task,np.random.default_rng(7))
+    model=spec.compile()
+    data=mujoco.MjData(model)
+    mujoco.mj_forward(model,data)
+    calls=[]
+
+    class Worker:
+        def render(self,token,definition,frame):
+            calls.append((token,definition() if not calls else None,frame))
+            return ['pixels']
+
+    settings=cfg['world3d']
+    bridge=BlenderScene(Worker(),model,settings)
+    with collector.world_cameras(model,settings,spec.task,spec.entities) as cameras:
+        cal={'overhead':cameras.calibration(data)['overhead']}
+        assert bridge.render(data,cal)=={'overhead':'pixels'}
+        bridge.render(data,cal)
+    token,definition,frame=calls[0]
+    assert calls[1][0] is token
+    assert frame['cameras']==[cal['overhead']]
+    assert {geom['id'] for geom in definition['geoms']}=={pose[0] for pose in frame['geoms']}
+    assert definition['meshes']
+    if task=='cloth':
+        count,base_rgba=definition['cloth']
+        vertices,normals,uv=frame['cloth']
+        assert len(vertices)==count*9 and len(normals)==count*3 and len(uv)==count*6
+        assert np.ptp(uv)>0 and 'world3d-cloth-weave.png' in spec.assets
+        np.testing.assert_allclose(base_rgba,spec.randomization['initial_state']['rgba_palette'][2])
+    if task=='rope':
+        assert any(geom['id'].startswith('rope_edge_') for geom in definition['geoms'])
+
+
+def test_blender_rgb_uses_native_mask_without_changing_geometry():
+    from src.world3d.blender import render_blender_cameras
+
+    model=mujoco.MjModel.from_xml_string("""
+    <mujoco><worldbody>
+      <body name="table" pos="0 0 -.05"><geom type="box" size=".5 .5 .05"/></body>
+      <camera name="top" pos="0 0 1" fovy="40"/>
+    </worldbody></mujoco>
+    """)
+    data=mujoco.MjData(model)
+    mujoco.mj_forward(model,data)
+    settings={'top':{'width':48,'height':32,'near':.01,'far':2.,
+                     'mount':'world','clip_workspace':True}}
+    entities={'table':{'id':1,'class_id':1}}
+
+    class Scene:
+        def render(self,obs,calibration):
+            assert obs is data and list(calibration)==['top']
+            return {'top':np.full((32,48,3),157,np.uint8)}
+
+    with CameraSuite(model,settings,entities,workspace=[[-.2,-.2,-.01],[.2,.2,.01]]) as cameras:
+        baseline=cameras.render(data,{'depth','seg_instance'})
+        calibration=cameras.calibration(data)
+        arrays=render_blender_cameras(cameras,Scene(),data,['top'],{'rgb','depth','seg_instance'},calibration)
+        for path,value in baseline.items():
+            np.testing.assert_array_equal(arrays[path],value)
+        mask=arrays['top/depth_valid']
+        assert mask.any() and not mask.all()
+        assert np.all(arrays['top/rgb'][mask]==157) and not arrays['top/rgb'][~mask].any()
+        rgb_only=render_blender_cameras(cameras,Scene(),data,['top'],{'rgb'},calibration)
+        assert set(rgb_only)=={'top/rgb'}
+        np.testing.assert_array_equal(rgb_only['top/rgb'],arrays['top/rgb'])
+
+
+def test_blender_worker_resolves_spaces_and_cleans_up_after_exit(tmp_path,monkeypatch):
+    from src.world3d import blender
+
+    directory=tmp_path/'Blender With Spaces'
+    with pytest.raises(FileNotFoundError,match='world3d.blender_dir'):
+        blender.blender_executable(directory)
+    directory.mkdir()
+    executable=directory/('blender.exe' if sys.platform=='win32' else 'blender')
+    executable.touch()
+    popen=blender.subprocess.Popen
+    started={}
+
+    def substitute(argv,**kwargs):
+        assert argv[0]==str(executable)
+        assert argv[argv.index('--gpu-backend')+1]=='vulkan'
+        script="import sys; print('3DWS_BLENDER {\"version\": \"test\"}',flush=True); sys.stdin.readline(); sys.exit(17)"
+        process=popen([sys.executable,'-B','-c',script],**kwargs)
+        started.update(process=process,directory=Path(kwargs['cwd']))
+        return process
+
+    monkeypatch.setattr(blender.subprocess,'Popen',substitute)
+    worker=blender.BlenderWorker(directory,gpu_backend='vulkan')
+    with pytest.raises(RuntimeError,match='Blender 后台进程'):
+        worker.render(object(),dict,{})
+    assert started['process'].poll()==17
+    assert not started['directory'].exists()
 
 
 def test_cloud_uses_current_geometry_and_workspace():

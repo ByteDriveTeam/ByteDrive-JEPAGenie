@@ -9,6 +9,8 @@
 import numpy as np
 import mujoco
 
+from .scene import flex_base_color
+
 
 def _voxel_strides(lower,upper,spacing):
     extents=np.ceil((upper-lower)/spacing).astype(np.int64)+1
@@ -232,7 +234,7 @@ class SurfaceCloud:
             offset=model.flex_elemdataadr[fid]
             count=model.flex_elemnum[fid]
             vertices=model.flex_elem[offset:offset+count*(dim+1)].reshape(-1,dim+1)+start
-            color=model.flex_rgba[fid,:3]
+            color=flex_base_color(model,fid)[:3]
             if dim == 2:
                 ids,weights=_faces(data.flexvert_xpos[vertices],spacing,rng)
                 self.flex.append((dim,vertices[ids],weights,color))

@@ -178,7 +178,7 @@ class EpisodeWriter:
 
 class EpisodeReader:
     """从完整或可读的 partial 回合读取已提交帧，不执行任何动作重放。"""
-    def __init__(self,path):
+    def __init__(self,path,*,allow_world3d_render_upgrade=False):
         self.path = Path(path).resolve()
         self.file = h5py.File(self.path,'r')
         try:
@@ -211,7 +211,11 @@ class EpisodeReader:
                     raise ValueError('资产包内容哈希与回合记录不符')
                 self.model_bytes=scene['model.mjb']
                 self.description=json.loads(scene['description.json'])
-            if self.file.attrs['mujoco_version'] != mujoco.__version__:
+            version=self.file.attrs['mujoco_version']
+            self.world3d_render_upgrade=(allow_world3d_render_upgrade and
+                self.file.attrs.get('pipeline')=='world3d' and self.compact and
+                (version,mujoco.__version__)==('4.0.0','4.0.1'))
+            if version != mujoco.__version__ and not self.world3d_render_upgrade:
                 raise ValueError('精确回放要求与采集相同的 MuJoCo 版本')
             self.length = int(self.file.attrs['committed_frames'])
             self.archive=None
@@ -238,6 +242,15 @@ class EpisodeReader:
     def model(self):
         """从资产包中的 MJB 恢复原始模型；不需要原场景插件。"""
         return mujoco.MjModel.from_binary_path('model.mjb',assets={'model.mjb':self.model_bytes})
+
+    def world3d_render_model(self):
+        """从已经校验的归档恢复渲染模型。跨版本时用源场景和资产重新编译。"""
+        if not self.world3d_render_upgrade:
+            return self.model()
+        with zipfile.ZipFile(io.BytesIO(self.bundle_bytes)) as bundle:
+            assets={name.removeprefix('resources/'):bundle.read(name)
+                    for name in bundle.namelist() if name.startswith('resources/')}
+            return mujoco.MjModel.from_xml_string(bundle.read('scene.xml').decode('utf-8'),assets)
 
     def _dataset(self, path):
         if path not in self._datasets:

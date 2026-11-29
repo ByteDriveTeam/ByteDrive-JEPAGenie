@@ -151,6 +151,7 @@ storage:
 
 export:
   output: output/exports
+  world3d_rgb_backend: recorded  # recorded: 原档 RGB；blender: 离线重渲染原曝光
   episode_workers: 1  # 目录批量导出的独立回合进程数；可用 --workers 显式覆盖
   force_scale_n: 0.01
   finger_contact_scale_n: 0.03  # 3D 指腹力场每格的显示满量程，单位 N/格
@@ -187,6 +188,9 @@ export:
 world3d:
   output: output/3dworldsimulator  # 每次采集自动创建一个 run 目录
   robot_assets: output/3dws-menagerie/aloha  # 包含 aloha.xml、执行器 XML 和 LICENSE
+  rgb_backend: opengl  # opengl / blender；只选择 RGB 的渲染器
+  blender_dir: 'D:/APP/Blender'  # Blender 安装目录，也可使用项目相对路径
+  blender_gpu_backend: auto  # auto 由 Blender 选择，也可显式配置 opengl 或 vulkan
   tasks: [assembly, cloth, pusht, box, rope, marker]
   frame_hz: 50  # 动作、关节状态和指端力的记录频率，须整除 simulation.physics_hz
   success_hold_s: 0.20  # 成功判据连续满足该时长后结束回合

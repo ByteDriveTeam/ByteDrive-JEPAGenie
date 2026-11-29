@@ -37,6 +37,9 @@
 - `src/world3d/control.py` — 解算有界双臂动作并输出关节控制，读取两个内侧指腹的接触确认抓持。
 - `src/world3d/tasks.py` — 定义任务分阶段策略、失败恢复、分段偏好随机动作及物理成功条件。
 - `src/world3d/points.py` — 直接采样几何或反投影融合 RGB-D，裁剪并按体素取样后着色。
+- `src/world3d/blender.py` — 将 MuJoCo 可见几何和相机传入持久 Blender 后台进程。
+- `src/world3d/blender_replay.py` — 按归档状态生成 Blender RGB 并为已保存的深度点云取色。
+- `src/world3d/blender_worker.py` — 在 Blender 自带 Python 中构建 EEVEE 场景并输出 RGB。
 - `src/reconstruction/__init__.py` — 导出统一帧解析、派生数据及几何光流接口。
 - `src/reconstruction/resolver.py` — 按需加载状态/仿真资源，以载荷或一次量化结果补齐同格式回合。
 - `src/reconstruction/flow.py` — 按逐几何姿态计算前向光流，精确匹配后复用静态投影并逐帧检查可见性。

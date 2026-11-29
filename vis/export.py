@@ -60,8 +60,11 @@ def export_episode(path,output=None,indices=None,video=None,save_arrays=True,der
     数据参数以记录配置为基础，显示选项读取当前默认值；cfg 为显式覆盖。
     默认用几何光流替换实例显示，保留实例数值；显式 modalities 精确选择。
     """
-    with EpisodeReader(path) as reader:
+    blender_requested=(cfg or {}).get('export',{}).get('world3d_rgb_backend')=='blender'
+    with EpisodeReader(path,allow_world3d_render_upgrade=blender_requested) as reader:
         world3d=reader.file.attrs.get('pipeline')=='world3d'
+        if blender_requested and not world3d:
+            raise ValueError('Blender 重渲染只支持 3DWS 回合')
         explicit_fps='video_fps' in (cfg or {}).get('export',{})
         cfg = load_export_config(reader.cfg, cfg)
         if video_mode is not None:
@@ -140,13 +143,16 @@ def export_episode(path,output=None,indices=None,video=None,save_arrays=True,der
                     manifest['videos'][name]['source_arrays']=[World3DDisplay.point_position]
             writers[name].append_data(image)
 
-        with FrameResolver(reader,cfg,derived_paths=derived_paths) as resolver,ExitStack() as numeric_stack:
+        with FrameResolver(reader,cfg,derived_paths=derived_paths,
+                           world3d_blender=settings.get('world3d_rgb_backend')=='blender') as resolver,ExitStack() as numeric_stack:
             world_display=None
             world_tiles={}
             if world3d and needs_images:
                 names=resolver.world3d_modality_names(requested)
                 world_display=World3DDisplay(reader,names,cameras,settings['point_cloud_view_size'],depth_display,
-                                              finger_contact_scale_n=settings['finger_contact_scale_n'])
+                                              finger_contact_scale_n=settings['finger_contact_scale_n'],
+                                              sample_modality=(resolver.world3d_display_modality
+                                                               if resolver.world3d_blender else None))
                 if enabled_video and not (world_display.has_points or world_display.camera_paths or world_display.contact_chart):
                     raise ValueError('没有可显示的 3D 点云、相机或指端力模态')
             context=reader.archive_context(cfg)
@@ -233,6 +239,19 @@ def export_episode(path,output=None,indices=None,video=None,save_arrays=True,der
             finally:
                 for writer in writers.values():
                     writer.close()
+            attributes=resolver.blender_attributes
+            if attributes:
+                import mujoco
+                manifest['rgb_rendering']={'backend':'blender',**attributes,
+                                           'mujoco_version':mujoco.__version__}
+                if archive is not None:
+                    archive.set_attributes(rgb_backend='blender',render_mujoco_version=mujoco.__version__,
+                                           **attributes)
+            elif world3d:
+                manifest['rgb_rendering']={'backend':reader.file.attrs.get('rgb_backend','opengl')}
+                for key in ('blender_version','blender_gpu_backend','blender_gpu_device'):
+                    if key in reader.file.attrs:
+                        manifest['rgb_rendering'][key]=reader.file.attrs[key]
         manifest['completed'] = True
         if archive is not None:
             size=(root/'arrays.h5').stat().st_size

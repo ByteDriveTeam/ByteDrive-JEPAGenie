@@ -42,6 +42,26 @@ world3d:
 
 3D 回合的组合视频显示已采集的相机、彩色点云、四块内侧指腹的稠密接触力图和帧时间。使用 `--modalities robot/finger_contact_field --video-mode separate` 可单独导出 Fn、Fu、Fv，`export.finger_contact_scale_n` 为每格牛顿数的显示满量程。使用 `--modalities point_cloud` 可单独查看点云，`--video-mode both` 可另存各视图。独立点云视图默认是 512×512，由 `export.point_cloud_view_size` 设置。低频相机与深度点云沿用最近采样，并标明源帧号。
 
+3DWS 默认材质包含随网格变形的布料织纹，并使用现有 OpenGL 灯光。可通过以下配置在采集和离线导出中选用 Blender EEVEE。安装目录可以是绝对路径，也可以相对于项目根目录。实测使用 Blender 5.2.1 LTS。
+
+```yaml
+world3d:
+  blender_dir: 'D:/APP/Blender'
+  rgb_backend: blender
+  blender_gpu_backend: vulkan
+export:
+  world3d_rgb_backend: blender
+```
+
+```powershell
+.\.venv\Scripts\python.exe -B -m src.cli collect-3d --config blender.yaml
+.\.venv\Scripts\python.exe -B -m src.cli export <episode.h5> --config blender.yaml --output output/blender-export --array-format both
+```
+
+Blender 使用 MuJoCo 的同帧状态和相机标定生成 RGB。深度、有效掩码和分割由 MuJoCo 提供。离线导出沿用原曝光帧和统一紧凑编码，为深度融合点云在原采样坐标上重新取色，并可用 `--frames` 先导出几帧查看效果。对 4.0.0 记录使用 4.0.1 离线重渲染时，会按归档场景重新编译并检查状态布局、相机标定和点云采样位置。
+
+`world3d.blender_gpu_backend` 默认为 `auto`，也可在采集与离线重渲染时选用 `opengl` 或 `vulkan`。回合头和导出清单记录实际使用的 Blender 图形后端和设备。
+
 `world3d.initial_randomization` 按任务给出初始平移和偏航半幅，并配置道具配色和绳索起拱高度。`world3d.cloth` 控制布料尺寸、未展平褶皱、网格和求解精度，默认平展尺寸为 24×17 cm，通过 `size_m` 设置。叠布专家先尝试展开并沿桌面坐标摆正，再执行折叠。回合的 `randomization.initial_state` 保存实际采样值。`robot/cartesian_action` 保存逐帧双臂动作，`event.action_valid` 区分可执行动作与末帧记录。
 
 所有 3D 任务仅由关节驱动、碰撞和摩擦改变物体状态。两侧内指腹都对同一任务物体施加足够法向载荷时，`event.contact_grasps` 才记录持物。抓空或夹持丢失的专家阶段按时限重试。新回合以 `description.task.grasp_model=contact` 标识，历史回合仍保留其原始模型与轨迹。

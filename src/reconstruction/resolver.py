@@ -30,7 +30,7 @@ _WORLD3D_ALIASES={'rgb':('rgb',),'depth':('depth','depth_valid'),
 
 class FrameResolver:
     """请求参数不变则优先读原值；相机/力参数变化生成新派生结果。"""
-    def __init__(self,reader,cfg=None,derived_paths=None):
+    def __init__(self,reader,cfg=None,derived_paths=None,*,world3d_blender=False):
         self.reader=reader
         self.cfg=deepcopy(cfg or reader.cfg)
         from config import load_export_config
@@ -58,6 +58,8 @@ class FrameResolver:
         self._geometry_frames=OrderedDict()
         self._lazy=False
         self.world3d=reader.file.attrs.get('pipeline')=='world3d'
+        self.world3d_blender=self.world3d and world3d_blender
+        self._blender_replay=None
         self._world3d_names=None
 
     @staticmethod
@@ -97,7 +99,31 @@ class FrameResolver:
             value=self.reader.modality(index,path,lazy=lazy)
             if value is not None:
                 values[path]=value
-        return values,dict.fromkeys(values,'recorded'),frame['diagnostics']
+        sources=dict.fromkeys(values,'recorded')
+        if self.world3d_blender:
+            replacements=self._blender_replacements(frame,values.keys())
+            values.update(replacements)
+            sources.update(dict.fromkeys(replacements,'blender'))
+        return values,sources,frame['diagnostics']
+
+    def _blender_replacements(self,frame,paths):
+        if not any(path.endswith('/rgb') or path=='point_cloud/color' for path in paths):
+            return {}
+        if self._blender_replay is None:
+            from src.world3d.blender_replay import BlenderReplay
+            self._blender_replay=BlenderReplay(self.reader,self.cfg['world3d'])
+        return self._blender_replay.replace(frame,paths)
+
+    def world3d_display_modality(self,index,path):
+        """查找预览持帧的数组，抽帧时仍使用当前选定的 RGB 来源。"""
+        value=self.reader.modality(index,path)
+        if value is not None and self.world3d_blender and (path.endswith('/rgb') or path=='point_cloud/color'):
+            return self._blender_replacements(self.reader.frame(index,lazy=True),(path,)).get(path,value)
+        return value
+
+    @property
+    def blender_attributes(self):
+        return self._blender_replay.worker.attributes if self._blender_replay is not None else {}
 
     def _ensure_runtime(self):
         """只有缺失模态或显式访问仿真资源时才创建模型、网格与工作区。"""
@@ -307,6 +333,8 @@ class FrameResolver:
         return patch
 
     def close(self):
+        if self._blender_replay is not None:
+            self._blender_replay.close()
         if self._cameras is not None:
             self._cameras.close()
         self.cache.close()
