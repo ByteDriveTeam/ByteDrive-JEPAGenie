@@ -244,7 +244,8 @@ world3d:
   light_fill: 0.44  # 环境补光强度
   finger_force_resolution: [12, 32]  # [H, W]。每臂两块内侧指腹，通道 Fn / Fu / Fv
   cloth:
-    mesh_size: [17, 13]  # 沿布面 X/Y 的顶点数
+    size_m: [0.24, 0.17]  # 平展时沿布面 X/Y 的完整边长
+    mesh_size: [19, 15]  # 沿布面 X/Y 的顶点数，默认网格间距约 1.2–1.3 cm
     solver_iterations: 180
     wrinkle_height_m: [0.008, 0.013]  # 褶皱波幅，保留平面静止边长
     jaw_open_m: 0.015  # 容许两指先跨过褶皱，再闭合捏起

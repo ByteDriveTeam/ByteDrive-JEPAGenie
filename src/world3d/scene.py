@@ -164,8 +164,10 @@ def _add_objects(task,world,rng,settings,cloth=None,*,box_hinge_friction_nm=None
         entities=['t_object']
     elif task == 'cloth':
         nx,ny=cloth['mesh_size']
-        rows=np.linspace(-0.074,0.074,ny)
-        x,y=np.meshgrid(np.linspace(-0.103,0.103,nx),rows)
+        width,depth=cloth['size_m']
+        half_x,half_y=width/2,depth/2
+        rows=np.linspace(-half_y,half_y,ny)
+        x,y=np.meshgrid(np.linspace(-half_x,half_x,nx),rows)
         amplitude=float(rng.uniform(*cloth['wrinkle_height_m']))
         phase=float(rng.uniform(0,2*np.pi))
         dz=amplitude*(1+np.sin(np.linspace(0,3.6*np.pi,ny)+phase))
@@ -187,17 +189,18 @@ def _add_objects(task,world,rng,settings,cloth=None,*,box_hinge_friction_nm=None
                 index=row*nx+column
                 triangles.extend(((index,index+1,index+nx),(index+1,index+nx+1,index+nx)))
         _flex(world,'cloth',points,triangles,accent,2,0.0015)
-        edge=np.array([[-0.103,0.074],[0.103,0.074]])
-        polygon=np.array([[-0.103,-0.074],[0.103,-0.074],[0.103,0],[-0.103,0]])
+        edge=np.array([[-half_x,half_y],[half_x,half_y]])
+        polygon=np.array([[-half_x,-half_y],[half_x,-half_y],[half_x,0],[-half_x,0]])
+        unfolded=np.concatenate((polygon[:2],edge[::-1]))
         data.update(corners=[ny*nx-nx,ny*nx-1],fixed_corners=[0,nx-1],
+                    cloth_size_m=[width,depth],
                     original_edge=(edge+offset).tolist(),
-                    folded_edge=((edge-[0,0.144])+offset).tolist(),
+                    folded_edge=(edge+offset-[0,depth-.004]).tolist(),
                     fold_polygon=(polygon+offset).tolist(),
-                    unfold_polygon=(np.array([[-.103,-.074],[.103,-.074],[.103,.074],[-.103,.074]])+offset).tolist(),
+                    unfold_polygon=(unfolded+offset).tolist(),
                     cloth_initial_displacement=displacement.tolist(),
-                    fold_edge_y=float(-0.074+offset[1]),triangles=triangles,
-                    fold_target=[[-0.103+offset[0],-0.074+offset[1]],
-                                 [0.103+offset[0],offset[1]]])
+                    fold_edge_y=float(-half_y+offset[1]),triangles=triangles,
+                    fold_target=(polygon[[0,2]]+offset).tolist())
         entities=[f'cloth_{index}' for index in (0,nx-1,ny*nx-nx,ny*nx-1)]
     else:
         angle=np.linspace(-0.9,4.55,25)

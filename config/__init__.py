@@ -97,6 +97,9 @@ def load_export_config(recorded, overrides=None):
         result['world3d'].setdefault('point_cloud',legacy_cloud)
         for key,value in current['world3d'].items():
             result['world3d'].setdefault(key,deepcopy(value))
+        if 'cloth' not in recorded['world3d']:
+            # 历史布料尺寸由内嵌场景决定。
+            result['world3d']['cloth'].pop('size_m',None)
     result['export'] = current['export']
     result['scene'].setdefault('hide_target',target_is_hidden(recorded))
     # 历史采集使用物理预测；新增默认反馈不应改写其策略身份。

@@ -296,8 +296,9 @@ class TaskPolicy:
         if fault=='missed_edge':
             stages.append(Phase('induce_failure',(grab[0],_command(points[1]+[0,0.045,0.020],True,pitch=.30)),0.30))
         stages.append(Phase('grasp_edge',grab,0.30))
-        dx=inset*.206/(nx-1)
-        dy=(rows[-1]-rows[row])*.148/(ny-1)
+        width,depth=self.spec['cloth_size_m']
+        dx=inset*width/(nx-1)
+        dy=(rows[-1]-rows[row])*depth/(ny-1)
         lifted=points.copy()
         lifted[:,:2]=self.spec['original_edge']
         lifted+=np.array([[dx,-dy,0],[-dx,-dy,0]])

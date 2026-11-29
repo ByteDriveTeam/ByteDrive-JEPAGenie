@@ -131,14 +131,23 @@ def test_initial_randomization_repeats_by_seed_and_sets_soft_shape_and_color():
             points=np.fromstring(world.find('flexcomp').get('point'),sep=' ').reshape(-1,3)
             if task=='cloth':
                 nx,ny=cfg['cloth']['mesh_size']
+                width,depth=cfg['cloth']['size_m']
+                assert task_data['cloth_size_m']==[width,depth]
                 assert len(points)==nx*ny and np.ptp(points[:,2])==0
                 displaced=(points+task_data['cloth_initial_displacement']).reshape(ny,nx,3)
                 assert np.ptp(displaced[:,:,2])==pytest.approx(initial['cloth_wrinkle_height_m'])
-                np.testing.assert_allclose(np.linalg.norm(np.diff(displaced,axis=0),axis=2),.148/(ny-1),rtol=1e-5)
+                np.testing.assert_allclose(np.linalg.norm(np.diff(displaced,axis=0),axis=2),depth/(ny-1),rtol=1e-5)
                 edge=np.asarray(task_data['fold_polygon'])[1]-np.asarray(task_data['fold_polygon'])[0]
-                assert edge[1]==0
+                np.testing.assert_allclose(edge,[width,0])
+                np.testing.assert_allclose(np.ptp(task_data['fold_polygon'],axis=0),[width,depth/2])
+                np.testing.assert_allclose(np.ptp(task_data['unfold_polygon'],axis=0),[width,depth])
             else:
                 assert np.ptp(points[:,2])==pytest.approx(initial['rope_arch_m'])
+
+
+def test_cloth_size_accounts_for_initial_jitter_in_the_workspace():
+    with pytest.raises(ValueError,match=r'world3d\.cloth\.size_m'):
+        load_config(overrides={'world3d':{'cloth':{'size_m':[.50,.17]}}})
 
 
 def test_finger_contact_sensor_measures_solved_world_force():
@@ -328,8 +337,11 @@ def test_world3d_shared_bounds_accept_task_overrides_and_preserve_legacy_recordi
         task.update(lower=[-.5,-.3,-.1],upper=[.45,.30,.3])
     for camera in world['cameras'].values():
         camera['modalities']=[]
+    world.pop('cloth')
+    world['limits']['cloth'].update(lower=[-.15,-.16,-.03],upper=[.15,.16,.28])
     recorded=load_export_config(cfg)['world3d']
     assert recorded['point_cloud']['mode']=='geometry'
+    assert 'size_m' not in recorded['cloth']
     assert world3d_workspace(recorded,'box')==[[-.5,-.3,-.1],[.45,.3,.3]]
     override=tmp_path/'no-cloud.yaml'
     override.write_text('world3d:\n  point_cloud: {mode: off}\n',encoding='utf-8')

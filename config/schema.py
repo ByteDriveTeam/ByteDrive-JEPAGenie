@@ -340,6 +340,23 @@ def _validate_world3d(settings,positive):
             raise ValueError('world3d.finger_force_resolution 必须是两个不小于 2 的整数')
     if 'cloth' in settings:
         cloth=settings['cloth']
+        if 'size_m' in cloth:
+            sides=cloth['size_m']
+            if not isinstance(sides,list) or len(sides)!=2:
+                raise ValueError('world3d.cloth.size_m 必须是两条边长')
+            for side in sides:
+                positive(side,'world3d.cloth.size_m')
+            if 'cloth' in settings['tasks'] and 'initial_randomization' in settings:
+                lower,upper=world3d_workspace(settings,'cloth')
+                jitter=settings['initial_randomization']['tasks']['cloth']
+                max_yaw=math.radians(jitter['yaw_deg'])
+                # 最大投影出现在允许的偏航边界或矩形对角线与该轴对齐时。
+                for i,side in enumerate(sides):
+                    other=sides[1-i]
+                    angle=min(max_yaw,math.atan2(other,side))
+                    extent=(side*math.cos(angle)+other*math.sin(angle))/2+jitter['xy_m'][i]
+                    if extent>min(-lower[i],upper[i])-settings['workspace_margin_m']:
+                        raise ValueError('world3d.cloth.size_m 与初态扰动合计超出叠布工作区')
         size=cloth['mesh_size']
         if not isinstance(size,list) or len(size)!=2 or any(type(n) is not int or n<5 or n%2==0 for n in size):
             raise ValueError('world3d.cloth.mesh_size 必须是两个不小于 5 的奇数')
