@@ -62,6 +62,14 @@ Blender 使用 MuJoCo 的同帧状态和相机标定生成 RGB。深度、有效
 
 `world3d.blender_gpu_backend` 默认为 `auto`，也可在采集与离线重渲染时选用 `opengl` 或 `vulkan`。回合头和导出清单记录实际使用的 Blender 图形后端和设备。
 
+在 `world3d.quotas` 中设置 `expert_seconds` 和 `expert_mixed_seconds`，也可在 `world3d.limits.<任务>.quotas` 中覆盖。每组同时达到回合数和累计仿真时长两个下限后停止。单项设为零时仅检查另一项，两项都为零时跳过该组。时长累计合格回合的首尾帧时间差，最后一条完整保留。混合专家回合须记录故障并恢复成功。启用时长配额的组在连续 `1 + retries` 次尝试均未推进配额时停止，剩余配额写到 `summary.json`。
+
+`config/world3d-cloth-4h.yaml` 使用五路 Blender Vulkan，只采叠布，纯专家和混合专家各至少两小时。
+
+```powershell
+.\.venv\Scripts\python.exe -B -m src.cli collect-3d --config config/world3d-cloth-4h.yaml
+```
+
 `world3d.initial_randomization` 按任务给出初始平移和偏航半幅，并配置道具配色和绳索起拱高度。`world3d.cloth` 控制布料尺寸、未展平褶皱、网格和求解精度，默认平展尺寸为 24×17 cm，通过 `size_m` 设置。叠布专家先尝试展开并沿桌面坐标摆正，再执行折叠。回合的 `randomization.initial_state` 保存实际采样值。`robot/cartesian_action` 保存逐帧双臂动作，`event.action_valid` 区分可执行动作与末帧记录。
 
 所有 3D 任务仅由关节驱动、碰撞和摩擦改变物体状态。两侧内指腹都对同一任务物体施加足够法向载荷时，`event.contact_grasps` 才记录持物。抓空或夹持丢失的专家阶段按时限重试。新回合以 `description.task.grasp_model=contact` 标识，历史回合仍保留其原始模型与轨迹。

@@ -289,13 +289,20 @@ def _validate_world3d(settings,positive):
     if type(margin) not in (int,float) or not 0<=margin<=1:
         raise ValueError('world3d.camera_workspace_margin 必须在 [0,1]')
     quota_keys={'expert','expert_mixed','random','retries','failure_limit'}
+    seconds_keys={'expert_seconds','expert_mixed_seconds'}
 
     def quotas(values,path):
-        if not isinstance(values,dict) or set(values)-quota_keys or any(type(value) is not int or value<0 for value in values.values()):
-            raise ValueError(f'{path} 必须为已知组别和非负整数')
+        if not isinstance(values,dict) or set(values)-(quota_keys|seconds_keys):
+            raise ValueError(f'{path} 包含未知配额字段')
+        for key,value in values.items():
+            if key in seconds_keys:
+                if type(value) not in (int,float) or not math.isfinite(value) or value<0:
+                    raise ValueError(f'{path}.{key} 必须为有限非负秒数')
+            elif type(value) is not int or value<0:
+                raise ValueError(f'{path}.{key} 必须为非负整数')
 
     quotas(settings['quotas'],'world3d.quotas')
-    if set(settings['quotas'])!=quota_keys:
+    if quota_keys-set(settings['quotas']):
         raise ValueError('world3d.quotas 缺少字段')
 
     def vector(value,path):

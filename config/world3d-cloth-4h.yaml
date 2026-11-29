@@ -1,0 +1,21 @@
+# 叠布纯专家与混合专家各 2 小时仿真数据，记录五路 RGB、点云和指腹接触力。
+world3d:
+  output: datasets_output/world3d-cloth-4h
+  tasks: [cloth]
+  rgb_backend: blender
+  blender_dir: 'D:/APP/Blender'
+  blender_gpu_backend: vulkan
+  point_cloud: {mode: depth}  # 临时深度用于点云反投影
+  cameras:
+    overhead: {modalities: [rgb]}
+    front_left: {modalities: [rgb]}
+    front_right: {modalities: [rgb]}
+    wrist_left: {modalities: [rgb]}
+    wrist_right: {modalities: [rgb]}
+  quotas:
+    expert: 1
+    expert_seconds: 7200
+    expert_mixed: 1
+    expert_mixed_seconds: 7200
+    random: 0
+    failure_limit: 0

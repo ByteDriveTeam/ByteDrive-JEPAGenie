@@ -97,6 +97,8 @@ def load_export_config(recorded, overrides=None):
         result['world3d'].setdefault('point_cloud',legacy_cloud)
         for key,value in current['world3d'].items():
             result['world3d'].setdefault(key,deepcopy(value))
+        for key in ('expert_seconds','expert_mixed_seconds'):
+            result['world3d']['quotas'].setdefault(key,0.0)
         # 运行 Blender 的机器可以与采集机不同。
         result['world3d']['blender_dir']=current['world3d']['blender_dir']
         result['world3d']['blender_gpu_backend']=current['world3d']['blender_gpu_backend']

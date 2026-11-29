@@ -593,6 +593,54 @@ def test_quota_caps_failures_keeps_random_and_counts_published_frames(tmp_path,m
     assert publications==['failure','expert','expert_mixed','random']
 
 
+def test_duration_quota_and_episode_quota_both_hold_for_each_expert_group(tmp_path,monkeypatch):
+    cfg=load_config(overrides={'world3d':{
+        'quotas':{'expert':2,'expert_mixed':1,'expert_seconds':.10,'expert_mixed_seconds':.08,
+                  'random':0,'retries':1,'failure_limit':0},
+        'limits':{'cloth':{'quotas':{'expert_mixed_seconds':.12}}}}})
+    planned={'expert':iter([(True,7),(True,2)]),
+             'expert_mixed':iter([(True,4),(False,51),(True,4)])}
+    saved=[]
+
+    class Writer:
+        def finish(self,status,result):
+            saved.append(result['group'])
+
+    def attempt(cfg,task,group,seed,path,capacity):
+        accepted,frames=next(planned[group])
+        result={'group':group,'status':'success' if accepted else 'missing_failure',
+                'simulated_frames':frames,'frames':frames,'quota_eligible':accepted}
+        return (Writer(),result) if accepted else (None,{**result,'discarded':True})
+
+    monkeypatch.setattr(collector,'_attempt',attempt)
+    result=collector._collect_task(cfg,'cloth',tmp_path)
+    assert result['unmet']=={}
+    assert saved==['expert','expert','expert_mixed','expert_mixed']
+    expert,mixed=(result['groups'][name] for name in ('expert','expert_mixed'))
+    assert expert['target']==2 and expert['recorded_sim_seconds']==.14
+    assert mixed['target']==1 and mixed['recorded_sim_seconds']==.12
+    assert mixed['target_seconds']==.12 and mixed['attempts']==3
+
+
+def test_seconds_only_quota_reports_unmet_after_attempts_with_no_time_progress(tmp_path,monkeypatch):
+    cfg=load_config(overrides={'world3d':{'quotas':{
+        'expert':0,'expert_seconds':.02,'expert_mixed':0,'random':0,'retries':1}}})
+
+    class Writer:
+        def finish(self,status,result):
+            pass
+
+    def attempt(cfg,task,group,seed,path,capacity):
+        assert group=='expert'
+        return Writer(),{'group':group,'status':'success','simulated_frames':1,'frames':1,
+                         'quota_eligible':True}
+
+    monkeypatch.setattr(collector,'_attempt',attempt)
+    result=collector._collect_task(cfg,'cloth',tmp_path)
+    assert result['unmet']=={'expert_seconds':.02}
+    assert result['groups']['expert']['attempts']==2
+
+
 def test_random_preferences_hold_for_twenty_frames_and_preserve_direction():
     settings=load_config()['world3d']
     lower,upper=np.asarray(world3d_workspace(settings,'pusht'))

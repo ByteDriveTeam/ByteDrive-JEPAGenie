@@ -10,6 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from datetime import datetime,timezone
 from functools import partial
+from itertools import count
 import json
 import time
 from uuid import uuid4
@@ -270,6 +271,8 @@ def _collect_task_episodes(cfg,task,root,progress,executor,attempt):
     simulated_frames=0
     failure_saved=0
     pending=None
+    unmet_seconds={}
+    hz=settings['frame_hz']
 
     def account(result):
         bucket=counters[result['group']]
@@ -288,9 +291,16 @@ def _collect_task_episodes(cfg,task,root,progress,executor,attempt):
 
     for group_id,group in enumerate(GROUPS):
         bucket=counters[group]
+        seconds_key=group+'_seconds'
+        target_seconds=targets.get(seconds_key,0)
+        by_duration=target_seconds>0
+        recorded_intervals=0
+        consecutive_failures=0
         budget=targets[group]*(1+targets['retries'])
-        for index in range(budget):
-            if bucket['counted']>=targets[group]:
+        for index in count() if by_duration else range(budget):
+            if bucket['counted']>=targets[group] and recorded_intervals/hz>=target_seconds:
+                break
+            if by_duration and consecutive_failures>targets['retries']:
                 break
             seed_sequence=np.random.SeedSequence([cfg['simulation']['seed'],list(settings['limits']).index(task),group_id,index])
             seed=int(seed_sequence.generate_state(1)[0])
@@ -299,9 +309,10 @@ def _collect_task_episodes(cfg,task,root,progress,executor,attempt):
             bucket['attempts']+=1
             simulated_frames+=result['simulated_frames']
             flush()
+            counted=writer is not None and (group=='random' or result['quota_eligible'])
             if writer is not None:
                 failure_saved+=result['group']==FAILURE
-                if group=='random' or result['quota_eligible']:
+                if counted:
                     bucket['counted']+=1
                 if executor is None:
                     writer.finish(result['status'],result)
@@ -311,12 +322,26 @@ def _collect_task_episodes(cfg,task,root,progress,executor,attempt):
             else:
                 bucket['discarded']+=bool(result.get('discarded'))
                 bucket['invalid']+=result['status'] in ('invalid_workspace','invalid_physics')
+            if by_duration:
+                intervals=result['frames']-1 if counted else 0
+                recorded_intervals+=intervals
+                quota_advanced=intervals>0 or (counted and bucket['counted']<=targets[group])
+                consecutive_failures=0 if quota_advanced else consecutive_failures+1
             if progress:
-                progress(f"{task}/{group} attempt={index+1}/{budget} status={result['status']} quota={bucket['counted']}/{targets[group]}")
+                attempts=str(index+1) if by_duration else f'{index+1}/{budget}'
+                quota=f'quota={bucket["counted"]}/{targets[group]}'
+                if by_duration:
+                    quota+=f' sim_seconds={recorded_intervals/hz:.2f}/{target_seconds:.2f}'
+                progress(f"{task}/{group} attempt={attempts} status={result['status']} {quota}")
+        if by_duration:
+            recorded_seconds=recorded_intervals/hz
+            bucket.update(target_seconds=target_seconds,recorded_sim_seconds=recorded_seconds)
+            if recorded_seconds<target_seconds:
+                unmet_seconds[seconds_key]=target_seconds-recorded_seconds
     flush()
     counters[FAILURE]['counted']=failure_saved
     unmet={group:targets[group]-counters[group]['counted'] for group in GROUPS if counters[group]['counted']<targets[group]}
-    return {'groups':counters,'unmet':unmet,'total_frames':sum(bucket['frames'] for bucket in counters.values()),
+    return {'groups':counters,'unmet':unmet|unmet_seconds,'total_frames':sum(bucket['frames'] for bucket in counters.values()),
             'simulated_frames':simulated_frames}
 
 

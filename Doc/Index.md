@@ -9,6 +9,7 @@
 - `requirements-dev.txt` — 声明开发测试依赖。
 - `requirements-lock.txt` — 固定验收环境中的精确依赖版本。
 - `config/default.yaml` — 集中维护仿真、场景、传感、存储、导出及模型训练默认值。
+- `config/world3d-cloth-4h.yaml` — 使用 Blender Vulkan 采集叠布纯专家与混合专家各两小时。
 - `config/schema.py` — 校验统一配置及跨字段约束，解析双臂任务的共享和局部工作区。
 - `config/__init__.py` — 提供统一加载、递归覆盖、历史回合配置兼容及项目路径解析。
 - `src/__init__.py` — 声明采集、世界模型与训练核心包职责。

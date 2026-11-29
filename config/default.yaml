@@ -281,8 +281,15 @@ world3d:
     lower: [-0.29, -0.27, -0.03]
     upper: [ 0.29,  0.27,  0.28]
 
-  # 三组回合目标数、每个目标的额外尝试次数、两种专家共用的失败留存上限。
-  quotas: {expert: 1, expert_mixed: 1, random: 1, retries: 4, failure_limit: 3}
+  # 专家组各自达到回合数和累计仿真秒数两个下限后停止。0 表示对应项不设下限。
+  quotas:
+    expert: 1
+    expert_mixed: 1
+    random: 1
+    expert_seconds: 0.0
+    expert_mixed_seconds: 0.0
+    retries: 4  # 时长配额启用时，每次成功后重新获得这组重试次数
+    failure_limit: 3  # 两种专家共用的失败留存上限
   # duration_s 是回合上限。可用 quotas 覆盖组别配额，也可用 lower/upper 覆盖共享边界。
   limits:
     assembly: {duration_s: 45.0, quotas: {}}
