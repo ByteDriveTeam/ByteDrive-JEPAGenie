@@ -9,7 +9,7 @@
 - `requirements-dev.txt` — 声明开发测试依赖。
 - `requirements-lock.txt` — 固定验收环境中的精确依赖版本。
 - `config/default.yaml` — 集中维护仿真、场景、传感、存储、导出及模型训练默认值。
-- `config/world3d-cloth-4h.yaml` — 使用 Blender Vulkan 采集叠布纯专家与混合专家各两小时。
+- `config/world3d-cloth-4h.yaml` — 使用默认 Godot 采集叠布纯专家与混合专家各两小时。
 - `config/schema.py` — 校验统一配置及跨字段约束，解析双臂任务的共享和局部工作区。
 - `config/__init__.py` — 安全加载 YAML（优先 LibYAML），提供递归覆盖、历史回合配置兼容及项目路径解析。
 - `src/__init__.py` — 声明采集、世界模型与训练核心包职责。
@@ -38,9 +38,18 @@
 - `src/world3d/control.py` — 解算有界双臂动作并输出关节控制，读取两个内侧指腹的接触确认抓持。
 - `src/world3d/tasks.py` — 定义任务分阶段策略、失败恢复、分段偏好随机动作及物理成功条件。
 - `src/world3d/points.py` — 直接采样几何或反投影融合 RGB-D，裁剪并按体素取样后着色。
-- `src/world3d/blender.py` — 将 MuJoCo 可见几何和相机传入持久 Blender 后台进程。
-- `src/world3d/blender_replay.py` — 按归档状态生成 Blender RGB 并为已保存的深度点云取色。
+- `src/world3d/blender.py` — 保留 Blender 可执行文件解析及持久 EEVEE 工作进程接口。
+- `src/world3d/blender_replay.py` — 保留 Blender 重放类名，由统一 RGB 重放器恢复状态并取色。
 - `src/world3d/blender_worker.py` — 在 Blender 自带 Python 中构建 EEVEE 场景并输出 RGB。
+- `src/world3d/rendering.py` — 为三个 RGB 后端共享可见几何、柔体表面、相机及 MuJoCo 裁剪掩码。
+- `src/world3d/rgb_worker.py` — 统一外部渲染进程的请求、超时、错误传播及资源回收。
+- `src/world3d/godot.py` — 转换 Godot 硬边法线，惰性启动常驻进程并读回可写 RGB。
+- `src/world3d/godot_worker.gd` — 在 Godot 中复用场景和多相机，更新刚体、绳索与布料几何。
+- `src/world3d/godot_cloth.gdshader` — 以 GPU 纹理更新布料位置、法线与 UV，并绘制织纹和边缘反射。
+- `src/world3d/replay.py` — 为重建和导出统一恢复状态、按原曝光渲染并重着色深度点云。
+- `scripts/verify_godot.py` — 使用真实六任务五相机检查采集、跨后端重建、数值及视频导出。
+- `tests/test_godot.py` — 验证默认值、历史兼容、法线、进程失败回收及三个后端的重建/导出契约。
+- `Doc/渲染管线.md` — 说明三条入口的后端选择、动态几何、Godot 设置与兼容性。
 - `src/reconstruction/__init__.py` — 导出统一帧解析、派生数据及几何光流接口。
 - `src/reconstruction/resolver.py` — 按需加载状态/仿真资源，以载荷或一次量化结果补齐同格式回合。
 - `src/reconstruction/flow.py` — 按逐几何姿态计算前向光流，精确匹配后复用静态投影并逐帧检查可见性。

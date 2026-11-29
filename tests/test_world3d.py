@@ -575,7 +575,7 @@ def test_quota_caps_failures_keeps_random_and_counts_published_frames(tmp_path,m
         def finish(self,status,result):
             publications.append(result['group'])
 
-    def attempt(cfg,task,group,seed,path,capacity):
+    def attempt(cfg,task,group,seed,path,capacity,*,rgb_worker=None):
         success=next(outcomes)
         result={'status':'success' if success else 'timeout','simulated_frames':5,
                 'frames':5,'quota_eligible':success}
@@ -606,7 +606,7 @@ def test_duration_quota_and_episode_quota_both_hold_for_each_expert_group(tmp_pa
         def finish(self,status,result):
             saved.append(result['group'])
 
-    def attempt(cfg,task,group,seed,path,capacity):
+    def attempt(cfg,task,group,seed,path,capacity,*,rgb_worker=None):
         accepted,frames=next(planned[group])
         result={'group':group,'status':'success' if accepted else 'missing_failure',
                 'simulated_frames':frames,'frames':frames,'quota_eligible':accepted}
@@ -630,7 +630,7 @@ def test_seconds_only_quota_reports_unmet_after_attempts_with_no_time_progress(t
         def finish(self,status,result):
             pass
 
-    def attempt(cfg,task,group,seed,path,capacity):
+    def attempt(cfg,task,group,seed,path,capacity,*,rgb_worker=None):
         assert group=='expert'
         return Writer(),{'group':group,'status':'success','simulated_frames':1,'frames':1,
                          'quota_eligible':True}
@@ -699,7 +699,7 @@ def test_real_episode_multicamera_and_numeric_copy(tmp_path,point_mode):
     cameras['overhead'].update(width=64,height=48,every=2,modalities=['depth'])
     cameras['wrist_left'].update(width=56,height=40,near=.023,far=.38,every=3,modalities=['rgb'])
     cameras['wrist_right'].update(width=56,height=40)
-    cfg=load_config(overrides={'world3d':{'output':str(tmp_path),'tasks':['cloth'],
+    cfg=load_config(overrides={'world3d':{'output':str(tmp_path),'tasks':['cloth'],'rgb_backend':'opengl',
         'max_points':512,'point_spacing_m':.012,'limits':{'cloth':{'duration_s':.08}},
         'point_cloud':{'mode':point_mode,'depth_every':3,'cameras':['overhead','wrist_left','wrist_right']},
         'quotas':{'expert':0,'expert_mixed':0,'random':1,'failure_limit':0},'cameras':cameras}})

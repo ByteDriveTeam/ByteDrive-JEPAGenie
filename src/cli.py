@@ -37,6 +37,7 @@ def main(argv=None):
     world_parser.add_argument('--seed',type=int)
     world_parser.add_argument('--workers',type=int,help='并行任务数，覆盖 storage.episode_workers')
     world_parser.add_argument('--tasks',help='逗号分隔的任务名')
+    world_parser.add_argument('--rgb-backend',choices=['godot','opengl','blender'],help='3D RGB 渲染后端')
     for command in ('stats', 'train'):
         child = sub.add_parser(command)
         child.add_argument('--config')
@@ -65,6 +66,8 @@ def main(argv=None):
         if command != 'inspect':
             child.add_argument('--output')
             child.add_argument('--frames',help='逗号分隔的输出帧号')
+            child.add_argument('--rgb-backend',choices=['recorded','godot','opengl','blender'],
+                               help='3D RGB 来源；默认 recorded，其他值按原曝光重渲染')
         if command == 'reconstruct':
             child.add_argument('--config',help='覆盖相机、力图或 scene.hide_target 数据生成参数')
             child.add_argument('--modalities',help='旧回合可选相机和力模态；3D 回合另可选 point_cloud、robot 或具体数组路径')
@@ -110,6 +113,8 @@ def main(argv=None):
         from src.world3d import collect_world3d
         overrides={}
         world={}
+        if args.rgb_backend is not None:
+            world['rgb_backend']=args.rgb_backend
         if args.tasks is not None:
             world['tasks']=args.tasks.split(',')
         if args.output is not None:
@@ -162,11 +167,12 @@ def main(argv=None):
             from data import EpisodeReader
             import yaml
             from config import merge_config,load_export_config
-            with EpisodeReader(project_path(args.episode)) as reader:
+            with EpisodeReader(project_path(args.episode),allow_world3d_render_upgrade=True) as reader:
                 cfg=load_export_config(reader.cfg)
             cfg=merge_config(cfg,yaml.safe_load(project_path(args.config).read_text(encoding='utf-8')))
         print(reconstruct(project_path(args.episode),project_path(args.output) if args.output else None,cfg,
-                          args.modalities.split(',') if args.modalities else None,_indices(args.frames)))
+                          args.modalities.split(',') if args.modalities else None,_indices(args.frames),
+                          rgb_backend=args.rgb_backend))
     else:
         from vis import export_episode, export_dataset
         cfg = None
@@ -176,6 +182,9 @@ def main(argv=None):
             if not isinstance(cfg, dict):
                 parser.error('--config 必须包含 YAML 配置映射')
         source = project_path(args.episode)
+        if args.rgb_backend is not None:
+            cfg=cfg or {}
+            cfg.setdefault('export',{})['world3d_rgb_backend']=args.rgb_backend
         options = dict(indices=_indices(args.frames), video=False if args.no_video else None,
                        save_arrays=not args.preview_only, cfg=cfg, video_mode=args.video_mode,
                        modalities=args.modalities.split(',') if args.modalities else None, instance_view=args.instance_view,

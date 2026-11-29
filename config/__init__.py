@@ -94,6 +94,8 @@ def load_export_config(recorded, overrides=None):
     result = deepcopy(recorded)
     current = load_config()
     if 'world3d' in result:
+        # 缺少后端字段的历史回合使用 MuJoCo，不能被新的 Godot 默认值改写。
+        result['world3d'].setdefault('rgb_backend','opengl')
         # 旧式回合没有点云模式字段，当时采集的是几何点云。
         legacy_cloud={**current['world3d']['point_cloud'],'mode':'geometry'}
         result['world3d'].setdefault('point_cloud',legacy_cloud)
@@ -101,9 +103,10 @@ def load_export_config(recorded, overrides=None):
             result['world3d'].setdefault(key,deepcopy(value))
         for key in ('expert_seconds','expert_mixed_seconds'):
             result['world3d']['quotas'].setdefault(key,0.0)
-        # 运行 Blender 的机器可以与采集机不同。
+        # 外部渲染运行机可以与采集机不同；质量配置保留记录或显式覆盖。
         result['world3d']['blender_dir']=current['world3d']['blender_dir']
         result['world3d']['blender_gpu_backend']=current['world3d']['blender_gpu_backend']
+        result['world3d']['godot_executable']=current['world3d']['godot_executable']
         if 'cloth' not in recorded['world3d']:
             # 历史布料尺寸由内嵌场景决定。
             result['world3d']['cloth'].pop('size_m',None)

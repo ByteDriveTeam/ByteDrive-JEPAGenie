@@ -150,8 +150,8 @@ def validate_config(cfg: dict, *, include_learning=True) -> None:
     if cfg['force']['method'] != 'penetration_weighted_net_force_v1':
         raise ValueError('force.method: 不支持的估计模型')
     export = cfg['export']
-    if export.get('world3d_rgb_backend','recorded') not in ('recorded','blender'):
-        raise ValueError('export.world3d_rgb_backend 必须为 recorded 或 blender')
+    if export.get('world3d_rgb_backend','recorded') not in ('recorded','opengl','blender','godot'):
+        raise ValueError('export.world3d_rgb_backend 必须为 recorded、godot、opengl 或 blender')
     interval(export['depth_range_m'], 'export.depth_range_m')
     if export['depth_range_m'][0] == export['depth_range_m'][1]:
         raise ValueError('export.depth_range_m: 上界必须大于下界')
@@ -219,8 +219,37 @@ def world3d_workspace(settings,task):
 
 
 def _validate_world3d(settings,positive):
-    if settings.get('rgb_backend','opengl') not in ('opengl','blender'):
-        raise ValueError('world3d.rgb_backend 必须为 opengl 或 blender')
+    if settings.get('rgb_backend','opengl') not in ('opengl','blender','godot'):
+        raise ValueError('world3d.rgb_backend 必须为 godot、opengl 或 blender')
+    if 'godot_executable' in settings and (not isinstance(settings['godot_executable'],str) or not settings['godot_executable'].strip()):
+        raise ValueError('world3d.godot_executable 必须为 Godot 可执行文件路径')
+    if 'godot' in settings:
+        godot=settings['godot']
+        method=godot['rendering_method']
+        driver=godot['rendering_driver']
+        if method not in ('forward_plus','mobile','gl_compatibility'):
+            raise ValueError('world3d.godot.rendering_method 必须为 forward_plus、mobile 或 gl_compatibility')
+        if driver not in ('vulkan','d3d12','opengl3') or (method=='gl_compatibility')!=(driver=='opengl3'):
+            raise ValueError('world3d.godot.rendering_driver 必须与 rendering_method 匹配')
+        if type(godot['taa']) is not bool or (method=='gl_compatibility' and godot['taa']):
+            raise ValueError('world3d.godot.taa 必须为布尔值，且 gl_compatibility 须关闭 TAA')
+        if type(godot['msaa_samples']) is not int or godot['msaa_samples'] not in (0,2,4,8):
+            raise ValueError('world3d.godot.msaa_samples 必须为 0、2、4 或 8')
+        for key in ('taa_settle_frames','shadow_map_size'):
+            if type(godot[key]) is not int:
+                raise ValueError(f'world3d.godot.{key} 必须为正整数')
+            positive(godot[key],f'world3d.godot.{key}')
+        size=godot['shadow_map_size']
+        if size&(size-1) or not 256<=size<=16384:
+            raise ValueError('world3d.godot.shadow_map_size 必须为 256..16384 的二次幂')
+        if type(godot['shadow_filter_quality']) is not int or not 0<=godot['shadow_filter_quality']<=5:
+            raise ValueError('world3d.godot.shadow_filter_quality 必须为 0..5 的整数')
+        for key in ('light_energy_scale','shadow_pancake_size_m','shadow_distance_m','timeout_s'):
+            positive(godot[key],f'world3d.godot.{key}')
+        for key in ('shadow_angle_deg','shadow_bias','shadow_normal_bias'):
+            value=godot[key]
+            if isinstance(value,bool) or not isinstance(value,(int,float)) or not math.isfinite(value) or value<0:
+                raise ValueError(f'world3d.godot.{key} 必须为有限非负数')
     if 'blender_dir' in settings and (not isinstance(settings['blender_dir'],str) or not settings['blender_dir'].strip()):
         raise ValueError('world3d.blender_dir 必须为 Blender 安装目录')
     if settings.get('blender_gpu_backend','auto') not in ('auto','opengl','vulkan'):

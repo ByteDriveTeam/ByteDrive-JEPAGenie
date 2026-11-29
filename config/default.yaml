@@ -151,7 +151,7 @@ storage:
 
 export:
   output: output/exports
-  world3d_rgb_backend: recorded  # recorded: 原档 RGB；blender: 离线重渲染原曝光
+  world3d_rgb_backend: recorded  # 重建/export：recorded 复用原档；godot / opengl / blender 重渲染原曝光
   episode_workers: 1  # 目录批量导出的独立回合进程数；可用 --workers 显式覆盖
   force_scale_n: 0.01
   finger_contact_scale_n: 0.03  # 3D 指腹力场每格的显示满量程，单位 N/格
@@ -188,7 +188,23 @@ export:
 world3d:
   output: output/3dworldsimulator  # 每次采集自动创建一个 run 目录
   robot_assets: output/3dws-menagerie/aloha  # 包含 aloha.xml、执行器 XML 和 LICENSE
-  rgb_backend: opengl  # opengl / blender；只选择 RGB 的渲染器
+  rgb_backend: godot  # godot / opengl / blender；只选择 RGB 的渲染器
+  godot_executable: 'D:/APP/Godot/Godot_v4.7.1-stable_mono_win64_console.exe'  # 安装的可执行文件，也支持项目相对路径
+  godot:
+    rendering_method: forward_plus  # forward_plus / mobile / gl_compatibility
+    rendering_driver: vulkan  # vulkan / d3d12；gl_compatibility 使用 opengl3
+    msaa_samples: 4  # 0 / 2 / 4 / 8
+    taa: true  # gl_compatibility 不支持 TAA
+    taa_settle_frames: 8  # 同一物理状态内收敛历史抗锯齿，不推进仿真
+    light_energy_scale: 0.25  # 将 EEVEE 环境灯强度映射到 Godot
+    shadow_map_size: 2048
+    shadow_filter_quality: 3  # Godot 阴影过滤质量，0..5
+    shadow_angle_deg: 0.75  # 本场景尺度下的方向光软阴影角
+    shadow_bias: 0.05
+    shadow_normal_bias: 0.5
+    shadow_pancake_size_m: 1.0
+    shadow_distance_m: 4.0
+    timeout_s: 180
   blender_dir: 'D:/APP/Blender'  # Blender 安装目录，也可使用项目相对路径
   blender_gpu_backend: auto  # auto 由 Blender 选择，也可显式配置 opengl 或 vulkan
   tasks: [assembly, cloth, pusht, box, rope, marker]

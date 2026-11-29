@@ -20,7 +20,7 @@ def main():
         children[:]=[name for name in children if name not in EXCLUDED and not name.endswith('.egg-info')]
         for name in names:
             path=Path(directory)/name
-            if path.suffix in ('.py','.yaml','.toml','.txt','.md') or name == '.gitignore':
+            if path.suffix in ('.py','.yaml','.toml','.txt','.md','.gd','.gdshader') or name == '.gitignore':
                 files.add(path.relative_to(ROOT).as_posix())
     entries=[]
     for line in (ROOT/'Doc/Index.md').read_text(encoding='utf-8').splitlines():

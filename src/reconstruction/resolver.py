@@ -2,7 +2,8 @@
 
 模块: src/reconstruction/resolver.py
 依赖: data, src.physics, src.scene, src.sensors, h5py, numpy, 标准库
-读取配置: cameras, scene.hide_target, force, modalities, storage.numeric_export, storage.encoding_workers
+读取配置: cameras, scene.hide_target, force, modalities, storage.numeric_export, storage.encoding_workers,
+          world3d, export.world3d_rgb_backend
 对外接口: FrameResolver, reconstruct
 """
 
@@ -30,9 +31,12 @@ _WORLD3D_ALIASES={'rgb':('rgb',),'depth':('depth','depth_valid'),
 
 class FrameResolver:
     """请求参数不变则优先读原值；相机/力参数变化生成新派生结果。"""
-    def __init__(self,reader,cfg=None,derived_paths=None,*,world3d_blender=False):
+    def __init__(self,reader,cfg=None,derived_paths=None,*,world3d_blender=False,world3d_rgb_backend=None):
         self.reader=reader
         self.cfg=deepcopy(cfg or reader.cfg)
+        selection=(world3d_rgb_backend if world3d_rgb_backend is not None else 'blender' if world3d_blender else
+                   (cfg or {}).get('export',{}).get('world3d_rgb_backend','recorded'))
+        self.cfg['export']['world3d_rgb_backend']=selection
         from config import load_export_config
         effective=load_export_config(self.cfg)
         self.numeric=effective['storage']['numeric_export']
@@ -58,8 +62,14 @@ class FrameResolver:
         self._geometry_frames=OrderedDict()
         self._lazy=False
         self.world3d=reader.file.attrs.get('pipeline')=='world3d'
-        self.world3d_blender=self.world3d and world3d_blender
-        self._blender_replay=None
+        self.world3d_rgb_backend=(self.cfg['export'].get('world3d_rgb_backend','recorded') if self.world3d else 'recorded')
+        self.world3d_blender=self.world3d_rgb_backend=='blender'
+        self._rgb_settings=effective.get('world3d')
+        self._rgb_backend=(self._rgb_settings.get('rgb_backend','opengl') if self.world3d_rgb_backend=='recorded'
+                           else self.world3d_rgb_backend) if self.world3d else None
+        self._rgb_replay=None
+        self._cached_rgb_attributes={}
+        self.rgb_used=False
         self._world3d_names=None
 
     @staticmethod
@@ -81,7 +91,12 @@ class FrameResolver:
             available=self._world3d_names=self.reader.modality_names()
             unsupported=[name for name in unsupported if not any(self._matches_world3d(path,name) for path in available)]
         if unsupported:
-            raise ValueError(f'3D 回合没有记录这些模态: {unsupported}')
+            cameras=self.reader.description['task'].get('cameras',self._rgb_settings['cameras'])
+            available=sorted(set(available)|{name+'/'+suffix for name in cameras
+                for suffix in ('rgb','depth','depth_valid','seg_class','seg_instance','seg_geom')})
+            unsupported=[name for name in unsupported if not any(self._matches_world3d(path,name) for path in available)]
+            if unsupported:
+                raise ValueError(f'3D 回合没有记录且无法重建这些模态: {unsupported}')
         return [path for path in available if any(self._matches_world3d(path,name) for name in names)]
 
     def _recorded_world3d(self,index,names,lazy):
@@ -92,38 +107,88 @@ class FrameResolver:
         self.flow_pair=None
         available=self.reader.archive.array_names(frame['source_index'])
         if names is not None:
-            selected=set(self.world3d_modality_names(names))
-            available=[path for path in available if path in selected]
+            selected=set(self.world3d_modality_names(names)) & set(available)
+            cameras=self.reader.description['task'].get('cameras',self._rgb_settings['cameras'])
+            for name,camera in cameras.items():
+                if frame['source_index']%camera['every'] and not frame['terminal']:
+                    continue
+                for suffix in ('rgb','depth','depth_valid','seg_class','seg_instance','seg_geom'):
+                    path=name+'/'+suffix
+                    if any(self._matches_world3d(path,item) for item in names):
+                        selected.add(path)
+            available=sorted(selected)
         values=DeferredValues() if lazy else {}
+        sources={}
+        needed=set()
+        force_rgb=self.world3d_rgb_backend!='recorded'
         for path in available:
             value=self.reader.modality(index,path,lazy=lazy)
+            replace=force_rgb and (path.endswith('/rgb') or path=='point_cloud/color')
+            cached=self.cache.read(index,path,lazy=lazy) if replace or value is None else None
+            if cached is not None:
+                values[path]=cached[0]
+                sources[path]='cache'
+                if path.endswith('/rgb'):
+                    self.rgb_used=True
+                    self._cached_rgb_attributes=self.cache.rgb_attributes(self._rgb_backend)
+                continue
             if value is not None:
                 values[path]=value
-        sources=dict.fromkeys(values,'recorded')
-        if self.world3d_blender:
-            replacements=self._blender_replacements(frame,values.keys())
+                sources[path]='recorded'
+            if replace or value is None:
+                needed.add(path)
+        if needed:
+            replacements=self._rgb_replacements(frame,needed)
             values.update(replacements)
-            sources.update(dict.fromkeys(replacements,'blender'))
+            sources.update({path:self._rgb_backend if path.endswith('/rgb') or path=='point_cloud/color' else 'opengl'
+                            for path in replacements})
         return values,sources,frame['diagnostics']
 
-    def _blender_replacements(self,frame,paths):
-        if not any(path.endswith('/rgb') or path=='point_cloud/color' for path in paths):
-            return {}
-        if self._blender_replay is None:
-            from src.world3d.blender_replay import BlenderReplay
-            self._blender_replay=BlenderReplay(self.reader,self.cfg['world3d'])
-        return self._blender_replay.replace(frame,paths)
+    def _rgb_replacements(self,frame,paths):
+        if self._rgb_replay is None:
+            from src.world3d.replay import RGBReplay
+            self._rgb_replay=RGBReplay(self.reader,self._rgb_settings,self._rgb_backend)
+        values=self._rgb_replay.replace(frame,paths)
+        self.rgb_used |= any(path.endswith('/rgb') or path=='point_cloud/color' for path in values)
+        return values
 
     def world3d_display_modality(self,index,path):
         """查找预览持帧的数组，抽帧时仍使用当前选定的 RGB 来源。"""
         value=self.reader.modality(index,path)
-        if value is not None and self.world3d_blender and (path.endswith('/rgb') or path=='point_cloud/color'):
-            return self._blender_replacements(self.reader.frame(index,lazy=True),(path,)).get(path,value)
+        if value is None:
+            cached=self.cache.read(index,path)
+            if cached is not None:
+                if path.endswith('/rgb'):
+                    self.rgb_used=True
+                    self._cached_rgb_attributes=self.cache.rgb_attributes(self._rgb_backend)
+                return cached[0]
+            camera=path.rsplit('/',1)[0]
+            settings=self.reader.description['task'].get('cameras',self._rgb_settings['cameras'])
+            if camera in settings:
+                frame=self.reader.frame(index,lazy=True)
+                if frame['source_index']%settings[camera]['every']==0 or frame['terminal']:
+                    return self._rgb_replacements(frame,(path,)).get(path)
+            return None
+        if value is not None and self.world3d_rgb_backend!='recorded' and (path.endswith('/rgb') or path=='point_cloud/color'):
+            cached=self.cache.read(index,path)
+            if cached is not None:
+                return cached[0]
+            return self._rgb_replacements(self.reader.frame(index,lazy=True),(path,)).get(path,value)
         return value
 
     @property
+    def rgb_attributes(self):
+        actual=self._rgb_replay.attributes if self._rgb_replay is not None else {}
+        return actual or self._cached_rgb_attributes
+
+    @property
+    def rgb_backend(self):
+        """本次按需生成数组所选的 RGB 后端。"""
+        return self._rgb_backend
+
+    @property
     def blender_attributes(self):
-        return self._blender_replay.worker.attributes if self._blender_replay is not None else {}
+        return self.rgb_attributes if self.world3d_blender else {}
 
     def _ensure_runtime(self):
         """只有缺失模态或显式访问仿真资源时才创建模型、网格与工作区。"""
@@ -333,8 +398,8 @@ class FrameResolver:
         return patch
 
     def close(self):
-        if self._blender_replay is not None:
-            self._blender_replay.close()
+        if self._rgb_replay is not None:
+            self._rgb_replay.close()
         if self._cameras is not None:
             self._cameras.close()
         self.cache.close()
@@ -350,38 +415,52 @@ class FrameResolver:
         self.close()
 
 
-def reconstruct(path,output=None,cfg=None,names=None,indices=None):
+def reconstruct(path,output=None,cfg=None,names=None,indices=None,*,rgb_backend=None):
     """向独立 HDF5 派生文件写结果；参数指纹区分不同相机与估计器。"""
-    with EpisodeReader(path) as reader,FrameResolver(reader,cfg) as resolver:
-        signature=json.dumps({'config':resolver.cfg,'names':names,'indices':indices},sort_keys=True,separators=(',',':'))
-        key=hashlib.sha256(signature.encode()).hexdigest()[:16]
-        target=Path(output) if output else Path(path).with_name(Path(path).stem+'.derived-'+key+'.h5')
-        if target.resolve() == Path(path).resolve():
-            raise ValueError('派生输出不能覆盖原始回合')
-        if target.exists():
-            with h5py.File(target, 'r') as existing:
-                if matches_source(existing, reader) and existing.attrs.get('parameters') == signature:
-                    return target
-            raise FileExistsError(f'目标已存在但不匹配当前源记录或参数: {target}')
-        target.parent.mkdir(parents=True,exist_ok=True)
+    requested=rgb_backend or (cfg or {}).get('export',{}).get('world3d_rgb_backend','recorded')
+    with EpisodeReader(path,allow_world3d_render_upgrade=requested!='recorded') as reader:
         from config import load_export_config
-        numeric=load_export_config(resolver.cfg)['storage']['numeric_export']
-        context=reader.archive_context(resolver.cfg)
-        context['attributes'].update(parameters=signature,**source_identity(reader))
-        with ArrayArchiveWriter(target,numeric,**context,encoding_workers=resolver.encoding_workers) as out:
-            copy_packets=(out.can_copy_from(reader.archive) and resolver.camera_compatible and resolver.force_compatible)
-            selected=range(reader.length) if indices is None else indices
-            for index in selected:
-                arrays,sources,diag=resolver.resolve(index,names,prepare_baselines=not copy_packets,lazy=True)
-                frame=resolver.last_frame
-                metadata=frame_metadata(frame,resolver.calibration,sources,diag,resolver.flow_pair)
-                metadata['patch']=resolver.scene_patch(frame['index'])
-                if copy_packets and set(sources.values()) <= {'recorded'}:
-                    out.write_encoded(frame.get('source_index',frame['index']),reader.archive,arrays,metadata)
-                else:
-                    baselines=(resolver.depth_baselines(index,numeric['baseline_classes'])
-                               if not resolver.world3d and out.needs_baselines(arrays) else None)
-                    names_physics=('state','qacc','qacc_warmstart','bodies','contacts')
-                    physics=frame.subset(names_physics) if isinstance(frame,DeferredValues) else {name:frame[name] for name in names_physics}
-                    out.write(frame.get('source_index',frame['index']),arrays,physics,metadata,baselines)
-        return target
+        effective=load_export_config(reader.cfg,cfg) if cfg is not None else None
+        if requested!='recorded' and reader.file.attrs.get('pipeline')!='world3d':
+            raise ValueError('RGB 后端重渲染只支持 3DWS 回合')
+        with FrameResolver(reader,effective,world3d_rgb_backend=requested) as resolver:
+            return _reconstruct(reader,resolver,path,output,names,indices)
+
+
+def _reconstruct(reader,resolver,path,output,names,indices):
+    """统一写入重建结果；真实渲染后补充后端、设备及设置元信息。"""
+    signature=json.dumps({'config':resolver.cfg,'names':names,'indices':indices},sort_keys=True,separators=(',',':'))
+    key=hashlib.sha256(signature.encode()).hexdigest()[:16]
+    target=Path(output) if output else Path(path).with_name(Path(path).stem+'.derived-'+key+'.h5')
+    if target.resolve() == Path(path).resolve():
+        raise ValueError('派生输出不能覆盖原始回合')
+    if target.exists():
+        with h5py.File(target, 'r') as existing:
+            if matches_source(existing, reader) and existing.attrs.get('parameters') == signature:
+                return target
+        raise FileExistsError(f'目标已存在但不匹配当前源记录或参数: {target}')
+    target.parent.mkdir(parents=True,exist_ok=True)
+    from config import load_export_config
+    numeric=load_export_config(resolver.cfg)['storage']['numeric_export']
+    context=reader.archive_context(resolver.cfg)
+    context['attributes'].update(parameters=signature,**source_identity(reader))
+    with ArrayArchiveWriter(target,numeric,**context,encoding_workers=resolver.encoding_workers) as out:
+        copy_packets=(out.can_copy_from(reader.archive) and resolver.camera_compatible and resolver.force_compatible)
+        selected=range(reader.length) if indices is None else indices
+        for index in selected:
+            arrays,sources,diag=resolver.resolve(index,names,prepare_baselines=not copy_packets,lazy=True)
+            frame=resolver.last_frame
+            metadata=frame_metadata(frame,resolver.calibration,sources,diag,resolver.flow_pair)
+            metadata['patch']=resolver.scene_patch(frame['index'])
+            if copy_packets and set(sources.values()) <= {'recorded'}:
+                out.write_encoded(frame.get('source_index',frame['index']),reader.archive,arrays,metadata)
+            else:
+                baselines=(resolver.depth_baselines(index,numeric['baseline_classes'])
+                           if not resolver.world3d and out.needs_baselines(arrays) else None)
+                names_physics=('state','qacc','qacc_warmstart','bodies','contacts')
+                physics=frame.subset(names_physics) if isinstance(frame,DeferredValues) else {name:frame[name] for name in names_physics}
+                out.write(frame.get('source_index',frame['index']),arrays,physics,metadata,baselines)
+        if resolver.rgb_used:
+            out.set_attributes(rgb_backend=resolver.rgb_backend,render_mujoco_version=mujoco.__version__,
+                               **resolver.rgb_attributes)
+    return target

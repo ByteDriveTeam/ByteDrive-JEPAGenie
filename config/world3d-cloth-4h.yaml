@@ -2,9 +2,7 @@
 world3d:
   output: datasets_output/world3d-cloth-4h
   tasks: [cloth]
-  rgb_backend: blender
-  blender_dir: 'D:/APP/Blender'
-  blender_gpu_backend: vulkan
+  rgb_backend: godot  # 使用默认 Godot 设置；可覆盖为 opengl 或 blender
   point_cloud: {mode: depth}  # 临时深度用于点云反投影
   cameras:
     overhead: {modalities: [rgb]}

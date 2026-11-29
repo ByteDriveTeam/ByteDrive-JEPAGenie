@@ -7,6 +7,7 @@
 """
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from copy import deepcopy
 from datetime import datetime,timezone
 from functools import partial
@@ -25,7 +26,7 @@ from src.physics import snapshot
 from src.scene.checks import validate_aloha_assets
 from src.sensors import CameraSuite, ForceEstimator
 
-from .blender import BlenderScene, BlenderWorker, render_blender_cameras
+from .rendering import SceneBridge, create_rgb_worker, render_cameras
 from .control import ArmControl
 from .points import DepthCloud, SurfaceCloud
 from .scene import build_scene, environment_lights
@@ -84,7 +85,7 @@ def world_cameras(model,settings,description,entities):
                        geom_groups=(0,1,2),flex_entities=flex,workspace=description['workspace'])
 
 
-def _render_observation(cameras,obs,index,terminal,cloud_sources,blender=None,calibration=None):
+def _render_observation(cameras,obs,index,terminal,cloud_sources,rgb_scene=None,calibration=None):
     """每台相机在同一帧只渲染一次，单独标记只供点云消费的图像。"""
     by_modalities={}
     transient=set()
@@ -103,15 +104,14 @@ def _render_observation(cameras,obs,index,terminal,cloud_sources,blender=None,ca
     rendered={}
     try:
         for modalities,names in by_modalities.items():
-            arrays=(cameras.render(obs,modalities,camera_names=names) if blender is None else
-                    render_blender_cameras(cameras,blender,obs,names,modalities,calibration))
+            arrays=render_cameras(cameras,rgb_scene,obs,names,modalities,calibration)
             rendered.update(arrays)
     finally:
         model.vis.map.znear,model.vis.map.zfar=clip
     return rendered,transient
 
 
-def _attempt(cfg,task,attempt_group,seed,path,failure_capacity,*,blender=None):
+def _attempt(cfg,task,attempt_group,seed,path,failure_capacity,*,rgb_worker=None):
     settings=cfg['world3d']
     simulation=cfg['simulation']
     dt=1/settings['frame_hz']
@@ -165,13 +165,13 @@ def _attempt(cfg,task,attempt_group,seed,path,failure_capacity,*,blender=None):
     policy=TaskPolicy(control,spec.task,attempt_group,np.random.default_rng(policy_seed),settings)
     writer=EpisodeWriter(path,cfg,None,spec,seed,encode_during_capture=True)
     writer.set_attributes(pipeline='world3d',task=task,attempt_group=attempt_group,
-                          rgb_backend='blender' if blender is not None else 'opengl',**_state_attributes(model))
+                          rgb_backend=settings.get('rgb_backend','opengl'),**_state_attributes(model))
     last_index=max(1,round(settings['limits'][task]['duration_s']/dt))
     hold=max(1,round(settings['success_hold_s']/dt))
     sustained=0
     try:
         with world_cameras(model,settings,spec.task,spec.entities) as cameras:
-            blender_scene=BlenderScene(blender,model,settings) if blender is not None else None
+            rgb_scene=SceneBridge(rgb_worker,model,settings) if rgb_worker is not None else None
             for index in range(last_index+1):
                 mujoco.mj_fwdVelocity(model,data)
                 metrics=policy.metrics()
@@ -217,7 +217,7 @@ def _attempt(cfg,task,attempt_group,seed,path,failure_capacity,*,blender=None):
                 start=time.perf_counter()
                 rendered,transient=_render_observation(cameras,obs,index,terminal,
                                                        depth_cloud.camera_names if sample_depth else (),
-                                                       blender_scene,calibration)
+                                                       rgb_scene,calibration)
                 counters['render_s']+=time.perf_counter()-start
                 if geometry_cloud is not None or sample_depth:
                     start=time.perf_counter()
@@ -239,8 +239,8 @@ def _attempt(cfg,task,attempt_group,seed,path,failure_capacity,*,blender=None):
                               termination='success' if succeeded else 'time_limit',
                               failure_observed=policy.failure_frame is not None,
                               failure_template=policy.failure_template or '')
-        if blender is not None and blender.attributes:
-            writer.set_attributes(**blender.attributes)
+        if rgb_worker is not None and rgb_worker.attributes:
+            writer.set_attributes(**rgb_worker.attributes)
         writer.attach_bundle(spec,model)
         return writer,dict(counters,status=outcome,seed=seed,group=group,path=str(path),frames=writer.count,
                            quota_eligible=eligible,failure_frame=policy.failure_frame,
@@ -255,10 +255,9 @@ def _attempt(cfg,task,attempt_group,seed,path,failure_capacity,*,blender=None):
 
 def _collect_task(cfg,task,root,progress=None,executor=None):
     settings=cfg['world3d']
-    if settings.get('rgb_backend','opengl')=='blender':
-        with BlenderWorker(settings['blender_dir'],settings.get('blender_gpu_backend','auto')) as blender:
-            return _collect_task_episodes(cfg,task,root,progress,executor,partial(_attempt,blender=blender))
-    return _collect_task_episodes(cfg,task,root,progress,executor,_attempt)
+    worker=create_rgb_worker(settings)
+    with worker if worker is not None else nullcontext():
+        return _collect_task_episodes(cfg,task,root,progress,executor,partial(_attempt,rgb_worker=worker))
 
 
 def _collect_task_episodes(cfg,task,root,progress,executor,attempt):

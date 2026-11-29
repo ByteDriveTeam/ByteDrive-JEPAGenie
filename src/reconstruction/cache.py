@@ -2,7 +2,7 @@
 
 模块: src/reconstruction/cache.py
 依赖: h5py, json, pathlib
-读取配置: 已保存派生文件的 parameters.config（含 scene.hide_target）和编码精度（忽略包表示）
+读取配置: 已保存派生文件的 parameters.config（含隐藏目标、3D RGB 后端与质量）和编码精度（忽略包表示）
 对外接口: DerivedCache, source_identity, matches_source
 """
 
@@ -28,10 +28,22 @@ def matches_source(file, reader):
         file.attrs.get(key) == value for key, value in source_identity(reader).items())
 
 
-def _render_parameters(cfg):
+def _render_parameters(cfg,world3d=False):
     """显示布局、调色和视频编码不影响已缓存的原始数组。"""
-    return {'cameras': cfg['cameras'], 'hide_target':target_is_hidden(cfg), 'force': cfg['force'],
+    result={'cameras': cfg['cameras'], 'hide_target':target_is_hidden(cfg), 'force': cfg['force'],
             'resolutions': {name: cfg['modalities'][name]['resolution'] for name in ('cube_force', 'table_force')}}
+    if world3d:
+        from config import load_export_config
+        effective=load_export_config(cfg)
+        selection=cfg['export'].get('world3d_rgb_backend','recorded')
+        settings=effective['world3d']
+        backend=settings['rgb_backend'] if selection=='recorded' else selection
+        result['world3d']={'selection':selection,'backend':backend,'cameras':settings['cameras']}
+        if backend=='godot':
+            result['world3d']['settings']=cfg['world3d'].get('godot',settings['godot'])
+        elif backend=='blender':
+            result['world3d']['settings']=settings['blender_gpu_backend']
+    return result
 
 
 def _numeric_parameters(settings):
@@ -56,7 +68,9 @@ class DerivedCache:
                 file = h5py.File(Path(path), 'r')
                 try:
                     parameters=json.loads(file.attrs['parameters'])['config']
-                    compatible = matches_source(file, reader) and _render_parameters(parameters) == _render_parameters(cfg)
+                    world3d=reader.file.attrs.get('pipeline')=='world3d'
+                    compatible = (matches_source(file, reader) and
+                                  _render_parameters(parameters,world3d) == _render_parameters(cfg,world3d))
                     if compatible and file.attrs.get('array_archive_version') == 3:
                         from config import load_export_config
                         compatible=(_numeric_parameters(json.loads(file.attrs['settings'])) ==
@@ -108,3 +122,10 @@ class DerivedCache:
         for file in self.files:
             file.close()
         self.files.clear()
+
+    def rgb_attributes(self,backend):
+        """返回已核对来源和参数的缓存所记录的真实渲染元信息。"""
+        for file in self.files:
+            if file.attrs.get('rgb_backend')==backend:
+                return {key:value for key,value in file.attrs.items() if key.startswith(backend+'_')}
+        return {}

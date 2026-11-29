@@ -28,7 +28,7 @@ world3d:
     wrist_left: {width: 160, height: 120, every: 5, modalities: [rgb, depth]}
 ```
 
-默认启用顶视、左右前视和左右腕部五路 OpenGL RGB-D，以 848×480、10 Hz 采集。每路可分别覆盖尺寸、间隔、`mount`、位置、朝向和模态，也可新增名称。`modalities: []` 关闭该相机的图像存档。固定相机默认围绕任务框取景，`fit_workspace: false` 使用手动 `lookat` 与 `fovy`；`clip_workspace` 可逐相机控制画面裁剪。[论文相机布置](https://jwang771.github.io/3dworldsimulator/#how-it-works) · [公开数据采集规格](https://github.com/jwang771/3d-world-simulator/blob/main/docs/data.md#datasets)
+默认启用顶视、左右前视和左右腕部五路 RGB-D，RGB 使用 Godot，深度使用 MuJoCo OpenGL，以 848×480、10 Hz 采集。每路可分别覆盖尺寸、间隔、`mount`、位置、朝向和模态，也可新增名称。`modalities: []` 关闭该相机的图像存档。固定相机默认围绕任务框取景，`fit_workspace: false` 使用手动 `lookat` 与 `fovy`；`clip_workspace` 可逐相机控制画面裁剪。[论文相机布置](https://jwang771.github.io/3dworldsimulator/#how-it-works) · [公开数据采集规格](https://github.com/jwang771/3d-world-simulator/blob/main/docs/data.md#datasets)
 
 `world3d.workspace.lower/upper` 设置六项任务共用的世界 XYZ 边界，单位是米，默认在 X/Y 上对称。个别任务可用 `world3d.limits.<任务名>.lower/upper` 覆盖任一侧边界。有效范围决定末端活动边界、固定相机自动取景和点云裁剪。
 
@@ -43,6 +43,18 @@ world3d:
 3D 回合的组合视频显示已采集的相机、彩色点云、四块内侧指腹的稠密接触力图和帧时间。使用 `--modalities robot/finger_contact_field --video-mode separate` 可单独导出 Fn、Fu、Fv，`export.finger_contact_scale_n` 为每格牛顿数的显示满量程。使用 `--modalities point_cloud` 可单独查看点云，`--video-mode both` 可另存各视图。独立点云视图默认是 512×512，由 `export.point_cloud_view_size` 设置。低频相机与深度点云沿用最近采样，并标明源帧号。
 
 3DWS 默认材质包含随网格变形的布料织纹，并使用现有 OpenGL 灯光。可通过以下配置在采集和离线导出中选用 Blender EEVEE。安装目录可以是绝对路径，也可以相对于项目根目录。实测使用 Blender 5.2.1 LTS。
+
+Godot、MuJoCo OpenGL 和 Blender 均支持六项任务的在线采集、重建和 export。Godot 默认使用本机安装的 `D:/APP/Godot/Godot_v4.7.1-stable_mono_win64_console.exe`；在其他机器上修改 `world3d.godot_executable`。Godot 渲染进程只更新图像，不运行物理；布料和绳索也使用同一 MuJoCo 状态。运行源码和着色器随项目分发，`output` 仅保存验证数据和生成结果。
+
+```powershell
+# 在线采集默认 Godot；也可用 --rgb-backend opengl 或 blender
+.\.venv\Scripts\python.exe -B -m src.cli collect-3d --tasks pusht --rgb-backend godot
+# 重建和导出默认复用原档；显式选择后端时按原曝光重渲染
+.\.venv\Scripts\python.exe -B -m src.cli reconstruct <episode.h5> --rgb-backend godot --output output/godot-derived.h5
+.\.venv\Scripts\python.exe -B -m src.cli export <episode.h5> --rgb-backend godot --output output/godot-export --array-format both
+```
+
+三条入口共用几何、相机标定、裁剪掩码及深度点云着色；切换后端不改变物理、深度、标签或点云坐标。重建和 export 也支持 `--rgb-backend opengl`、`blender` 和 `recorded`。Godot 设置、跨版本记录和运行约束见 [渲染管线](Doc/渲染管线.md)。原有 Blender YAML 用法保留：
 
 ```yaml
 world3d:
