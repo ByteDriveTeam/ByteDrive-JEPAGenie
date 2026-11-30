@@ -565,10 +565,10 @@ def test_world3d_export_keeps_sparse_camera_timing_and_fixed_point_layout(tmp_pa
     assert list(report['videos'])==['robot/finger_contact_view']
 
 
-def test_quota_caps_failures_keeps_random_and_counts_published_frames(tmp_path,monkeypatch):
+def test_only_expert_retries_and_uses_failure_pool(tmp_path,monkeypatch):
     cfg=load_config(overrides={'world3d':{'quotas':{
-        'expert':1,'expert_mixed':1,'random':1,'retries':2,'failure_limit':1}}})
-    outcomes=iter([False,False,True,False,True,False])
+        'expert':1,'expert_mixed':1,'random':1,'expert_random':1,'retries':2,'failure_limit':1}}})
+    outcomes=iter(['timeout','timeout','success','timeout','invalid_workspace','timeout'])
     publications=[]
 
     class Writer:
@@ -576,30 +576,32 @@ def test_quota_caps_failures_keeps_random_and_counts_published_frames(tmp_path,m
             publications.append(result['group'])
 
     def attempt(cfg,task,group,seed,path,capacity,*,rgb_worker=None):
-        success=next(outcomes)
-        result={'status':'success' if success else 'timeout','simulated_frames':5,
-                'frames':5,'quota_eligible':success}
-        if not success and group!='random' and not capacity:
+        status=next(outcomes)
+        eligible=group!='expert' or status=='success'
+        result={'status':status,'simulated_frames':5,'frames':5,'quota_eligible':eligible}
+        if not eligible and not capacity:
             return None,{**result,'discarded':True}
-        result['group']=group if success or group=='random' else 'failure'
+        result['group']=group if eligible else 'failure'
         return Writer(),result
 
     monkeypatch.setattr(collector,'_attempt',attempt)
     result=collector._collect_task(cfg,'cloth',tmp_path)
     assert not result['unmet']
-    assert result['total_frames']==20 and result['simulated_frames']==30
+    assert result['total_frames']==25 and result['simulated_frames']==30
     assert result['groups']['expert']['discarded']==1
-    assert result['groups']['expert_mixed']['discarded']==1
-    assert publications==['failure','expert','expert_mixed','random']
+    for group in ('expert_mixed','random','expert_random'):
+        assert result['groups'][group]['attempts']==result['groups'][group]['counted']==1
+    assert result['groups']['random']['invalid_workspace']==1
+    assert publications==['failure','expert','expert_mixed','random','expert_random']
 
 
-def test_duration_quota_and_episode_quota_both_hold_for_each_expert_group(tmp_path,monkeypatch):
+def test_mixed_duration_quota_includes_timeouts(tmp_path,monkeypatch):
     cfg=load_config(overrides={'world3d':{
         'quotas':{'expert':2,'expert_mixed':1,'expert_seconds':.10,'expert_mixed_seconds':.08,
                   'random':0,'retries':1,'failure_limit':0},
         'limits':{'cloth':{'quotas':{'expert_mixed_seconds':.12}}}}})
-    planned={'expert':iter([(True,7),(True,2)]),
-             'expert_mixed':iter([(True,4),(False,51),(True,4)])}
+    planned={'expert':iter([('success',7),('success',2)]),
+             'expert_mixed':iter([('timeout',4),('success',4)])}
     saved=[]
 
     class Writer:
@@ -607,10 +609,9 @@ def test_duration_quota_and_episode_quota_both_hold_for_each_expert_group(tmp_pa
             saved.append(result['group'])
 
     def attempt(cfg,task,group,seed,path,capacity,*,rgb_worker=None):
-        accepted,frames=next(planned[group])
-        result={'group':group,'status':'success' if accepted else 'missing_failure',
-                'simulated_frames':frames,'frames':frames,'quota_eligible':accepted}
-        return (Writer(),result) if accepted else (None,{**result,'discarded':True})
+        status,frames=next(planned[group])
+        return Writer(),{'group':group,'status':status,
+                         'simulated_frames':frames,'frames':frames,'quota_eligible':True}
 
     monkeypatch.setattr(collector,'_attempt',attempt)
     result=collector._collect_task(cfg,'cloth',tmp_path)
@@ -619,26 +620,52 @@ def test_duration_quota_and_episode_quota_both_hold_for_each_expert_group(tmp_pa
     expert,mixed=(result['groups'][name] for name in ('expert','expert_mixed'))
     assert expert['target']==2 and expert['recorded_sim_seconds']==.14
     assert mixed['target']==1 and mixed['recorded_sim_seconds']==.12
-    assert mixed['target_seconds']==.12 and mixed['attempts']==3
+    assert mixed['target_seconds']==.12 and mixed['attempts']==2 and mixed['timeouts']==1
 
 
-def test_seconds_only_quota_reports_unmet_after_attempts_with_no_time_progress(tmp_path,monkeypatch):
+def test_non_expert_quota_does_not_replace_empty_attempt(tmp_path,monkeypatch):
     cfg=load_config(overrides={'world3d':{'quotas':{
-        'expert':0,'expert_seconds':.02,'expert_mixed':0,'random':0,'retries':1}}})
+        'expert':0,'expert_mixed':2,'expert_mixed_seconds':.02,'random':0,'retries':4}}})
+    results=iter([None,3])
 
     class Writer:
         def finish(self,status,result):
             pass
 
     def attempt(cfg,task,group,seed,path,capacity,*,rgb_worker=None):
-        assert group=='expert'
-        return Writer(),{'group':group,'status':'success','simulated_frames':1,'frames':1,
+        frames=next(results)
+        if frames is None:
+            return None,{'status':'invalid_physics','simulated_frames':0}
+        return Writer(),{'group':group,'status':'timeout','simulated_frames':frames,'frames':frames}
+
+    monkeypatch.setattr(collector,'_attempt',attempt)
+    result=collector._collect_task(cfg,'cloth',tmp_path)
+    group=result['groups']['expert_mixed']
+    assert group['attempts']==2 and group['counted']==1
+    assert group['invalid_physics']==1 and group['discarded']==0
+    assert result['unmet']=={'expert_mixed':1}
+
+
+@pytest.mark.parametrize('mode,attempts',[('expert',2),('expert_mixed',1),('expert_random',1)])
+def test_seconds_only_quota_reports_unmet_after_attempts_with_no_time_progress(tmp_path,monkeypatch,mode,attempts):
+    seconds_key=f'{mode}_seconds'
+    cfg=load_config(overrides={'world3d':{'quotas':{
+        'expert':0,'expert_mixed':0,'random':0,seconds_key:.02,'retries':1}}})
+
+    class Writer:
+        def finish(self,status,result):
+            pass
+
+    def attempt(cfg,task,group,seed,path,capacity,*,rgb_worker=None):
+        assert group==mode
+        return Writer(),{'group':group,'status':'success' if mode=='expert' else 'invalid_physics',
+                         'simulated_frames':1,'frames':1,
                          'quota_eligible':True}
 
     monkeypatch.setattr(collector,'_attempt',attempt)
     result=collector._collect_task(cfg,'cloth',tmp_path)
-    assert result['unmet']=={'expert_seconds':.02}
-    assert result['groups']['expert']['attempts']==2
+    assert result['unmet']=={seconds_key:.02}
+    assert result['groups'][mode]['attempts']==result['groups'][mode]['counted']==attempts
 
 
 def test_random_preferences_hold_for_twenty_frames_and_preserve_direction():
@@ -767,13 +794,9 @@ def test_expert_random_timeout_and_action_stream(tmp_path,intervals,probability,
     }})
     report=collect_world3d(cfg,progress=None)
     group=report['tasks']['cloth']['groups']['expert_random']
-    assert report['completed']==bool(expected)
+    assert report['completed']
     assert group['attempts']==1
     paths=list(Path(report['output']).glob('cloth/*.h5'))
-    if not expected:
-        assert group['discarded']==1 and not paths
-        assert group['missing_random']==1
-        return
     assert group['timeouts']==1 and group['counted']==1
     path,=paths
     with EpisodeReader(path) as reader:
@@ -781,6 +804,7 @@ def test_expert_random_timeout_and_action_stream(tmp_path,intervals,probability,
         events=[reader.frame(i,lazy=True)['event'] for i in range(reader.length)]
         actual=tuple(i for i,event in enumerate(events) if 'random_action' in event)
         assert actual==expected
+        assert json.loads(reader.file.attrs['metrics'])['random_frames']==len(expected)
         assert all(events[i]['controller_stage']=='expert_random' for i in actual)
         assert all(events[i]['random_action']['block_start']==i-i%4 for i in actual)
         assert all(event['failure_frame'] is None and event['failure_type'] is None for event in events)
@@ -800,12 +824,63 @@ def test_tool_orientation_saturates_pitch_without_roll():
             assert np.arctan2(rotation[2,1],rotation[2,2])==0
 
 
+@pytest.mark.parametrize('mode,reason',[
+    ('expert_mixed','invalid_workspace'),('random','invalid_workspace'),
+    ('expert_random','invalid_physics'),('expert','invalid_workspace'),
+])
+def test_stopped_episode_keeps_last_valid_observation(tmp_path,monkeypatch,mode,reason):
+    defaults=load_config()['world3d']
+    if not (project_path(defaults['robot_assets'])/'aloha.xml').is_file():
+        pytest.skip('需要 README 指定的 ALOHA 资产')
+    cameras={name:{'modalities':[]} for name in defaults['cameras']}
+    cameras['overhead'].update(width=64,height=48,every=5,modalities=['depth'])
+    quotas={group:int(group==mode) for group in collector.GROUPS}
+    cfg=load_config(overrides={'world3d':{
+        'output':str(tmp_path),'tasks':['assembly'],'rgb_backend':'opengl','cameras':cameras,
+        'limits':{'assembly':{'duration_s':.12}},'point_cloud':{'mode':'off'},'random_preference_frames':1,
+        'quotas':{**quotas,'retries':0,'failure_limit':1 if mode=='expert' else 0},
+    }})
+    original=collector._advance
+
+    def stop(control,commands,count,counters):
+        if commands is not None and control.data.time>=.019:
+            control.data.qpos[0]=np.nan
+            counters['invalid_reason']=reason
+            return False
+        return original(control,commands,count,counters)
+
+    monkeypatch.setattr(collector,'_advance',stop)
+    report=collect_world3d(cfg,progress=None)
+    groups=report['tasks']['assembly']['groups']
+    assert groups[mode]['attempts']==groups[mode][reason]==1
+    assert report['completed']==(mode!='expert')
+    assert groups['failure']['episodes']==int(mode=='expert')
+    path,=Path(report['output']).glob('assembly/*.h5')
+    with EpisodeReader(path) as reader:
+        assert reader.length==2
+        assert reader.file.attrs['group']==('failure' if mode=='expert' else mode)
+        assert reader.file.attrs['status']==reader.file.attrs['termination']==reason
+        final=reader.frame(-1,lazy=True)
+        assert final['time']==pytest.approx(.02) and final['terminal']
+        assert np.isfinite(final['state']).all()
+        assert final['event']['termination']==reason and not final['event']['action_valid']
+        assert 'requested_grasps' not in final['event'] and 'random_action' not in final['event']
+        assert reader.modality(-1,'overhead/depth').shape==(48,64)
+        np.testing.assert_array_equal(reader.modality(-1,'robot/cartesian_action'),
+                                      reader.modality(-1,'robot/cartesian_state'))
+        if mode=='expert_random':
+            assert json.loads(reader.file.attrs['metrics'])['random_frames']==0
+
+
 def test_expert_random_quota_round_trips_and_rejects_invalid_probability():
     from config import load_export_config
 
     recorded=load_config()
     world=recorded['world3d']
     assert world['quotas']['expert_random']==world['quotas']['expert_random_seconds']==0
+    assert world['failure_templates']['cloth']==[
+        'missed_edge','skewed_pull','both_edges_missed','edge_slipped','incomplete_unfold','misregistered_fold',
+    ]
     del world['quotas']['expert_random']
     del world['quotas']['expert_random_seconds']
     del world['expert_random_probability']
@@ -819,7 +894,10 @@ def test_expert_random_quota_round_trips_and_rejects_invalid_probability():
         load_config(overrides={'world3d':{'expert_random_probability':1.1}})
 
 
-def test_strategic_grasp_miss_archives_observed_evidence(tmp_path):
+@pytest.mark.parametrize('duration,expected_status,observed_failure',[
+    (.08,'timeout',False),(1.4,'timeout',True),(12,'success',True),
+])
+def test_mixed_expert_keeps_epochs_with_and_without_recovery(tmp_path,duration,expected_status,observed_failure):
     default=load_config()['world3d']
     if not (project_path(default['robot_assets'])/'aloha.xml').is_file():
         pytest.skip('需要 README 指定的 ALOHA 资产')
@@ -827,21 +905,30 @@ def test_strategic_grasp_miss_archives_observed_evidence(tmp_path):
         'output':str(tmp_path),'tasks':['assembly'],'rgb_backend':'opengl',
         'point_cloud':{'mode':'off'},
         'cameras':{name:{'modalities':[]} for name in default['cameras']},
-        'limits':{'assembly':{'duration_s':12}},
+        'limits':{'assembly':{'duration_s':duration}},
         'failure_templates':{'assembly':['plug_grasp_miss']},
         'quotas':{'expert':0,'expert_mixed':1,'random':0,'retries':0,'failure_limit':0},
     }})
     report=collect_world3d(cfg,progress=None)
     assert report['completed']
+    assert report['tasks']['assembly']['groups']['expert_mixed']['attempts']==1
+    assert report['tasks']['assembly']['groups']['failure']['episodes']==0
     path,=Path(report['output']).glob('assembly/expert_mixed_*.h5')
     with EpisodeReader(path) as reader:
         final=reader.frame(-1,lazy=True)['event']
+        assert reader.file.attrs['status']==expected_status
+        assert reader.file.attrs['failure_template']=='plug_grasp_miss'
+        assert reader.file.attrs['failure_observed']==observed_failure
+        assert final['metrics']['success']==(expected_status=='success')
+        assert json.loads(reader.file.attrs['metrics'])['recovered']==(expected_status=='success')
+        assert (final['failure_frame'] is not None)==observed_failure
+        if not observed_failure:
+            return
         observed=reader.frame(final['failure_frame'],lazy=True)['event']
         assert observed['failure_type']=='plug_grasp_miss'
         assert observed['contact_grasps'][1] is None
         assert observed['metrics']['empty_gripper_rise_m']>.012
         assert observed['metrics']['object_rise_m']<.010
-        assert final['metrics']['success']
         assert any(reader.frame(i,lazy=True)['event']['controller_stage']=='failure_random'
                    for i in range(final['failure_frame']+1,reader.length))
         assert all(not reader.modality(i,'robot/cartesian_action')[:,8].any() for i in range(reader.length-1))

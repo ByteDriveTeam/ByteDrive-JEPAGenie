@@ -74,9 +74,11 @@ Blender 使用 MuJoCo 的同帧状态和相机标定生成 RGB。深度、有效
 
 `world3d.blender_gpu_backend` 默认为 `auto`，也可在采集与离线重渲染时选用 `opengl` 或 `vulkan`。回合头和导出清单记录实际使用的 Blender 图形后端和设备。
 
-在 `world3d.quotas` 中设置 `expert_seconds` 和 `expert_mixed_seconds`，也可在 `world3d.limits.<任务>.quotas` 中覆盖。每组同时达到回合数和累计仿真时长两个下限后停止。单项设为零时仅检查另一项，两项都为零时跳过该组。时长累计合格回合的首尾帧时间差，最后一条完整保留。混合专家回合须记录故障并恢复成功。启用时长配额的组在连续 `1 + retries` 次尝试均未推进配额时停止，剩余配额写到 `summary.json`。
+在 `world3d.quotas` 设置回合数及 `expert_seconds`、`expert_mixed_seconds` 或 `expert_random_seconds`，也可在 `world3d.limits.<任务>.quotas` 中覆盖。时长按归档首尾帧的仿真时间差累计。两项配额均为零时跳过该组。
 
-`config/world3d-cloth-4h.yaml` 使用五路 Blender Vulkan，只采叠布，纯专家和混合专家各至少两小时。
+四组都在达到任务成功条件时结束当前回合。纯专家只累计成功轨迹，`retries` 和 `failure_limit` 只用于纯专家。混合专家、纯随机和专家＋随机各自归档成功、超时和提前中止前的有效轨迹。固定回合数模式每个名额独立尝试一次，时长模式继续采新回合直到达到目标，在用完计划回合数后遇到零时长进展就结束。预沉降阶段中止且尚无记录帧时，运行报告记录原因和剩余配额。
+
+`config/world3d-cloth-4h.yaml` 使用五路 Godot RGB，只采叠布。纯专家累计两小时成功轨迹，混合专家累计两小时已归档轨迹。
 
 ```powershell
 .\.venv\Scripts\python.exe -B -m src.cli collect-3d --config config/world3d-cloth-4h.yaml
@@ -88,11 +90,11 @@ Blender 使用 MuJoCo 的同帧状态和相机标定生成 RGB。深度、有效
 
 所有 3D 任务的末端姿态仅控制俯仰和偏航，滚转指令固定为零。`world3d.max_joint_target_speed_rad_s` 限制关节位置指令的变化率。关盖用两臂末端的球头接触盒盖，随实测铰链角度扶推。
 
-混合专家每回合从 `world3d.failure_templates.<任务名>` 抽取一种故障。可设为单元素列表定向采集，例如 `box: [lost_lid_support]`。物理指标确认故障后，记录故障帧与类型，经一段随机扰动继续操作，满足成功条件后计入混合专家配额。[失败模板和判据](Doc/架构与数据契约.md)
+混合专家每回合从 `world3d.failure_templates.<任务名>` 抽取一种故障。可设为单元素列表定向采集，例如 `box: [lost_lid_support]`。物理指标确认故障后，记录故障帧与类型，再经过一段随机扰动继续操作。是否触发故障和是否恢复成功分别记录。 [失败模板和判据](Doc/架构与数据契约.md)
 
-六项任务共支持 36 种失败模板，默认抽样池包含原有 12 种和通过筛选的 21 种新增模板。布边滑脱、展开不足和折边错位可通过单元素模板列表定向采集。
+六项任务的 36 种失败模板全部进入默认抽样池，叠布包含布边滑脱、展开不足和折边错位。
 
-`expert_random` 在专家操作中穿插完整的纯随机策略，包含随机开合夹爪。先执行一个专家段，再执行首个随机段。之后每完成一个专家段，以 `expert_random_probability`（默认 0.25）决定是否插入下一段。每段长 `random_preference_frames` 帧，默认 20 帧。随机段结束后从实时状态重新规划专家操作。执行过随机动作且物理状态有效的成功和超时回合均计入此组。
+`expert_random` 在专家操作中穿插完整的纯随机策略，包含随机开合夹爪。先执行一个专家段，再执行首个随机段。之后每完成一个专家段，以 `expert_random_probability`（默认 0.25）决定是否插入下一段。每段长 `random_preference_frames` 帧，默认 20 帧。随机段结束后从实时状态重新规划专家操作。首个随机段前结束的回合也归档，`random_frames` 为零。
 
 通过 `world3d.quotas.expert_random` 和 `expert_random_seconds` 启用，两者默认均为零。以下配置只采 3 条专家＋随机回合，可与 `--tasks` 一起使用。
 

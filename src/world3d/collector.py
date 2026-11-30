@@ -34,6 +34,7 @@ from .tasks import TaskPolicy
 
 GROUPS=('expert','expert_mixed','random','expert_random')
 FAILURE='failure'
+INVALID_TERMINATIONS=('invalid_workspace','invalid_physics')
 POINT_POS='point_cloud/xyz'
 POINT_COLOR='point_cloud/color'
 ARM_ACTION='robot/cartesian_action'
@@ -59,13 +60,14 @@ def _advance(control,commands,count,counters):
     previous_time=float(data.time)
     for _ in range(count):
         mujoco.mj_step(model,data)
-        if data.time<=previous_time:
+        if not np.isfinite(data.time) or data.time<=previous_time:
             counters['invalid_reason']='invalid_physics'
             return False
         previous_time=float(data.time)
         mujoco.mj_kinematics(model,data)
         if control.outside():
-            counters['invalid_reason']='invalid_workspace'
+            finite=bool(np.isfinite(data.qpos).all() and np.isfinite(data.qvel).all())
+            counters['invalid_reason']='invalid_workspace' if finite else 'invalid_physics'
             return False
         counters['physics_steps']+=1
     if commands is not None:
@@ -169,6 +171,7 @@ def _attempt(cfg,task,attempt_group,seed,path,failure_capacity,*,rgb_worker=None
     last_index=max(1,round(settings['limits'][task]['duration_s']/dt))
     hold=max(1,round(settings['success_hold_s']/dt))
     sustained=0
+    expert=attempt_group=='expert'
     try:
         with world_cameras(model,settings,spec.task,spec.entities) as cameras:
             rgb_scene=SceneBridge(rgb_worker,model,settings) if rgb_worker is not None else None
@@ -178,11 +181,13 @@ def _attempt(cfg,task,attempt_group,seed,path,failure_capacity,*,rgb_worker=None
                 sustained=sustained+1 if metrics['success'] else 0
                 succeeded=sustained>=hold
                 terminal=succeeded or index==last_index
-                outcome='success' if succeeded else 'timeout'
+                status='success' if succeeded else 'timeout'
+                observed=control.observed()
                 if terminal:
-                    action=control.observed()
+                    action=observed
                     commands=None
                 else:
+                    previous_ctrl=data.ctrl.copy()
                     commands=policy.choose(index,metrics)
                     action=control.apply(commands,dt)
                 event={'metrics':metrics,'controller_stage':policy.phase_label,'action_valid':not terminal,
@@ -195,15 +200,30 @@ def _attempt(cfg,task,attempt_group,seed,path,failure_capacity,*,rgb_worker=None
                 if not terminal and policy.random_action is not None:
                     event['random_action']=policy.random_action
                 counters['simulated_frames']+=1
-                if terminal and attempt_group=='expert_random' and not policy.random_frames:
+                if terminal and expert and not succeeded and not failure_capacity:
                     writer.discard()
-                    return None,dict(counters,status='missing_random',seed=seed,discarded=True)
-                mixed_missing=attempt_group=='expert_mixed' and policy.failure_frame is None
-                if terminal and (not succeeded or mixed_missing) and attempt_group in ('expert','expert_mixed') and not failure_capacity:
-                    writer.discard()
-                    return None,dict(counters,status='missing_failure' if succeeded else outcome,seed=seed,discarded=True,
-                                     failure_observed=policy.failure_frame is not None)
+                    return None,dict(counters,status=status,seed=seed,discarded=True)
                 frame,obs=snapshot(model,data,list(spec.entities),'STOP' if terminal else 'CARTESIAN',terminal)
+                if not terminal and not _advance(control,commands,substeps,counters):
+                    status=counters['invalid_reason']
+                    if expert and not failure_capacity:
+                        writer.discard()
+                        return None,dict(counters,status=status,seed=seed,discarded=True)
+                    # End the archive on the last valid output-grid state. The attempted
+                    # action did not produce a valid transition to another output frame.
+                    mujoco.mj_setState(model,data,frame['state'],mujoco.mjtState.mjSTATE_INTEGRATION)
+                    data.ctrl[:]=previous_ctrl
+                    terminal=True
+                    action=observed
+                    frame,obs=snapshot(model,data,list(spec.entities),'STOP',terminal)
+                    event['action_valid']=False
+                    event.pop('requested_grasps',None)
+                    random_action=event.pop('random_action',None)
+                    if attempt_group=='expert_random' and random_action is not None:
+                        policy.random_frames-=1
+                termination='time_limit' if status=='timeout' else status
+                if terminal:
+                    event['termination']=termination
                 fields,force_diagnostics=pad_estimator.estimate(obs,frame['contacts'],{'finger_contact'})
                 force=np.empty((2,2,4),np.float32)
                 local=np.array([force_diagnostics[pad.name]['target_nuv_N'] for pad in spec.surfaces]).reshape(2,2,3)
@@ -211,7 +231,7 @@ def _attempt(cfg,task,attempt_group,seed,path,failure_capacity,*,rgb_worker=None
                 force[:,:,0]=local[:,:,0]
                 force[:,:,1:]=np.einsum('...ij,...kj,...i->...k',pad_bases,rotation,local)
                 positions=obs.site_xpos[control.finger_sites].astype(np.float32)
-                arrays={ARM_ACTION:action,ARM_STATE:control.observed(),
+                arrays={ARM_ACTION:action,ARM_STATE:observed,
                         'robot/finger_contact_force':force,'robot/finger_contact_position':positions,
                         'robot/finger_contact_field':np.stack([fields['force/'+surface.name] for surface in spec.surfaces]
                                                               ).reshape(2,2,*settings['finger_force_resolution'],3)}
@@ -233,22 +253,18 @@ def _attempt(cfg,task,attempt_group,seed,path,failure_capacity,*,rgb_worker=None
                 writer.append(frame,arrays,{},force_diagnostics,calibration,event)
                 if terminal:
                     break
-                if not _advance(control,commands,substeps,counters):
-                    writer.discard()
-                    return None,dict(counters,status=counters['invalid_reason'],seed=seed)
-        eligible=succeeded and (attempt_group!='expert_mixed' or policy.failure_frame is not None)
+        eligible=not expert or succeeded
         if attempt_group=='expert_random':
-            eligible=policy.random_frames>0
             counters['random_frames']=policy.random_frames
-        group=attempt_group if eligible or attempt_group=='random' else FAILURE
+        group=attempt_group if eligible else FAILURE
         writer.set_attributes(group=group,outcome='success' if succeeded else 'failure',
-                              termination='success' if succeeded else 'time_limit',
+                              termination=termination,
                               failure_observed=policy.failure_frame is not None,
                               failure_template=policy.failure_template or '')
         if rgb_worker is not None and rgb_worker.attributes:
             writer.set_attributes(**rgb_worker.attributes)
         writer.attach_bundle(spec,model)
-        return writer,dict(counters,status=outcome,seed=seed,group=group,path=str(path),frames=writer.count,
+        return writer,dict(counters,status=status,seed=seed,group=group,path=str(path),frames=writer.count,
                            quota_eligible=eligible,failure_frame=policy.failure_frame,
                            fault_attempted=policy.fault_attempted,failure_template=policy.failure_template,
                            failure_metrics=policy.failure_metrics,
@@ -272,9 +288,8 @@ def _collect_task_episodes(cfg,task,root,progress,executor,attempt):
     targets.setdefault('expert_random',0)
     counters={group:{'target':targets[group if group!=FAILURE else 'failure_limit'],
                      'counted':0,'attempts':0,'episodes':0,'frames':0,'successes':0,'timeouts':0,
-                     'invalid':0,'discarded':0}
+                     'invalid':0,'invalid_workspace':0,'invalid_physics':0,'discarded':0}
               for group in (*GROUPS,FAILURE)}
-    counters['expert_random']['missing_random']=0
     simulated_frames=0
     failure_saved=0
     pending=None
@@ -298,25 +313,31 @@ def _collect_task_episodes(cfg,task,root,progress,executor,attempt):
 
     for group_id,group in enumerate(GROUPS):
         bucket=counters[group]
+        expert=group=='expert'
+        retries=targets['retries'] if expert else 0
         seconds_key=group+'_seconds'
         target_seconds=targets.get(seconds_key,0)
         by_duration=target_seconds>0
         recorded_intervals=0
         consecutive_failures=0
-        budget=targets[group]*(1+targets['retries'])
+        budget=targets[group]*(1+retries)
         for index in count() if by_duration else range(budget):
-            if bucket['counted']>=targets[group] and recorded_intervals/hz>=target_seconds:
+            completed_rounds=bucket['counted'] if expert else index
+            if completed_rounds>=targets[group] and recorded_intervals/hz>=target_seconds:
                 break
-            if by_duration and consecutive_failures>targets['retries']:
+            if by_duration and consecutive_failures>retries and (expert or index>=budget):
                 break
             seed_sequence=np.random.SeedSequence([cfg['simulation']['seed'],list(settings['limits']).index(task),group_id,index])
             seed=int(seed_sequence.generate_state(1)[0])
             path=root/task/f'{group}_{index:05d}_{seed}.h5'
-            writer,result=attempt(cfg,task,group,seed,path,failure_saved<targets['failure_limit'])
+            writer,result=attempt(cfg,task,group,seed,path,expert and failure_saved<targets['failure_limit'])
             bucket['attempts']+=1
+            if result['status'] in INVALID_TERMINATIONS:
+                bucket['invalid']+=1
+                bucket[result['status']]+=1
             simulated_frames+=result['simulated_frames']
             flush()
-            counted=writer is not None and (group=='random' or result['quota_eligible'])
+            counted=writer is not None and (not expert or result['quota_eligible'])
             if writer is not None:
                 failure_saved+=result['group']==FAILURE
                 if counted:
@@ -328,13 +349,10 @@ def _collect_task_episodes(cfg,task,root,progress,executor,attempt):
                     pending=executor.submit(writer.finish,result['status'],result),result
             else:
                 bucket['discarded']+=bool(result.get('discarded'))
-                bucket['invalid']+=result['status'] in ('invalid_workspace','invalid_physics')
-                if result['status']=='missing_random':
-                    bucket['missing_random']+=1
             if by_duration:
                 intervals=result['frames']-1 if counted else 0
                 recorded_intervals+=intervals
-                quota_advanced=intervals>0 or (counted and bucket['counted']<=targets[group])
+                quota_advanced=intervals>0 or (expert and counted and bucket['counted']<=targets[group])
                 consecutive_failures=0 if quota_advanced else consecutive_failures+1
             if progress:
                 attempts=str(index+1) if by_duration else f'{index+1}/{budget}'
@@ -363,7 +381,7 @@ def collect_world3d(cfg,progress=print):
     cfg=deepcopy(cfg)
     settings=cfg['world3d']
     if cfg['storage']['write_mode']!='episode':
-        raise ValueError('collect-3d 的成功配额需要 storage.write_mode=episode')
+        raise ValueError('collect-3d 需要 storage.write_mode=episode')
     if cfg['simulation']['physics_hz']%settings['frame_hz']:
         raise ValueError('simulation.physics_hz 必须为 world3d.frame_hz 的整数倍')
     cfg['simulation'].update(frame_hz=settings['frame_hz'],end_on_success=True)

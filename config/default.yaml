@@ -247,7 +247,7 @@ world3d:
   # 混合专家按回合种子从对应列表抽一个。只配一个名称可定向采集该失败。
   failure_templates:
     assembly: [off_axis_insertion, shallow_seating, plug_grasp_miss, plug_dropped, tilted_plug, socket_shifted]
-    cloth: [missed_edge, skewed_pull, both_edges_missed]
+    cloth: [missed_edge, skewed_pull, both_edges_missed, edge_slipped, incomplete_unfold, misregistered_fold]
     pusht: [off_center_push, short_push, missed_contact, wrong_direction_push, sideways_push, overshoot_target]
     box: [partial_close_stop, lost_lid_support, missed_lid_contact, one_sided_support, stalled_hinge_under_load, contact_wrong_surface]
     rope: [missed_eye, short_thread, rope_end_grasp_miss, lost_anchor_hold, withdraw_after_crossing,
@@ -309,8 +309,8 @@ world3d:
     expert_seconds: 0.0
     expert_mixed_seconds: 0.0
     expert_random_seconds: 0.0
-    retries: 4  # 时长配额启用时，每次成功后重新获得这组重试次数
-    failure_limit: 3  # 两种专家共用的失败留存上限
+    retries: 4  # 仅纯专家重试；时长配额下每次推进配额后恢复重试预算
+    failure_limit: 3  # 每项任务的纯专家失败留存上限
   # duration_s 是回合上限。可用 quotas 覆盖组别配额，也可用 lower/upper 覆盖共享边界。
   limits:
     assembly: {duration_s: 45.0, quotas: {}}
