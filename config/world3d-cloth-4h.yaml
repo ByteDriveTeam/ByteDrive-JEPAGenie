@@ -24,10 +24,10 @@ world3d:
     wrist_right: {modalities: [], every: 5}
   quotas:
     expert: 1
-    expert_seconds: 7200
+    expert_seconds: 1800
     expert_mixed: 1
     expert_mixed_seconds: 7200
     expert_random: 1
-    expert_random_seconds: 7200
+    expert_random_seconds: 1800
     random: 0
     failure_limit: 0
