@@ -1,19 +1,33 @@
-# 叠布纯专家与混合专家各 2 小时仿真数据，记录五路 RGB、点云和指腹接触力。
+# 叠布纯专家、混合专家、专家＋随机各 2 小时仿真数据，共 6 小时。
+# 归档原始物理状态、彩色点云、双臂动作、末端状态和指腹接触力。
+simulation:
+  physics_hz: 450  # 每秒积分 450 步，每个状态记录间隔包含 9 步
+
 world3d:
-  output: datasets_output/world3d-cloth-4h
+  output: datasets_output/world3d-cloth-6h
   tasks: [cloth]
-  rgb_backend: godot  # 使用默认 Godot 设置；可覆盖为 opengl 或 blender
-  point_cloud: {mode: depth}  # 临时深度用于点云反投影
+  rgb_backend: godot  # 点云着色使用 Godot RGB
+  frame_hz: 50  # 记录物理状态和 robot/ 数组的频率
+  record_robot_arrays: true  # 归档双臂动作、末端状态与指腹接触力
+  limits:
+    cloth: {duration_s: 10.0}  # 单回合仿真时长上限，提前成功时结束
+  point_cloud:
+    mode: depth  # 反投影五路临时 RGB-D，保存 XYZ 与逐点 RGB
+    depth_every: 5  # 每五个状态帧采样一次，即 10 Hz，末帧补采
+    cameras: [overhead, front_left, front_right, wrist_left, wrist_right]
+  # modalities: [] 关闭各路图像存档。every 用于按需重建图像的帧间隔。
   cameras:
-    overhead: {modalities: [rgb]}
-    front_left: {modalities: [rgb]}
-    front_right: {modalities: [rgb]}
-    wrist_left: {modalities: [rgb]}
-    wrist_right: {modalities: [rgb]}
+    overhead: {modalities: [], every: 5}
+    front_left: {modalities: [], every: 5}
+    front_right: {modalities: [], every: 5}
+    wrist_left: {modalities: [], every: 5}
+    wrist_right: {modalities: [], every: 5}
   quotas:
     expert: 1
     expert_seconds: 7200
     expert_mixed: 1
     expert_mixed_seconds: 7200
+    expert_random: 1
+    expert_random_seconds: 7200
     random: 0
     failure_limit: 0

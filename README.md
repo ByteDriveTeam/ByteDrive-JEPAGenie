@@ -78,7 +78,7 @@ Blender 使用 MuJoCo 的同帧状态和相机标定生成 RGB。深度、有效
 
 四组都在达到任务成功条件时结束当前回合。纯专家只累计成功轨迹，`retries` 和 `failure_limit` 只用于纯专家。混合专家、纯随机和专家＋随机各自归档成功、超时和提前中止前的有效轨迹。固定回合数模式每个名额独立尝试一次，时长模式继续采新回合直到达到目标，在用完计划回合数后遇到零时长进展就结束。预沉降阶段中止且尚无记录帧时，运行报告记录原因和剩余配额。
 
-`config/world3d-cloth-4h.yaml` 使用五路 Godot RGB，只采叠布。纯专家累计两小时成功轨迹，混合专家累计两小时已归档轨迹。
+`config/world3d-cloth-4h.yaml` 归档叠布的原始物理状态、彩色点云、双臂动作、末端状态和指腹接触力。每回合最多 10 个仿真秒，物理步进为 450 Hz，物理状态和 `robot/` 数组记录为 50 Hz，点云采样为 10 Hz。五路相机临时生成 Godot RGB 和 MuJoCo 深度，用于点云坐标与着色。纯专家累计两小时成功轨迹，混合专家和专家＋随机分别累计两小时已归档轨迹，共六小时仿真数据。沿用原配置文件名，输出写入 `datasets_output/world3d-cloth-6h`。
 
 ```powershell
 .\.venv\Scripts\python.exe -B -m src.cli collect-3d --config config/world3d-cloth-4h.yaml

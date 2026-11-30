@@ -134,9 +134,11 @@ def _attempt(cfg,task,attempt_group,seed,path,failure_capacity,*,rgb_worker=None
         minimum_z=settings['rope_pickup_minimum_z_m']
     control_settings={**settings,'servo':{**settings['servo'],'jaw_open_m':opening}}
     control=ArmControl(model,data,control_settings,workspace,minimum_z_m=minimum_z)
-    pad_estimator=ForceEstimator(model,spec.surfaces,cfg['force'])
-    pad_bases=np.asarray([[pad.normal,pad.u,pad.v] for pad in spec.surfaces]).reshape(2,2,3,3)
-    pad_bases[:,:,0]*=-1
+    record_robot_arrays=settings.get('record_robot_arrays',True)
+    if record_robot_arrays:
+        pad_estimator=ForceEstimator(model,spec.surfaces,cfg['force'])
+        pad_bases=np.asarray([[pad.normal,pad.u,pad.v] for pad in spec.surfaces]).reshape(2,2,3,3)
+        pad_bases[:,:,0]*=-1
     control.initialize()
     counters={'physics_steps':0,'simulated_frames':0,'point_s':0.,'render_s':0.}
     if not _advance(control,None,round(simulation['settle_s']*simulation['physics_hz']),counters):
@@ -224,17 +226,20 @@ def _attempt(cfg,task,attempt_group,seed,path,failure_capacity,*,rgb_worker=None
                 termination='time_limit' if status=='timeout' else status
                 if terminal:
                     event['termination']=termination
-                fields,force_diagnostics=pad_estimator.estimate(obs,frame['contacts'],{'finger_contact'})
-                force=np.empty((2,2,4),np.float32)
-                local=np.array([force_diagnostics[pad.name]['target_nuv_N'] for pad in spec.surfaces]).reshape(2,2,3)
-                rotation=obs.geom_xmat[control.pads].reshape(2,2,3,3)
-                force[:,:,0]=local[:,:,0]
-                force[:,:,1:]=np.einsum('...ij,...kj,...i->...k',pad_bases,rotation,local)
-                positions=obs.site_xpos[control.finger_sites].astype(np.float32)
-                arrays={ARM_ACTION:action,ARM_STATE:observed,
-                        'robot/finger_contact_force':force,'robot/finger_contact_position':positions,
-                        'robot/finger_contact_field':np.stack([fields['force/'+surface.name] for surface in spec.surfaces]
-                                                              ).reshape(2,2,*settings['finger_force_resolution'],3)}
+                arrays={}
+                force_diagnostics={}
+                if record_robot_arrays:
+                    fields,force_diagnostics=pad_estimator.estimate(obs,frame['contacts'],{'finger_contact'})
+                    force=np.empty((2,2,4),np.float32)
+                    local=np.array([force_diagnostics[pad.name]['target_nuv_N'] for pad in spec.surfaces]).reshape(2,2,3)
+                    rotation=obs.geom_xmat[control.pads].reshape(2,2,3,3)
+                    force[:,:,0]=local[:,:,0]
+                    force[:,:,1:]=np.einsum('...ij,...kj,...i->...k',pad_bases,rotation,local)
+                    positions=obs.site_xpos[control.finger_sites].astype(np.float32)
+                    arrays={ARM_ACTION:action,ARM_STATE:observed,
+                            'robot/finger_contact_force':force,'robot/finger_contact_position':positions,
+                            'robot/finger_contact_field':np.stack([fields['force/'+surface.name] for surface in spec.surfaces]
+                                                                  ).reshape(2,2,*settings['finger_force_resolution'],3)}
                 calibration=cameras.calibration(obs)
                 sample_depth=depth_cloud is not None and (index%point_settings['depth_every']==0 or terminal)
                 start=time.perf_counter()

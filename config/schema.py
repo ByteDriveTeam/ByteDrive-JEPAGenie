@@ -277,6 +277,8 @@ def _validate_world3d(settings,positive):
         positive(settings['max_joint_target_speed_rad_s'],'world3d.max_joint_target_speed_rad_s')
     if any(type(settings[key]) is not int for key in ('frame_hz','max_points')):
         raise ValueError('world3d.frame_hz 与 max_points 必须为整数')
+    if type(settings.get('record_robot_arrays',True)) is not bool:
+        raise ValueError('world3d.record_robot_arrays 必须为布尔值')
     servo=settings['servo']
     if not isinstance(servo['position_gains'],list) or len(servo['position_gains'])!=6:
         raise ValueError('world3d.servo.position_gains 必须对应六个关节')

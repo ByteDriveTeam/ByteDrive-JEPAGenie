@@ -209,6 +209,7 @@ world3d:
   blender_gpu_backend: auto  # auto 由 Blender 选择，也可显式配置 opengl 或 vulkan
   tasks: [assembly, cloth, pusht, box, rope, marker]
   frame_hz: 50  # 动作、关节状态和指端力的记录频率，须整除 simulation.physics_hz
+  record_robot_arrays: true  # 归档 robot/ 下的末端动作、状态及指腹力数组
   success_hold_s: 0.20  # 成功判据连续满足该时长后结束回合
   phase_timeout_s: 5.0  # 专家策略单阶段的推进时限
   max_speed_m_s: 0.18  # 末端平移限速
