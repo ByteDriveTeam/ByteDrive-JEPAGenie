@@ -83,6 +83,10 @@ class ExternalRGBWorker:
         return reply
 
     def _request(self,kind,data):
+        self._send_request(kind,data)
+        return self._reply()
+
+    def _send_request(self,kind,data):
         payload=json.dumps(data,separators=(',',':'),allow_nan=False).encode('utf-8')
         self._write_request(payload)
         try:
@@ -90,16 +94,19 @@ class ExternalRGBWorker:
             self.process.stdin.flush()
         except OSError:
             raise RuntimeError(f'{self.engine} 后台进程停止响应\n'+'\n'.join(self._log)) from None
-        return self._reply()
 
-    def render(self,scene,definition,frame):
+    def render(self,scene,definition,frame,*,during_render=None):
+        """同一进程只处理一个请求，可在等帧期间执行调用方的同帧工作。"""
         if self.process is None:
             self._start()
         try:
             if self.active_scene is not scene:
                 self._request('scene',self._prepare_definition(definition()))
                 self.active_scene=scene
-            reply=self._request('frame',frame)
+            self._send_request('frame',self._prepare_frame(frame))
+            if during_render is not None:
+                during_render()
+            reply=self._reply()
             if 'gpu' in reply:
                 self.gpu_info=reply['gpu']
                 actual=self.gpu_info['backend']
@@ -115,6 +122,9 @@ class ExternalRGBWorker:
 
     def _prepare_definition(self,definition):
         return definition
+
+    def _prepare_frame(self,frame):
+        return frame
 
     def _write_request(self,payload):
         with gzip.open(self.path/'request.json.gz','wb',compresslevel=1) as stream:

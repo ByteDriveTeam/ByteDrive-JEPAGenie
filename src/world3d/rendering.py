@@ -44,6 +44,8 @@ class SceneBridge:
         mujoco.mjv_defaultFreeCamera(model,self.camera)
         self.cloth_uv=cloth_uv(settings['cloth']['mesh_size']) if 2 in model.flex_dim else None
         self.rope=1 in model.flex_dim
+        self._binary_cloth=getattr(worker,'binary_cloth',False)
+        self.overlap_geometry=getattr(worker,'overlap_geometry',False)
         self._geometry_key=None
         self._scene_token=object()
 
@@ -115,9 +117,12 @@ class SceneBridge:
             points=data.flexvert_xpos
             nearest=np.argmin(((vertices[:,None,:]-points[None,:,:])**2).sum(axis=2),axis=1)
             uv=self.cloth_uv[nearest].ravel()
+        if self._binary_cloth:
+            return vertices,normals,uv
         return vertices.ravel().tolist(),normals.tolist(),uv.tolist()
 
-    def render(self,data,calibration):
+    def render(self,data,calibration,*,during_render=None):
+        """提交同一物理状态下的场景和指定相机，返回相机名到 RGB 的映射。"""
         mujoco.mjv_updateScene(self.model,data,self.option,None,self.camera,
                               mujoco.mjtCatBit.mjCAT_ALL,self.scene)
         visible=[geom for geom in self.scene.geoms[:self.scene.ngeom] if geom.objtype==_GEOM and geom.rgba[3]>0]
@@ -135,7 +140,9 @@ class SceneBridge:
             poses.extend(self._rope_poses(data))
         frame={'geoms':poses,'cloth':self._cloth_pose(data,count) if count else None,
                'light_directions':data.light_xdir.tolist(),'cameras':list(calibration.values())}
-        return dict(zip(calibration,self.worker.render(self._scene_token,lambda:self._definition(visible,count),frame)))
+        options={'during_render':during_render} if during_render is not None else {}
+        images=self.worker.render(self._scene_token,lambda:self._definition(visible,count),frame,**options)
+        return dict(zip(calibration,images))
 
 
 def render_cameras(cameras,scene,data,names,modalities,calibration):
@@ -145,17 +152,26 @@ def render_cameras(cameras,scene,data,names,modalities,calibration):
     result={}
     masks={}
     geometry=set(modalities)-{'rgb'}
-    for name in names:
-        crop=cameras.cameras[name].get('clip_workspace',False)
-        needed=geometry|({'depth'} if crop else set())
-        raw=cameras.render(data,needed,camera_names=(name,)) if needed else {}
-        if crop:
-            masks[name]=raw[name+'/depth_valid']
-        if 'depth' not in geometry:
-            raw.pop(name+'/depth',None)
-            raw.pop(name+'/depth_valid',None)
-        result.update(raw)
-    for name,rgb in scene.render(data,{name:calibration[name] for name in names}).items():
+
+    def render_geometry():
+        for name in names:
+            crop=cameras.cameras[name].get('clip_workspace',False)
+            needed=geometry|({'depth'} if crop else set())
+            raw=cameras.render(data,needed,camera_names=(name,)) if needed else {}
+            if crop:
+                masks[name]=raw[name+'/depth_valid']
+            if 'depth' not in geometry:
+                raw.pop(name+'/depth',None)
+                raw.pop(name+'/depth_valid',None)
+            result.update(raw)
+
+    selected={name:calibration[name] for name in names}
+    if getattr(scene,'overlap_geometry',False):
+        images=scene.render(data,selected,during_render=render_geometry)
+    else:
+        render_geometry()
+        images=scene.render(data,selected)
+    for name,rgb in images.items():
         if name in masks:
             rgb[~masks[name]]=0
         result[name+'/rgb']=rgb

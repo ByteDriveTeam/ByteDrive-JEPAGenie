@@ -1,4 +1,4 @@
-"""验证三后端共用的数据契约、Godot 配置、失败回收和重建/导出选择。
+"""验证三后端共用的数据契约、Godot 传输、失败回收和重建/导出选择。
 
 模块: tests/test_godot.py
 依赖: pytest, mujoco, numpy, config, data, src.world3d, src.reconstruction, vis
@@ -86,6 +86,83 @@ def test_godot_process_exit_reports_error_and_cleans_up(tmp_path,monkeypatch):
     with pytest.raises(RuntimeError,match='Godot 后台进程'):
         worker.render(object(),lambda:{'meshes':{}},{})
     assert observed['process'].poll()==17 and not observed['path'].exists()
+
+
+def test_godot_packs_cloth_textures_in_shader_order(tmp_path):
+    worker=GodotWorker(tmp_path/'unused.exe',load_config()['world3d']['godot'])
+    worker.path=tmp_path
+    vertices=np.arange(1026*3,dtype=np.float32).reshape(-1,3)
+    normals=-vertices
+    uv=np.arange(1026*2,dtype=np.float32).reshape(-1,2)/2048
+    frame={'cloth':(vertices,normals,uv.ravel())}
+    metadata=worker._prepare_frame(frame)['cloth']
+    assert metadata=={'width':1024,'height':2,'count':1026,
+                      'lower':vertices[0].tolist(),'upper':vertices[-1].tolist()}
+    positions,normal_data=np.fromfile(tmp_path/'cloth.bin',dtype='<f4').reshape(2,2048,4)
+    np.testing.assert_array_equal(positions[:1026],np.column_stack((vertices,uv[:,0])))
+    np.testing.assert_array_equal(normal_data[:1026],np.column_stack((normals,uv[:,1])))
+    assert not positions[1026:].any() and not normal_data[1026:].any()
+    assert frame['cloth'][0] is vertices
+
+
+def test_godot_rgb_buffer_splits_mixed_cameras_into_writable_arrays(tmp_path):
+    worker=GodotWorker(tmp_path/'unused.exe',load_config()['world3d']['godot'])
+    worker.path=tmp_path
+    frame={'cameras':[{'width':2,'height':3},{'width':3,'height':1}]}
+    path=tmp_path/'frame.rgb'
+    path.write_bytes(bytes(range(27)))
+    first,second=worker._read_images(frame)
+    np.testing.assert_array_equal(first,np.arange(18,dtype=np.uint8).reshape(3,2,3))
+    np.testing.assert_array_equal(second,np.arange(18,27,dtype=np.uint8).reshape(1,3,3))
+    first[:]=0
+    assert not first.any() and second[0,0,0]==18 and not path.exists()
+    path.write_bytes(bytes(26))
+    with pytest.raises(RuntimeError,match='载荷长度'):
+        worker._read_images(frame)
+
+
+def test_godot_recovers_after_same_frame_geometry_fails(tmp_path,monkeypatch):
+    from src.world3d import rgb_worker
+    executable=tmp_path/'Godot.exe'
+    executable.touch()
+    original=rgb_worker.subprocess.Popen
+    observed=[]
+    script="""
+from pathlib import Path
+import json
+import sys
+
+def reply(**values):
+    print('3DWS_GODOT ' + json.dumps(values), flush=True)
+
+reply(version='test')
+for line in sys.stdin:
+    if line.strip() == 'frame':
+        Path('frame.rgb').write_bytes(bytes([3, 5, 7]))
+    reply(ok=True)
+"""
+    def substitute(args,**kwargs):
+        process=original([sys.executable,'-B','-c',script],**kwargs)
+        observed.append((process,Path(kwargs['cwd'])))
+        return process
+    monkeypatch.setattr(rgb_worker.subprocess,'Popen',substitute)
+    frame={'cloth':None,'cameras':[{'width':1,'height':1}]}
+    worker=GodotWorker(executable,load_config()['world3d']['godot'])
+    scene=object()
+
+    def fail():
+        raise ValueError('geometry failed')
+
+    try:
+        with pytest.raises(ValueError,match='geometry failed'):
+            worker.render(scene,lambda:{'meshes':{}},frame,during_render=fail)
+        process,path=observed[0]
+        assert process.poll() is not None and not path.exists() and worker.process is None
+        image,=worker.render(scene,lambda:{'meshes':{}},frame)
+        np.testing.assert_array_equal(image,[[[3,5,7]]])
+        assert len(observed)==2
+    finally:
+        worker.close()
 
 
 @pytest.fixture

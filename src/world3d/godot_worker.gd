@@ -1,7 +1,11 @@
 # 模块: src/world3d/godot_worker.gd
 # 职责: 常驻 RGB 渲染进程；共用静态网格，更新刚体、绳索和布料，不运行物理。
-# 配置: scene 请求中的 world3d.godot；所有输入、返回图像位于临时项目。
+# 依赖: Godot RenderingServer、RenderingDevice、godot_cloth.gdshader。
+# 配置: scene 请求中的 world3d.godot。
+# 接口: stdin scene/frame；在临时项目读取 request.json、cloth.bin 并写入 frame.rgb。
 extends SceneTree
+
+signal batch_ready(pixels: PackedByteArray)
 
 var directory: String
 var input_thread: Thread
@@ -15,8 +19,8 @@ var cloth: MeshInstance3D
 var cloth_material: ShaderMaterial
 var position_texture: ImageTexture
 var normal_texture: ImageTexture
-var cloth_texture_width: int
-var cloth_texture_height: int
+var readback_texture := RID()
+var readback_size := Vector2i.ZERO
 
 func vec(value: Array) -> Vector3:
 	return Vector3(value[0],value[1],value[2])
@@ -54,7 +58,12 @@ func read_requests() -> void:
 
 func stop() -> void:
 	input_thread.wait_to_finish()
-	quit()
+	RenderingServer.call_on_render_thread(finish_rendering)
+
+func finish_rendering() -> void:
+	if readback_texture.is_valid():
+		RenderingServer.get_rendering_device().free_rid(readback_texture)
+	call_deferred("quit")
 
 func handle_request(command: String) -> void:
 	var parser := JSON.new()
@@ -176,39 +185,35 @@ func build_scene(source: Dictionary) -> void:
 		scene.add_child(lamp)
 		lamps.append(lamp)
 
-func update_cloth(frame: Array) -> void:
-	var count: int = frame[1].size()
-	var vertices := PackedVector3Array()
-	var indices := PackedInt32Array()
-	var positions := PackedFloat32Array()
-	var normals := PackedFloat32Array()
-	if position_texture==null:
-		cloth_texture_width=mini(count,1024)
-		cloth_texture_height=ceili(float(count)/cloth_texture_width)
-	positions.resize(cloth_texture_width*cloth_texture_height*4)
-	normals.resize(positions.size())
-	var lower := Vector3(INF,INF,INF)
-	var upper := -lower
-	for index in count:
-		var point := Vector3(frame[0][3*index],frame[0][3*index+1],frame[0][3*index+2])
-		lower=lower.min(point)
-		upper=upper.max(point)
-		for axis in 3:
-			positions[4*index+axis]=point[axis]
-			normals[4*index+axis]=frame[1][index][axis]
-		positions[4*index+3]=frame[2][2*index]
-		normals[4*index+3]=frame[2][2*index+1]
-		if position_texture==null:
-			vertices.append(point)
-			indices.append(index+([0,1,-1][index%3]))
-	var position_image := Image.create_from_data(cloth_texture_width,cloth_texture_height,false,Image.FORMAT_RGBAF,positions.to_byte_array())
-	var normal_image := Image.create_from_data(cloth_texture_width,cloth_texture_height,false,Image.FORMAT_RGBAF,normals.to_byte_array())
+func update_cloth(frame: Dictionary) -> bool:
+	var width: int = frame["width"]
+	var height: int = frame["height"]
+	var bytes_per_texture := width * height * 16
+	var data := FileAccess.get_file_as_bytes(directory.path_join("cloth.bin"))
+	if data.size() != bytes_per_texture * 2:
+		return false
+	var positions := data.slice(0, bytes_per_texture)
+	var position_image := Image.create_from_data(width, height, false, Image.FORMAT_RGBAF, positions)
+	var normal_image := Image.create_from_data(width, height, false, Image.FORMAT_RGBAF, data.slice(bytes_per_texture))
 	if position_texture==null:
 		position_texture=ImageTexture.create_from_image(position_image)
 		normal_texture=ImageTexture.create_from_image(normal_image)
 		cloth_material.set_shader_parameter("vertex_positions",position_texture)
 		cloth_material.set_shader_parameter("vertex_normals",normal_texture)
-		cloth_material.set_shader_parameter("texture_width",cloth_texture_width)
+		cloth_material.set_shader_parameter("texture_width",width)
+		var count: int = frame["count"]
+		var values := positions.to_float32_array()
+		var vertices := PackedVector3Array()
+		vertices.resize(count)
+		for index in count:
+			var offset := index * 4
+			vertices[index] = Vector3(values[offset], values[offset + 1], values[offset + 2])
+		var indices := PackedInt32Array()
+		indices.resize(count)
+		for index in range(0, count, 3):
+			indices[index] = index
+			indices[index + 1] = index + 2
+			indices[index + 2] = index + 1
 		var arrays: Array = []
 		arrays.resize(Mesh.ARRAY_MAX)
 		arrays[Mesh.ARRAY_VERTEX]=vertices
@@ -219,7 +224,87 @@ func update_cloth(frame: Array) -> void:
 	else:
 		position_texture.update(position_image)
 		normal_texture.update(normal_image)
+	var lower := vec(frame["lower"])
+	var upper := vec(frame["upper"])
 	cloth.custom_aabb=AABB(lower,upper-lower).grow(0.002)
+	return true
+
+func copy_view_targets(textures: Array[RID], size: Vector2i) -> PackedByteArray:
+	# 在渲染线程复制原始纹素，保留原有颜色编码和透明像素的 RGB。
+	var device := RenderingServer.get_rendering_device()
+	var combined := Vector2i(size.x, size.y * textures.size())
+	var limit := device.limit_get(RenderingDevice.LIMIT_MAX_TEXTURE_SIZE_2D)
+	if maxi(combined.x, combined.y) > limit:
+		return PackedByteArray()
+	var sources: Array[RID] = []
+	for texture in textures:
+		var source := RenderingServer.texture_get_rd_texture(texture)
+		if not device.texture_is_valid(source):
+			return PackedByteArray()
+		var spec := device.texture_get_format(source)
+		if (spec.format != RenderingDevice.DATA_FORMAT_R8G8B8A8_UNORM
+				or spec.samples != RenderingDevice.TEXTURE_SAMPLES_1
+				or not (spec.usage_bits & RenderingDevice.TEXTURE_USAGE_CAN_COPY_FROM_BIT)):
+			return PackedByteArray()
+		sources.append(source)
+	if combined != readback_size:
+		if readback_texture.is_valid():
+			device.free_rid(readback_texture)
+		var spec := RDTextureFormat.new()
+		spec.width = combined.x
+		spec.height = combined.y
+		spec.format = RenderingDevice.DATA_FORMAT_R8G8B8A8_UNORM
+		spec.usage_bits = RenderingDevice.TEXTURE_USAGE_CAN_COPY_TO_BIT | RenderingDevice.TEXTURE_USAGE_CAN_COPY_FROM_BIT
+		readback_texture = device.texture_create(spec, RDTextureView.new())
+		readback_size = combined if readback_texture.is_valid() else Vector2i.ZERO
+		if not readback_texture.is_valid():
+			return PackedByteArray()
+	for index in sources.size():
+		var error := device.texture_copy(sources[index], readback_texture, Vector3.ZERO,
+			Vector3(0, index * size.y, 0), Vector3(size.x, size.y, 1), 0, 0, 0, 0)
+		if error != OK:
+			return PackedByteArray()
+	return device.texture_get_data(readback_texture, 0)
+
+func batch_rgb() -> PackedByteArray:
+	if views.size() < 2 or RenderingServer.get_current_rendering_driver_name() != "vulkan":
+		return PackedByteArray()
+	var size: Vector2i = views[0].size
+	var textures: Array[RID] = []
+	for view in views:
+		if view.size != size:
+			return PackedByteArray()
+		textures.append(view.get_texture().get_rid())
+	RenderingServer.call_on_render_thread(func():
+		call_deferred("emit_signal", "batch_ready", copy_view_targets(textures, size))
+	)
+	var data: PackedByteArray = await batch_ready
+	var height := size.y * textures.size()
+	if data.size() != size.x * height * 4:
+		return PackedByteArray()
+	var image := Image.create_from_data(size.x, height, false, Image.FORMAT_RGBA8, data)
+	image.convert(Image.FORMAT_RGB8)
+	return image.get_data()
+
+func write_rgb() -> bool:
+	var pixels: PackedByteArray = await batch_rgb()
+	var file := FileAccess.open(directory.path_join("frame.rgb"), FileAccess.WRITE)
+	if file == null:
+		return false
+	if pixels.is_empty():
+		for view in views:
+			var image: Image = view.get_texture().get_image()
+			if image == null or image.get_size() != view.size:
+				file.close()
+				return false
+			image.convert(Image.FORMAT_RGB8)
+			file.store_buffer(image.get_data())
+	else:
+		file.store_buffer(pixels)
+	file.flush()
+	var error := file.get_error()
+	file.close()
+	return error == OK
 
 func ensure_views(calibrations: Array) -> void:
 	while views.size()>calibrations.size():
@@ -252,8 +337,9 @@ func render_frame(frame: Dictionary) -> void:
 		pose(node,item[1],item[2])
 		if item[3]!=null:
 			node.scale=vec(item[3])
-	if cloth!=null:
-		update_cloth(frame["cloth"])
+	if cloth!=null and not update_cloth(frame["cloth"]):
+		reply({"error":"Invalid cloth texture payload"})
+		return
 	for index in lamps.size():
 		var direction := vec(frame["light_directions"][index]).normalized()
 		var up := Vector3(0,0,1) if absf(direction.z)<0.95 else Vector3(0,1,0)
@@ -264,13 +350,7 @@ func render_frame(frame: Dictionary) -> void:
 		for view in views:
 			view.render_target_update_mode=SubViewport.UPDATE_ONCE
 		await RenderingServer.frame_post_draw
-	for index in views.size():
-		var image: Image = views[index].get_texture().get_image()
-		image.convert(Image.FORMAT_RGB8)
-		var file := FileAccess.open(directory.path_join("%d.rgb"%index),FileAccess.WRITE)
-		if file==null:
-			reply({"error":"Cannot write RGB buffer"})
-			return
-		file.store_buffer(image.get_data())
-		file.close()
+	if not await write_rgb():
+		reply({"error":"Cannot read view textures or write RGB buffer"})
+		return
 	reply({"ok":true,"gpu":gpu_info()})

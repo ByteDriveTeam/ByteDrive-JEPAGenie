@@ -1,4 +1,4 @@
-"""把 MuJoCo 同帧场景发送给常驻 Godot，并读回可写 RGB 数组。
+"""将同帧场景和布料纹理发送给常驻 Godot，并读回可写 RGB 数组。
 
 模块: src/world3d/godot.py
 依赖: numpy, config, src.world3d.rgb_worker, 标准库
@@ -38,15 +38,19 @@ def mesh_corner_normals(vertices,faces):
 
 
 class GodotWorker(ExternalRGBWorker):
-    """惰性启动 Godot，复用场景与多视口，使用 JSON 请求和原始 RGB 返回。"""
+    """复用 Godot 场景和视口，通过临时项目交换请求、布料纹理和 RGB。"""
     engine='Godot'
     prefix='3DWS_GODOT '
+    binary_cloth=True
 
     def __init__(self,executable,settings):
         super().__init__(settings['timeout_s'])
         self.executable=project_path(executable)
         self.settings=settings.copy()
         self.gpu_backend=settings['rendering_driver']
+        # 保留其他图形后端原有的提交顺序，并行增益在默认 Vulkan 路径验证。
+        self.overlap_geometry=(self.gpu_backend=='vulkan' and
+                               settings['rendering_method']=='forward_plus')
 
     def _command(self):
         if not self.executable.is_file():
@@ -74,16 +78,40 @@ class GodotWorker(ExternalRGBWorker):
     def _write_request(self,payload):
         (self.path/'request.json').write_bytes(payload)
 
+    def _prepare_frame(self,frame):
+        if frame['cloth'] is None:
+            return frame
+        vertices,normals,uv=frame['cloth']
+        vertices=np.asarray(vertices,dtype='<f4').reshape(-1,3)
+        count=len(vertices)
+        width=min(count,1024)
+        height=(count+width-1)//width
+        uv=np.asarray(uv,dtype='<f4').reshape(-1,2)
+        # 纹理的前三通道为 xyz，两个 alpha 通道分别保存 u 和 v。
+        textures=np.zeros((2,width*height,4),dtype='<f4')
+        textures[0,:count,:3]=vertices
+        textures[1,:count,:3]=normals
+        textures[:,:count,3]=uv.T
+        if not np.isfinite(textures).all():
+            raise ValueError('Godot 布料顶点、法线及 UV 必须为有限值')
+        textures.tofile(self.path/'cloth.bin')
+        return {**frame,'cloth':{
+            'width':width,'height':height,'count':count,
+            'lower':vertices.min(axis=0).tolist(),'upper':vertices.max(axis=0).tolist()}}
+
     def _read_images(self,frame):
+        path=self.path/'frame.rgb'
+        pixels=np.fromfile(path,dtype=np.uint8)
+        sizes=[camera['width']*camera['height']*3 for camera in frame['cameras']]
+        expected=sum(sizes)
+        if pixels.size!=expected:
+            raise RuntimeError(f'Godot 返回意外 RGB 载荷长度: {pixels.size}，预期 {expected}')
+        path.unlink()
         images=[]
-        for index,camera in enumerate(frame['cameras']):
-            path=self.path/f'{index}.rgb'
-            pixels=np.fromfile(path,dtype=np.uint8)
-            expected=camera['width']*camera['height']*3
-            if pixels.size!=expected:
-                raise RuntimeError(f'Godot 返回意外 RGB 载荷长度: {pixels.size}，预期 {expected}')
-            images.append(pixels.reshape(camera['height'],camera['width'],3))
-            path.unlink()
+        offset=0
+        for camera,size in zip(frame['cameras'],sizes):
+            images.append(pixels[offset:offset+size].reshape(camera['height'],camera['width'],3))
+            offset+=size
         return images
 
     @property
