@@ -43,19 +43,17 @@ class ContactBuffer:
         self.count = torch.zeros(batch, dtype=torch.long, device=example.device)
         self.candidate_overflow = torch.zeros_like(self.count, dtype=torch.bool)
         self.slots = torch.arange(capacity, device=example.device)
+        self.identity = example.new_tensor([1, 0, 0, 0]).expand(batch, 1, 4)
         # 最后一槽是无效行的写入目标，求解从不读取它。
-        self.rows = example.new_zeros((batch, capacity + 1, 6), dtype=torch.long)
-        self.ids = example.new_zeros((batch, capacity + 1, 2), dtype=torch.long)
-        self.weights = example.new_zeros((batch, capacity + 1, 6))
-        self.local = example.new_zeros((batch, capacity + 1, 2, 3))
-        self.normal = example.new_zeros((batch, capacity + 1, 3))
-        self.depth = example.new_zeros((batch, capacity + 1, 1))
-        self.friction = example.new_zeros((batch, capacity + 1, 1))
+        self._indices = example.new_zeros((batch, capacity + 1, 8), dtype=torch.long)
+        self._geometry = example.new_zeros((batch, capacity + 1, 17))
+        self.rows, self.ids = self._indices.split((6, 2), dim=-1)
+        self.weights, local, self.normal, self.depth, self.friction = self._geometry.split((6, 6, 3, 1, 1), dim=-1)
+        self.local = local.unflatten(-1, (2, 3))
 
     def clear(self):
         """开始新的碰撞查询。"""
-        for tensor in (self.count, self.candidate_overflow, self.rows, self.ids, self.weights,
-                       self.local, self.normal, self.depth, self.friction):
+        for tensor in (self.count, self.candidate_overflow, self._indices, self._geometry):
             tensor.zero_()
 
     @property
@@ -68,28 +66,23 @@ class ContactBuffer:
 
     def append(self, a, b, ids, normal, depth, valid, friction):
         """按候选顺序写入，无效或超限项进入零贡献槽。"""
-        offsets = valid.cumsum(1) + self.count[:, None] - 1
-        self.count.add_(valid.sum(1))
+        batch, count = valid.shape
+        if not count:
+            return
+        prefix = valid.cumsum(1)
+        offsets = prefix + self.count[:, None] - 1
+        self.count.add_(prefix[:, -1])
         keep = valid & (offsets < self.capacity)
         index = torch.where(keep, offsets, self.capacity)
-        batch, count = valid.shape
         zero = torch.zeros_like(normal)
-        rows = torch.cat((a.rows.expand(batch, count, 3), b.rows.expand(batch, count, 3)), dim=-1)
-        weights = torch.cat((a.weights.expand(batch, count, 3), -b.weights.expand(batch, count, 3)), dim=-1)
+        rows = torch.cat((a.rows.expand(batch, count, 3), b.rows.expand(batch, count, 3), ids.expand(batch, count, 2)), dim=-1)
         arm_a = zero if a.local is None else a.local
         arm_b = zero if b.local is None else b.local
-        local = torch.stack((arm_a, arm_b), dim=-2)
-        for target, values in ((self.rows, rows), (self.weights, weights), (self.local, local),
-                               (self.ids, ids), (self.normal, normal), (self.depth, depth.unsqueeze(-1)),
-                               (self.friction, friction)):
-            tail = (1,) * (target.ndim - 2)
-            values = values.expand(batch, count, *target.shape[2:])
-            destination = index.reshape(batch, count, *tail).expand_as(values)
-            target.scatter_add_(1, destination, torch.where(keep.reshape(batch, count, *tail), values, 0))
-
-
-def _inverse_inertia(q, diagonal, vector):
-    return rotate(q, diagonal * rotate(conjugate(q), vector))
+        geometry = torch.cat((a.weights.expand(batch, count, 3), -b.weights.expand(batch, count, 3),
+                              arm_a, arm_b, normal, depth.unsqueeze(-1), friction.expand(batch, count, 1)), dim=-1)
+        # 相同目标槽的字段按 dtype 合并写入，求解侧通过视图读取。
+        for target, values in ((self._indices, rows), (self._geometry, geometry)):
+            target.scatter_add_(1, index.unsqueeze(-1).expand_as(values), torch.where(keep.unsqueeze(-1), values, 0))
 
 
 class ContactSolver:
@@ -97,7 +90,8 @@ class ContactSolver:
 
     def __init__(self, buffer, position, orientation, previous, previous_orientation, inverse_mass, inverse_inertia):
         batch, count = buffer.valid.shape
-        self.indices = buffer.rows[:, :count]
+        self.indices = buffer.rows[:, :count].contiguous()
+        self.position_scatter = self.indices.flatten(1).unsqueeze(-1).expand(-1, -1, 3)
         self.body_indices = self.indices[..., ::3].clamp_max(orientation.shape[1])
         self.weights = buffer.weights[:, :count]
         self.normal = buffer.normal[:, :count]
@@ -109,7 +103,7 @@ class ContactSolver:
         self.friction = buffer.friction[:, :count]
         self.normal_lambda = torch.zeros_like(self.friction)
         self.friction_lambda = torch.zeros_like(self.normal)
-        self.identity = orientation.new_tensor([1, 0, 0, 0]).expand(batch, 1, 4)
+        self.identity = buffer.identity
         self.position_delta = torch.zeros_like(position)
         self.orientation_delta = orientation.new_zeros((batch, orientation.shape[1] + 1, 3))
         mass = select_rows(inverse_mass, self.indices)
@@ -134,25 +128,26 @@ class ContactSolver:
         b = -vertices[..., 3:, :].sum(-2) + lever[..., 1, :]
         return a, b, lever, q
 
-    def _effective(self, lever, q, direction):
-        angular = cross(lever, direction.unsqueeze(-2))
-        rot = _inverse_inertia(q, self.inverse_inertia, angular)
-        return self.linear_factor + dot(angular, rot).sum(-2)
+    def _effective(self, lever, inverse_q, directions):
+        angular = cross(lever.unsqueeze(-3), directions.unsqueeze(-2))
+        local = rotate(inverse_q.unsqueeze(-3), angular)
+        # 二次型在惯量对角化的局部系求值，法向和切向共用一组算子。
+        return self.linear_factor + (self.inverse_inertia.unsqueeze(-3) * local.square()).sum(dim=(-2, -1))
 
     def project(self, x, orientation):
         """投影非穿透约束与库仑摩擦锥，原位更新刚软体位置和刚体姿态。"""
         a, b, lever, q = self._anchors(x, orientation)
         difference = a - b
         gap = dot(difference, self.normal) - self.target
-        effective = self._effective(lever, q, self.normal)
+        slip = difference - self.previous_difference
+        slip = slip - dot(slip, self.normal) * self.normal
+        inverse_q = conjugate(q)
+        effective, tangent_effective = self._effective(lever, inverse_q, torch.stack((self.normal, unit(slip)), dim=-2)).split(1, dim=-1)
         active = self.valid & (effective > 1e-20)
         normal_change = (self.normal_lambda - gap / effective.clamp_min(1e-20)).clamp_min(0) - self.normal_lambda
         normal_change = torch.where(active, self.relaxation * normal_change, 0)
         self.normal_lambda.add_(normal_change)
 
-        slip = difference - self.previous_difference
-        slip = slip - dot(slip, self.normal) * self.normal
-        tangent_effective = self._effective(lever, q, unit(slip))
         tangent = self.friction_lambda - self.relaxation * slip / tangent_effective.clamp_min(1e-20)
         limit = self.friction * self.normal_lambda
         scale = (limit / torch.linalg.vector_norm(tangent, dim=-1, keepdim=True).clamp_min(1e-20)).clamp_max(1)
@@ -161,12 +156,11 @@ class ContactSolver:
 
         total = normal_change * self.normal + tangent_change
         per_vertex = self.weights.unsqueeze(-1) * total.unsqueeze(-2)
-        self.position_delta.zero_().scatter_add_(1, self.indices.flatten(1).unsqueeze(-1).expand(-1, -1, 3),
-                                                 per_vertex.flatten(1, 2))
+        self.position_delta.zero_().scatter_add_(1, self.position_scatter, per_vertex.flatten(1, 2))
         x.add_(self.position_delta * self.inverse_mass[None, :, None])
         if orientation.shape[1]:
             torque = cross(lever, torch.stack((total, -total), dim=-2))
-            rotation = _inverse_inertia(q, self.inverse_inertia, torque)
+            rotation = rotate(q, self.inverse_inertia * rotate(inverse_q, torque))
             self.orientation_delta.zero_().scatter_add_(1,
                 self.body_indices.flatten(1).unsqueeze(-1).expand(-1, -1, 3), rotation.flatten(1, 2))
             delta = rotation_quat(self.orientation_delta[:, :-1])

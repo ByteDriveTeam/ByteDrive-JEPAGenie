@@ -139,14 +139,13 @@ def dot_barycentric(weights, points):
     return (weights.unsqueeze(-1) * points).sum(-2)
 
 
-def _edge_distance(a, b, old_a, old_b):
+def _edge_distance(a, b, old_a, old_b, reference):
     point_a, point_b, s, t = closest_edges(a, b)
     wa, wb = torch.stack((1 - s, s), dim=-1), torch.stack((1 - t, t), dim=-1)
     old = dot_barycentric(wa, old_a) - dot_barycentric(wb, old_b)
     edge = unit(a[..., 1, :] - a[..., 0, :])
     axis = unit(cross(edge, b[..., 1, :] - b[..., 0, :]))
     perpendicular = unit(cross(edge, torch.roll(edge, 1, dims=-1)))
-    reference = edge.new_tensor((1, 0, 0))
     fallback = torch.where(dot(perpendicular, perpendicular) > 0, perpendicular, reference)
     length, direction = _normal(point_a - point_b, old, torch.where(dot(axis, axis) > 0, axis, fallback))
     skew = (s > 1e-5) & (s < 1 - 1e-5) & (t > 1e-5) & (t < 1 - 1e-5)
@@ -203,6 +202,13 @@ class CollisionPipeline:
                 _friction(body.thickness_m, cfg.thickness_m),
             ))
         self.has_pairs = bool(self.rigid_pairs or self.soft)
+        self._finite_rigids = {index: len(self.soft) + column for column, index in enumerate(
+            index for index, shape in enumerate(self.rigid) if shape.kind != 'plane')}
+        self._single_xpu = (example.device.type == 'xpu' and example.shape[0] == 1 and bool(self.soft)
+                            and (bool(self._finite_rigids) or len(self.soft) > 1))
+        if self._single_xpu:
+            margins = example.new_tensor([shape.thickness for shape in self.soft] + [0] * len(self._finite_rigids))
+            self._pair_margins = (margins[:len(self.soft), None] + margins[None, :]).unsqueeze(-1)
 
     def _add(self, a, b, entity_a, entity_b, normal, depth, valid):
         mask = valid & (depth > 0) & (dot(normal, normal).squeeze(-1) > 0.5)
@@ -219,13 +225,30 @@ class CollisionPipeline:
         for i, j in self.rigid_pairs:
             self._rigid_pair(world[i], world[j])
         if self.soft:
-            old = [shape.world(previous, previous_orientation) for shape in self.rigid]
+            allowed = self._single_world_pairs(position, world) if self._single_xpu else None
+            old = {}
             for first, soft in enumerate(self.soft):
-                for shape, old_shape in zip(world, old, strict=True):
-                    self._soft_rigid(soft, shape, old_shape, position, previous)
-                for other in self.soft[first:]:
-                    self._soft_pair(soft, other, position, previous)
+                for index, shape in enumerate(world):
+                    column = self._finite_rigids.get(index)
+                    if column is not None:
+                        if allowed is not None and not allowed[first, column]:
+                            continue
+                        if index not in old:
+                            old[index] = shape.shape.world(previous, previous_orientation)
+                    self._soft_rigid(soft, shape, old.get(index), position, previous)
+                for index in range(first, len(self.soft)):
+                    if allowed is None or allowed[first, index]:
+                        self._soft_pair(soft, self.soft[index], position, previous)
         return self.buffer
+
+    def _single_world_pairs(self, position, world):
+        # 单 XPU 环境回读一次物体级掩码，省去明显分离的窄阶段批次。
+        bounds = [_bounds(select_rows(position, soft.points[:, 0], axis=1)) for soft in self.soft]
+        bounds.extend((world[index].low, world[index].high) for index in self._finite_rigids)
+        lows, highs = (torch.cat(values) for values in zip(*bounds, strict=True))
+        count = len(self.soft)
+        overlap = _overlap(lows[:count, None], highs[:count, None], lows, highs, self._pair_margins)
+        return overlap.cpu().numpy()
 
     def _rigid_pair(self, a, b):
         if a.shape.kind == 'plane':
@@ -368,7 +391,7 @@ class CollisionPipeline:
         for ia, ib, valid in self._tiles(edges_a, edges_b, margin, disjoint if a is b else None):
             va, vb = select_rows(ea, ia), select_rows(eb, ib)
             distance, normal, wa, wb = _edge_distance(gather_batch(x, va), gather_batch(x, vb),
-                                                       gather_batch(old, va), gather_batch(old, vb))
+                                                       gather_batch(old, va), gather_batch(old, vb), self._axis)
             self._add(_soft_anchor(va, wa), _soft_anchor(vb, wb), a.entity, b.entity, normal, margin - distance, valid)
 
     def _soft_rigid(self, a, b, old_b, x, old):
@@ -424,7 +447,7 @@ class CollisionPipeline:
             rows = select_rows(a.edges, ia)
             paired = gather_batch(edges, ib)
             distance, normal, wa, wb = _edge_distance(gather_batch(x, rows), paired,
-                                                       gather_batch(old, rows), gather_batch(old_edges, ib))
+                                                       gather_batch(old, rows), gather_batch(old_edges, ib), self._axis)
             point = dot_barycentric(wb, paired)
             self._add(_soft_anchor(rows, wa), b.anchor(point), a.entity, b.shape.entity,
                       normal, a.thickness - distance, valid)

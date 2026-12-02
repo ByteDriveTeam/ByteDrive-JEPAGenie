@@ -49,14 +49,13 @@ def closest_triangle(point, triangle):
     s = dot(cross(u, w), raw_normal) / safe
     plane = torch.cat((1 - t - s, t, s), dim=-1)
     inside = (plane >= 0).all(dim=-1, keepdim=True) & (det > 1e-30)
-    ab, tab = closest_segment(point, a, b)
-    bc, tbc = closest_segment(point, b, c)
-    ca, tca = closest_segment(point, c, a)
+    projected, parameters = closest_segment(point.unsqueeze(-2), triangle, triangle.roll(-1, dims=-2))
+    tab, tbc, tca = parameters.unbind(-1)
     zeros = torch.zeros_like(tab)
     sides = torch.stack((torch.stack((1 - tab, tab, zeros), dim=-1),
                          torch.stack((zeros, 1 - tbc, tbc), dim=-1),
                          torch.stack((tca, zeros, 1 - tca), dim=-1)), dim=-2)
-    distances = (torch.stack((ab, bc, ca), dim=-2) - point.unsqueeze(-2)).square().sum(-1)
+    distances = (projected - point.unsqueeze(-2)).square().sum(-1)
     index = distances.argmin(dim=-1, keepdim=True).unsqueeze(-1).expand(*distances.shape[:-1], 1, 3)
     weights = torch.where(inside, plane, sides.gather(-2, index).squeeze(-2))
     return (triangle * weights.unsqueeze(-1)).sum(dim=-2), weights, unit(raw_normal)

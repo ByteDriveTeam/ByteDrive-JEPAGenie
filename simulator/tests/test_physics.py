@@ -12,6 +12,7 @@ import torch
 from jepagenie_sim import Action, Collider, Mesh, SceneBuilder, Simulator, load_config
 from jepagenie_sim.benchmark import demo_scene
 from jepagenie_sim.elastic import _dihedral
+from jepagenie_sim.geometry import closest_triangle
 
 
 def _config(*, gravity=0, **settings):
@@ -101,6 +102,15 @@ def test_dihedral_gradient_agrees_with_autograd():
     angle, gradient = _dihedral(points)
     expected, = torch.autograd.grad(angle.sum(), points)
     torch.testing.assert_close(gradient, expected, rtol=1e-9, atol=1e-9)
+
+
+def test_triangle_projection_batch_preserves_edge_barycentrics():
+    points = torch.tensor([[.3, -.1, .4], [.7, .7, .1], [-.1, .4, .6], [.2, .3, -.2]])
+    triangles = torch.tensor([[0., 0, 0], [1, 0, 0], [0, 1, 0]]).expand(4, -1, -1)
+    closest, weights, normal = closest_triangle(points, triangles)
+    torch.testing.assert_close(closest, torch.tensor([[.3, 0, 0], [.5, .5, 0], [0, .4, 0], [.2, .3, 0]]))
+    torch.testing.assert_close(weights, torch.tensor([[.7, .3, 0], [0, .5, .5], [.6, 0, .4], [.5, .2, .3]]))
+    torch.testing.assert_close(normal, torch.tensor([[0., 0, 1]]).expand(4, -1))
 
 
 def test_contact_between_different_soft_meshes():

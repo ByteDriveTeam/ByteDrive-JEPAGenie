@@ -8,7 +8,7 @@
 
 ```powershell
 jepagenie-sim demo --device xpu --step-dt-s 0.02 --substeps 4 --solver-iterations 6
-jepagenie-sim benchmark --device xpu --batch-sizes 1 16 64 --cpu-threads 1
+jepagenie-sim benchmark --device xpu --cpu-threads 1
 jepagenie-sim compare-substeps --device cpu --cpu-threads 1
 python -m jepagenie_sim demo --device cpu
 ```
@@ -17,7 +17,7 @@ python -m jepagenie_sim demo --device cpu
 
 打包的 `src/jepagenie_sim/config/default.yaml` 是默认值的来源。`--config` 提供局部 YAML 覆盖，CLI 参数优先。配置和 OBJ 路径使用绝对路径，或者以 `--workdir` / `workdir` 指明绝对基准目录。默认单步推进 `1/60 s`，分 4 个子步，每个子步投影 6 次。调整 `step_dt_s`、`substeps` 或 `solver_iterations` 后创建新的仿真实例。
 
-`compare-substeps` 固定使用 `4×6`、`8×3`、`24×1` 三组子步与迭代数，便于在相同外层步长和约束预算下对照。
+`benchmark` 默认只测 1 个环境，可通过 `--batch-sizes` 指定其他规模。`compare-substeps` 固定使用 `4×6`、`8×3`、`24×1` 三组子步与迭代数，便于在相同外层步长和约束预算下对照。
 
 ## Python 接口
 

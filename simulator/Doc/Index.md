@@ -17,8 +17,8 @@
 - `src/jepagenie_sim/config/__init__.py` — 加载打包默认值、覆盖并解析显式路径。
 - `src/jepagenie_sim/config/default.yaml` — 集中声明仿真、碰撞、材料及基准默认配置。
 - `src/jepagenie_sim/config/schema.py` — 定义配置类型及数值约束。
-- `src/jepagenie_sim/contacts.py` — 管理固定容量接触缓冲、摩擦及双向投影。
-- `src/jepagenie_sim/elastic.py` — 预计算软体约束拓扑并执行着色 XPBD 投影。
+- `src/jepagenie_sim/contacts.py` — 管理合并写入的固定容量接触缓冲并执行摩擦和双向投影。
+- `src/jepagenie_sim/elastic.py` — 对拉伸和体积约束着色求解，对弯曲约束批量累积修正。
 - `src/jepagenie_sim/geometry.py` — 求最近点、凸体距离和分离轴。
 - `src/jepagenie_sim/math3d.py` — 实现批量三维数学、四元数及设备友好索引。
 - `src/jepagenie_sim/mesh.py` — 构建并校验网格资产、朝外凸面和三角 OBJ 输入。

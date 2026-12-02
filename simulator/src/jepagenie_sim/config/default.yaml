@@ -22,7 +22,7 @@ materials:
 
 # 内置验收场景的运行预算。
 benchmark:
-  batch_sizes: [1, 16, 64]
+  batch_sizes: [1]
   warmup_steps: 3
   timing_steps: 10
   comparison_steps: 36

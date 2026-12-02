@@ -10,7 +10,7 @@ import numpy as np
 import pytest
 import torch
 
-from jepagenie_sim import Action, Collider, SceneBuilder, Simulator, StepStatus, load_config
+from jepagenie_sim import Action, Collider, Mesh, SceneBuilder, Simulator, StepStatus, load_config
 from jepagenie_sim.benchmark import demo_scene
 
 
@@ -62,3 +62,24 @@ def test_explicit_xpu_capacity_is_per_environment():
     assert result == [StepStatus.CONTACT_OVERFLOW, StepStatus.OK]
     assert sim.snapshot().to_numpy()['step'].tolist() == [0, 1]
     assert Simulator(builder.build(), 1, _config('gpu')).device.type == 'xpu'
+
+
+def test_single_xpu_skips_separated_pair_and_recovers_contact():
+    if not torch.xpu.is_available():
+        pytest.skip('xpu unavailable')
+    builder = SceneBuilder()
+    ball = builder.add_rigid('mover', Collider.sphere(.05), mode='kinematic', position=(.3, 0, 0))
+    rope = builder.add_soft('rope', Mesh([[-.1, 0, .049], [.1, 0, .049]], segments=[(0, 1)]), density=.2)
+    scene = builder.build()
+    results = []
+    for device in ('cpu', 'xpu'):
+        sim = Simulator(scene, 1, _config(device))
+        assert sim.step().item() == StepStatus.OK
+        assert not sim.snapshot().contacts.valid.any().item()
+        target = torch.zeros((1, 1, 3), device=sim.device)
+        assert sim.step(Action(kinematic_position_m=target)).item() == StepStatus.OK
+        frame = sim.snapshot().to_numpy()
+        rows = frame['contacts']
+        assert [rope, ball] in rows['entity_ids'][rows['valid']].tolist()
+        results.append(frame['soft_position_m'])
+    np.testing.assert_allclose(*results, atol=2e-6)
