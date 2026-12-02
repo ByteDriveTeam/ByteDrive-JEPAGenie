@@ -1,10 +1,10 @@
 # ByteDrive JEPAGenie
 
-基于 MuJoCo 4.0 的桌面多模态世界模型系统，内置 Push T 采集、逐帧重建、离线导出和块级因果潜变量模型。训练采用Full/Low骨干、BlockAttnRes、AdaFuse、只读内容CLS、寄存器、MeanFlow及全局VISReg；桌面/物块力独立编码并离线标准化。
+项目基于 MuJoCo 4.0。当前的多模态世界模型 v3 及其训练、验证和采样管线专用于复杂环境 Push T。3DWS 双臂管线独立提供采集、重建和导出，为后续开发的双臂模型准备数据。
 
-## 双臂 3D 任务采集
+## 3DWS 双臂任务采集
 
-`collect-3d` 使用 ALOHA 2 采集论文附录 C 的装配、叠布、推 T、关盒盖、穿绳和插笔任务。可记录多视角 RGB-D、双臂连续动作、指端接触力和工作区点云。原有 `collect` 仍可用于 Push T 数据采集。
+`collect-3d` 使用 ALOHA 2 采集论文附录 C 的装配、叠布、推 T、关盒盖、穿绳和插笔任务。可记录多视角 RGB-D、双臂连续动作、指端接触力和工作区点云。复杂环境 Push T 的采集入口是 `collect`。
 
 ```powershell
 git clone --filter=blob:none --sparse https://github.com/google-deepmind/mujoco_menagerie.git output/3dws-menagerie
@@ -35,6 +35,8 @@ world3d:
 `world3d.point_cloud.mode` 默认为 `depth`，按 `depth_every` 同步反投影选定相机的 RGB-D。`cameras: []` 使用全部启用图像采集的相机，也可显式指定仅供点云使用的相机。`geometry` 每帧直接采样表面，桌板仅取上表面。`off` 关闭点云。两种采样模式同样使用 `world3d.point_spacing_m` 和 `world3d.max_points`，默认 2.5 mm 和 24,576 点。相机补光可通过 `world3d.light_intensity` 和 `world3d.light_fill` 调节。
 
 运行结果及保存的总帧数写入 `summary.json`。可用 `src.cli inspect` 查看回合，用 `src.cli reconstruct <episode.h5> --modalities robot` 转存动作、状态和接触力，启用点云的回合还能加入 `point_cloud`。[架构与数据契约](Doc/架构与数据契约.md)
+
+3DWS 采集使用 `storage.write_mode: episode`。无深度基准依赖的帧在采集期间编码并保存在内存，由 `storage.encoding_workers` 控制编码并发。回合收尾时才构建并写入 HDF5，关闭后原子发布。场景资产内嵌在回合文件中。
 
 ```powershell
 .\.venv\Scripts\python.exe -B -m src.cli export <episode.h5> --output output/world3d-preview --preview-only
@@ -78,7 +80,7 @@ Blender 使用 MuJoCo 的同帧状态和相机标定生成 RGB。深度、有效
 
 四组都在达到任务成功条件时结束当前回合。纯专家只累计成功轨迹，`retries` 和 `failure_limit` 只用于纯专家。混合专家、纯随机和专家＋随机各自归档成功、超时和提前中止前的有效轨迹。固定回合数模式每个名额独立尝试一次，时长模式继续采新回合直到达到目标，在用完计划回合数后遇到零时长进展就结束。预沉降阶段中止且尚无记录帧时，运行报告记录原因和剩余配额。
 
-`config/world3d-cloth-4h.yaml` 归档叠布的原始物理状态、彩色点云、双臂动作、末端状态和指腹接触力。每回合最多 10 个仿真秒，物理步进为 450 Hz，物理状态和 `robot/` 数组记录为 50 Hz，点云采样为 10 Hz。五路相机临时生成 Godot RGB 和 MuJoCo 深度，用于点云坐标与着色。纯专家累计两小时成功轨迹，混合专家和专家＋随机分别累计两小时已归档轨迹，共六小时仿真数据。沿用原配置文件名，输出写入 `datasets_output/world3d-cloth-6h`。
+`config/world3d-cloth-4h.yaml` 归档叠布的原始物理状态、彩色点云、双臂动作、末端状态和指腹接触力。每回合最多 30 个仿真秒，物理步进为 450 Hz，物理状态和 `robot/` 数组记录为 50 Hz，点云采样为 10 Hz。五路相机临时生成 Godot RGB 和 MuJoCo 深度，用于点云坐标与着色。目标为纯专家成功轨迹 45 分钟、混合专家已归档轨迹 2 小时、专家＋随机已归档轨迹 15 分钟，合计 3 个仿真小时。配置文件名和输出路径沿用历史命名，输出写入 `datasets_output/world3d-cloth-6h`。
 
 ```powershell
 .\.venv\Scripts\python.exe -B -m src.cli collect-3d --config config/world3d-cloth-4h.yaml
@@ -103,15 +105,11 @@ world3d:
   quotas: {expert: 0, expert_mixed: 0, random: 0, expert_random: 3}
 ```
 
-模型、数据契约、依赖安装、离线统计、训练/续训及采样命令见 [模型与训练](Doc/模型与训练.md)。当前v3采用Patch内轻量卷积、动作AdaLN、时间RoPE和只读条件K/V，去噪时间按官方MeanFlow角频率及独立双MLP编码，损失含停止梯度自适应权重与稳定性监控；默认输入约2.44M、全模型约31.37M。旧v1/v2模型检查点需重新训练，采集数据及标准化/投影可复用。训练依赖为可选的 `.[train]`，采集不要求安装PyTorch。现有采集HDF5格式与原始模态精度保持不变。
+## 复杂环境 Push T
 
-默认模型训练窗口为2秒、步长1秒，按0–2、1–3、2–4秒切分；30 Hz下每窗60帧/20个三帧块。先丢弃源回合末端标注不全的块，不足2秒的尾窗也丢弃。训练/验证先按源回合隔离，采集仍可录20秒，切窗在加载时完成。旧标准化可复用；更改窗口或步长时使用新的训练输出目录，不直接精确续训。
+### 采集与重建
 
-默认100 epoch训练在第97–100个epoch强制FP32，最后第99–100个epoch仅训练MeanFlow预测头，其余参数冻结。进入这两个阶段时，CUDA按最长真实窗口的前向/反向显存探测自适应调整BS与梯度累计，保持`BS × 累计步数 × GPU数`不变；CPU始终FP32并保留原BS。配置、冻结范围及续训约束见[精度退火](Doc/模型与训练.md#精度退火与预测头微调)。
-
-## 运行
-
-Windows 上直接使用项目虚拟环境，不需要执行 Activate.ps1。已准备好的环境可以直接运行；新建环境时使用 Python 3.12，并安装 `requirements-lock.txt` 中的版本。
+Windows 上直接调用项目虚拟环境的 Python。新建环境时使用 Python 3.12，并安装 `requirements-lock.txt` 中的版本，其中 MuJoCo 固定为 4.0.0。对已有 Push T 回合执行 `inspect`、`reconstruct` 或 `export` 时，使用与采集时相同的 MuJoCo 版本。
 
 ```powershell
 .\.venv\Scripts\python.exe -m src.cli collect --mode feedback
@@ -120,7 +118,7 @@ Windows 上直接使用项目虚拟环境，不需要执行 Activate.ps1。已�
 
 默认写入 `output/datasets/`，每个回合一个统一紧凑 HDF5。新回合内嵌场景资产，单个文件即可移动、读取和重渲染；初始化产生的共享 `assets/<sha256>.zip` 可继续复用。旧版 schema=1 回合仍需随文件保留外部 assets 目录。
 
-默认 `storage.write_mode: episode`：每帧只将原始数组和事件复制到内存，整个回合结束后才在内存 HDF5 中批量压缩、生成完整文件镜像，再用一次应用层 write 写为 partial，关闭后原子发布为正式文件。回合采集期间不创建回合 HDF5；场景资产 ZIP 在初始化时单独保存一次。操作系统仍可能把这次写入拆成多个磁盘请求，不承诺硬盘只进行一次物理写操作。紧凑 arrays.h5 导出同样先累积所选帧，需编码的数组在结束时处理，再构建内存 HDF5 并统一写盘；设置匹配的已有载荷直接复用。视频和兼容 NPY/PNG 输出仍按原流程生成。
+Push T 默认使用 `storage.write_mode: episode`。采集时把原始数组和事件复制到内存，回合收尾时批量编码并构建完整的内存 HDF5 镜像，再通过一次应用层写入生成 partial 文件，关闭后原子发布。操作系统可能把这次写入拆成多个磁盘请求。共享的场景资产 ZIP 在初始化时单独保存一次。紧凑导出 `arrays.h5` 同样先累积所选帧，匹配的已有载荷直接复用，其余数组在收尾时编码并统一写盘。
 
 `storage.encoding_workers: 4` 控制 episode 收尾的并行数组编码，设为 1 可串行执行；每个回合的 HDF5 由其唯一写入线程按顺序操作。`storage.overlap_episodes: true` 在多回合 episode 采集中将上一回合编码/写盘与下一回合物理/渲染重叠，最多一个后台回合；所有 OpenGL 操作留在主线程，collect 返回前等待全部文件发布，后台异常会传回调用方。单回合及 stream 保持同步，设为 false 可关闭重叠。相机 Depth/Seg 共享一次绘制和读回，全模态每帧由三次绘制减为两次；光流继续复用未量化几何与精确匹配的静态投影，遮挡仍逐帧检查。采集、重建与导出共用这些实现。性能测量及复测方法见 [重建与导出性能](Doc/重建与导出性能.md)。
 
@@ -166,6 +164,16 @@ $episode = (Get-ChildItem output\datasets\*.h5 | Where-Object Name -notlike '*.d
 ```
 
 `export` 默认生成紧凑数值包 `arrays.h5`、组合视频及清单，不再展开大量 NPY/逐帧 PNG。`--preview-only` 只生成视频和清单；组合模式另有三张综合预览。选择不连续帧时，各视频按同一选择顺序播放，原始帧号/时间保存在清单中，组合画面另有时间标题。
+
+### 模型与训练
+
+内置训练器读取符合复杂环境 Push T 数据契约的紧凑 HDF5（`schema_version=2`、`array_archive_version=3`）。采集回合和紧凑导出的 `arrays.h5` 都可作为输入，前提是保留连续源帧、前向光流配对、所选相机的 RGB、深度、光流及掩码、语义和实例分割，以及桌面和物块力图。离线统计默认扫描 `output/datasets`，也可通过 `training.data` 指向符合该契约的档案目录。NPY/PNG 导出供外部工具使用。
+
+当前 v3 模型使用 Full/Low 骨干、BlockAttnRes、AdaFuse、只读内容 CLS、寄存器、MeanFlow 和全局 VISReg。桌面力与物块力独立编码并做离线标准化。v3 使用 Patch 内轻量卷积、动作 AdaLN、时间 RoPE 和只读条件 K/V，去噪时间按 MeanFlow 角频率及独立双 MLP 编码，损失使用停止梯度的自适应权重并记录稳定性指标。默认输入编码约 2.44M 参数，全模型约 31.37M 参数。旧 v1/v2 检查点需重新训练，可复用符合契约的采集数据、标准化统计和投影表。训练使用可选依赖 `.[train]`。配置、安装、统计、训练、续训和采样命令见 [模型与训练](Doc/模型与训练.md)。
+
+默认训练窗口为 2 秒、步长 1 秒，按 0–2、1–3、2–4 秒切分。30 Hz 下每窗 60 帧，共 20 个三帧块。训练集和验证集先按源回合划分，再在加载时丢弃源回合末端标注不全的块和不足 2 秒的尾窗。更改窗口或步长时，可复用原标准化，使用新的训练输出目录启动训练。
+
+默认 100 个 epoch 中，第 97–100 个 epoch 强制使用 FP32，第 99–100 个 epoch 仅训练 MeanFlow 预测头。进入这两个阶段时，CUDA 按最长真实窗口探测前向、反向显存，自适应调整批大小与梯度累计，保持 `批大小 × 累计步数 × GPU 数` 恒定。CPU 始终使用 FP32 和配置的批大小。冻结范围及续训约束见 [精度退火](Doc/模型与训练.md#精度退火与预测头微调)。
 
 ## 紧凑数值导出
 
@@ -271,7 +279,7 @@ export:
   depth_display: {mode: fixed, gamma: 1.0, near_bright: true, palette: spectrum}
 ```
 
-保存为配置文件后传入 `export --config <文件.yaml>` 可进行本次显式覆盖。平时直接修改当前 `config/default.yaml` 的 `export` 节即可影响下一次导出，回合中保存的旧 palette 不再覆盖它。`color_stops` 可定制 spectrum 色带；`palette: gray` 为灰阶，`palette: heatmap` 为原热力映射。`padding_m` 越大对比越柔和。布局和调色设置不会使原始图像重建缓存失效。独立视频使用 H.264 yuv444p；Depth 视频是归一化显示图、Seg 视频是标签伪彩图。训练使用原始 HDF5、NPY 或按声明精度解码的 arrays.h5；视频调色不参与数值编码。
+保存为配置文件后传入 `export --config <文件.yaml>` 可进行本次显式覆盖。平时直接修改当前 `config/default.yaml` 的 `export` 节即可影响下一次导出，回合中保存的旧 palette 不再覆盖它。`color_stops` 可定制 spectrum 色带；`palette: gray` 为灰阶，`palette: heatmap` 为原热力映射。`padding_m` 越大对比越柔和。布局和调色设置不会使原始图像重建缓存失效。独立视频使用 H.264 yuv444p；Depth 视频是归一化显示图、Seg 视频是标签伪彩图。视频调色仅用于显示，数值数组按档案声明的精度解码。
 
 导出时配置按职责选择来源：
 
