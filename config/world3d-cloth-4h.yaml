@@ -10,7 +10,7 @@ world3d:
   frame_hz: 50  # 记录物理状态和 robot/ 数组的频率
   record_robot_arrays: true  # 归档双臂动作、末端状态与指腹接触力
   limits:
-    cloth: {duration_s: 10.0}  # 单回合仿真时长上限，提前成功时结束
+    cloth: {duration_s: 30.0}  # 单回合仿真时长上限，提前成功时结束
   point_cloud:
     mode: depth  # 反投影五路临时 RGB-D，保存 XYZ 与逐点 RGB
     depth_every: 5  # 每五个状态帧采样一次，即 10 Hz，末帧补采
@@ -24,10 +24,10 @@ world3d:
     wrist_right: {modalities: [], every: 5}
   quotas:
     expert: 1
-    expert_seconds: 1800
+    expert_seconds: 2700
     expert_mixed: 1
     expert_mixed_seconds: 7200
     expert_random: 1
-    expert_random_seconds: 1800
+    expert_random_seconds: 900
     random: 0
     failure_limit: 0
