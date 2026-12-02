@@ -13,11 +13,11 @@
 - `src/jepagenie_sim/checks/runtime_checks.py` — 检查设备、张量布局与环境重置索引。
 - `src/jepagenie_sim/checks/scene_checks.py` — 检验网格索引、退化单元及物理输入范围。
 - `src/jepagenie_sim/cli.py` — 解析统一配置并运行示例、性能基准和等预算对照。
-- `src/jepagenie_sim/collision.py` — 生成刚软碰撞候选和接触锚点。
+- `src/jepagenie_sim/collision.py` — 筛选刚软碰撞候选、裁剪 CPU 窄阶段批次并构造接触锚点。
 - `src/jepagenie_sim/config/__init__.py` — 加载打包默认值、覆盖并解析显式路径。
 - `src/jepagenie_sim/config/default.yaml` — 集中声明仿真、碰撞、材料及基准默认配置。
 - `src/jepagenie_sim/config/schema.py` — 定义配置类型及数值约束。
-- `src/jepagenie_sim/contacts.py` — 管理合并写入的固定容量接触缓冲并执行摩擦和双向投影。
+- `src/jepagenie_sim/contacts.py` — 管理固定容量接触缓冲并按设备选择求解范围，执行摩擦和双向投影。
 - `src/jepagenie_sim/elastic.py` — 对拉伸和体积约束着色求解，对弯曲约束批量累积修正。
 - `src/jepagenie_sim/geometry.py` — 求最近点、凸体距离和分离轴。
 - `src/jepagenie_sim/math3d.py` — 实现批量三维数学、四元数及设备友好索引。
@@ -28,5 +28,5 @@
 - `tests/conftest.py` — 隔离小规模 CPU 测试的线程设置。
 - `tests/test_contract.py` — 验证配置、Mesh、逐环境提交与快照契约。
 - `tests/test_hardware.py` — 在真实加速器上核对 CPU 数值与环境隔离。
-- `tests/test_physics.py` — 验证堆叠、角动量、双向接触、自碰撞和体积恢复。
+- `tests/test_physics.py` — 验证堆叠、角动量、双向接触、自碰撞、稀疏接触隔离和体积恢复。
 - `tools/check_index.py` — 检查子项目功能文件与索引一一对应。

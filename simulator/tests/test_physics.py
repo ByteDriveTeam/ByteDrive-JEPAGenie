@@ -1,10 +1,12 @@
 """验证刚体转动、刚软双向作用、自接触与体积软体恢复。
 
 模块: tests/test_physics.py
-依赖: numpy, pytest, torch, jepagenie_sim
+依赖: dataclasses, numpy, torch, jepagenie_sim
 读取配置: simulation, collision
 对外接口: pytest 测试
 """
+
+from dataclasses import replace
 
 import numpy as np
 import torch
@@ -123,6 +125,35 @@ def test_contact_between_different_soft_meshes():
     contact = frame['contacts']
     assert any(set(row) == {first, second} for row in contact['entity_ids'][contact['valid']])
     assert frame['soft_position_m'][0, 3, 2] > .004
+
+
+def test_sparse_contact_columns_and_snapshot_capacity():
+    scene = SceneBuilder()
+    horizontal = Mesh([(-.1, 0, 0), (0, 0, 0), (.1, 0, 0)], segments=[(0, 1), (1, 2)])
+    vertical = Mesh([(0, -.05, .003), (0, .05, .003)], segments=[(0, 1)])
+    first = scene.add_soft('horizontal', horizontal, density=.1, fixed_vertices=(0, 1, 2))
+    second = scene.add_soft('vertical', vertical, density=.1)
+    config = _config(substeps=1)
+    sim = Simulator(scene.build(), 3, config)
+    initial = sim.snapshot()
+    position = initial.to_numpy()['soft_position_m']
+    position[:, 3:, 0] = np.array([-.05, .05, .3])[:, None]
+    sim.restore(replace(initial, soft_position_m=torch.from_numpy(position)))
+
+    assert sim.step().tolist() == [0, 0, 0]
+    rows = sim.snapshot().contacts
+    capacity = config.collision.max_contacts
+    assert rows.valid.shape == (3, capacity)
+    assert rows.valid.sum(dim=1).tolist() == [1, 1, 0]
+    assert rows.entity_ids[rows.valid].tolist() == [[first, second], [first, second]]
+    torch.testing.assert_close(rows.point_m[:2, 0, 0], torch.tensor([-.05, .05]))
+    for name in ('entity_ids', 'point_m', 'gap_m', 'normal_b_to_a', 'impulse_on_a_n_s'):
+        assert not getattr(rows, name)[~rows.valid].any().item()
+
+    force = torch.zeros_like(initial.soft_position_m)
+    force[:, 3:, 2] = 1
+    assert sim.step(Action(soft_force_n=force)).tolist() == [0, 0, 0]
+    assert not sim.snapshot().contacts.valid.any().item()
 
 
 def test_tetra_block_rest_and_compression_recovery():

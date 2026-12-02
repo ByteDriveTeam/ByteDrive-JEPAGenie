@@ -202,6 +202,7 @@ class CollisionPipeline:
                 _friction(body.thickness_m, cfg.thickness_m),
             ))
         self.has_pairs = bool(self.rigid_pairs or self.soft)
+        self._cpu = example.device.type == 'cpu'
         self._finite_rigids = {index: len(self.soft) + column for column, index in enumerate(
             index for index, shape in enumerate(self.rigid) if shape.kind != 'plane')}
         self._single_xpu = (example.device.type == 'xpu' and example.shape[0] == 1 and bool(self.soft)
@@ -262,6 +263,8 @@ class CollisionPipeline:
             self._rigid_contact(a, b, points, points + depth.unsqueeze(-1) * normal, normal, depth, depth > 0)
             return
         broad = _overlap(a.low, a.high, b.low, b.high, 0).unsqueeze(-1)
+        if self._cpu and not broad.any().item():
+            return
         if a.shape.kind == b.shape.kind == 'sphere':
             delta = a.center - b.center
             distance, normal = _normal(delta, delta, self._axis)
@@ -328,7 +331,7 @@ class CollisionPipeline:
                             torch.cat(selected_depths, dim=1), torch.cat(masks, dim=1) & broad)
 
     def _tiles(self, first, second, margin, filters=None):
-        """筛选分块 AABB；固定长度 gather 避免设备端动态尺寸同步。"""
+        """筛选分块 AABB，CPU 压缩空列，加速器保留固定长度。"""
         low_a, high_a = _bounds(first)
         low_b, high_b = _bounds(second)
         block = self.config.tile_size
@@ -352,6 +355,13 @@ class CollisionPipeline:
                 else:
                     selected = torch.arange(flat.shape[1], device=flat.device).expand(flat.shape[0], -1)
                     valid = flat
+                if self._cpu:
+                    # 保留所有环境有候选的列；逐环境的排序和容量判断已完成。
+                    columns = valid.any(dim=0).nonzero(as_tuple=True)[0]
+                    if not columns.numel():
+                        continue
+                    selected = selected.index_select(1, columns)
+                    valid = valid.index_select(1, columns)
                 yield a + selected // width, b + selected % width, valid
 
     def _soft_pair(self, a, b, x, old):

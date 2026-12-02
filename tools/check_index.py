@@ -14,9 +14,11 @@ EXCLUDED={'.git','.venv','output','artifacts','__pycache__','.pytest_cache','.ca
 
 
 def main():
-    """排除运行产物后检查缺漏、失效及重复索引；任何问题返回失败。"""
+    """排除运行产物和独立子项目，检查主项目索引的缺漏、失效及重复项。"""
     files=set()
     for directory,children,names in os.walk(ROOT):
+        if Path(directory) == ROOT and 'simulator' in children:
+            children.remove('simulator')
         children[:]=[name for name in children if name not in EXCLUDED and not name.endswith('.egg-info')]
         for name in names:
             path=Path(directory)/name

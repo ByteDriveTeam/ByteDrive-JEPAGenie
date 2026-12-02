@@ -213,7 +213,10 @@ class Simulator:
                 with self._phase('sim.collision'):
                     buffer = self._collision.detect(x_new, q_new, x, q)
                     overflow.logical_or_(buffer.overflow)
-                    solver = ContactSolver(buffer, x_new, q_new, x, q, self._inverse_mass, self._inverse_inertia)
+                    count = buffer.solver_slots
+                    if count:
+                        solver = ContactSolver(buffer, count, x_new, q_new, x, q,
+                                               self._inverse_mass, self._inverse_inertia)
             with self._phase('sim.solve'):
                 self._elastic.begin_substep()
                 for _ in range(simulation.solver_iterations):

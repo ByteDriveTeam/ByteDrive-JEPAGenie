@@ -2,7 +2,7 @@
 
 模块: src/jepagenie_sim/contacts.py
 依赖: torch, math3d
-读取配置: collision.max_contacts
+读取配置: —
 对外接口: Anchor, ContactRows, ContactBuffer, ContactSolver
 """
 
@@ -62,7 +62,15 @@ class ContactBuffer:
 
     @property
     def valid(self):
+        """返回公开容量内的逐环境有效槽掩码。"""
         return self.slots < self.count[:, None]
+
+    @property
+    def solver_slots(self):
+        """CPU 只投影有效前缀，加速器使用固定容量以免回读同步。"""
+        if self.count.device.type == 'cpu':
+            return min(self.capacity, int(self.count.max().item()))
+        return self.capacity
 
     def append(self, a, b, ids, normal, depth, valid, friction):
         """按候选顺序写入，无效或超限项进入零贡献槽。"""
@@ -88,18 +96,21 @@ class ContactBuffer:
 class ContactSolver:
     """在同一子步内累积法向和切向乘子，向两个实体对称施加修正。"""
 
-    def __init__(self, buffer, position, orientation, previous, previous_orientation, inverse_mass, inverse_inertia):
-        batch, count = buffer.valid.shape
+    def __init__(self, buffer, count, position, orientation, previous, previous_orientation,
+                 inverse_mass, inverse_inertia):
+        batch = position.shape[0]
+        self.buffer = buffer
+        self.padding = buffer.capacity - count
         self.indices = buffer.rows[:, :count].contiguous()
         self.position_scatter = self.indices.flatten(1).unsqueeze(-1).expand(-1, -1, 3)
         self.body_indices = self.indices[..., ::3].clamp_max(orientation.shape[1])
         self.weights = buffer.weights[:, :count]
         self.normal = buffer.normal[:, :count]
-        self.valid = buffer.valid.unsqueeze(-1)
+        self.report_valid = buffer.valid
+        self.valid = self.report_valid[:, :count, None]
         self.local = buffer.local[:, :count]
         self.inverse_mass = inverse_mass
         self.inverse_inertia = select_rows(torch.nn.functional.pad(inverse_inertia, (0, 0, 0, 1)), self.body_indices)
-        self.ids = buffer.ids[:, :count]
         self.friction = buffer.friction[:, :count]
         self.normal_lambda = torch.zeros_like(self.friction)
         self.friction_lambda = torch.zeros_like(self.normal)
@@ -170,5 +181,13 @@ class ContactSolver:
         """导出当前子步接触和由 XPBD 乘子换算的冲量估计。"""
         a, b, _, _ = self._anchors(x, orientation)
         gap = torch.where(self.valid, dot(a - b, self.normal) - self.target, 0).squeeze(-1)
-        return ContactRows(self.valid.squeeze(-1), self.ids, (a + b) / 2, gap, self.normal,
-                           (self.normal_lambda * self.normal + self.friction_lambda) / duration)
+        point = (a + b) / 2
+        impulse = (self.normal_lambda * self.normal + self.friction_lambda) / duration
+        if self.padding:
+            # 快照保留配置容量，求解时裁掉的尾部槽补零。
+            gap = torch.nn.functional.pad(gap, (0, self.padding))
+            point = torch.nn.functional.pad(point, (0, 0, 0, self.padding))
+            impulse = torch.nn.functional.pad(impulse, (0, 0, 0, self.padding))
+        capacity = self.buffer.capacity
+        return ContactRows(self.report_valid, self.buffer.ids[:, :capacity], point, gap,
+                           self.buffer.normal[:, :capacity], impulse)
