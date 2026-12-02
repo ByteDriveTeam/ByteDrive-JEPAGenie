@@ -1,0 +1,28 @@
+# 物理步长以秒为单位，step_dt_s 是外层动作周期。
+simulation:
+  device: auto
+  step_dt_s: 0.016666666666666666
+  substeps: 4
+  solver_iterations: 6
+  gravity_m_s2: [0.0, 0.0, -9.81]
+  damping_per_s: 0.15
+
+collision:
+  tile_size: 32
+  max_candidates_per_tile: 512
+  max_contacts: 128
+  thickness_m: 0.003
+  friction: 0.5
+
+materials:
+  stretch_compliance: 0.0000002
+  bend_compliance: 0.001
+  shear_modulus_pa: 4000.0
+  volumetric_stiffness_pa: 18000.0
+
+# 内置验收场景的运行预算。
+benchmark:
+  batch_sizes: [1, 16, 64]
+  warmup_steps: 3
+  timing_steps: 10
+  comparison_steps: 36
