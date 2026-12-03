@@ -1,8 +1,8 @@
 """校验源记录身份并读取可复用的独立派生数据，避免重复重建。
 
 模块: src/reconstruction/cache.py
-依赖: h5py, json, pathlib
-读取配置: 已保存派生文件的 parameters.config（含隐藏目标、3D RGB 后端与质量）和编码精度（忽略包表示）
+依赖: config, data, h5py, 标准库
+读取配置: 生效配置和派生文件的 parameters.config（含隐藏目标、3D RGB 运行设置）及数值精度
 对外接口: DerivedCache, source_identity, matches_source
 """
 
@@ -19,7 +19,8 @@ def source_identity(reader):
     stat = reader.path.stat()
     return {'source': reader.path.name, 'source_bundle': reader.bundle_id,
             'source_bytes': stat.st_size, 'source_mtime_ns': stat.st_mtime_ns,
-            'source_frames': reader.length, 'cache_version': 1}
+            'source_frames': reader.length,
+            'cache_version': 2 if reader.file.attrs.get('pipeline')=='world3d' else 1}
 
 
 def matches_source(file, reader):
@@ -33,16 +34,14 @@ def _render_parameters(cfg,world3d=False):
     result={'cameras': cfg['cameras'], 'hide_target':target_is_hidden(cfg), 'force': cfg['force'],
             'resolutions': {name: cfg['modalities'][name]['resolution'] for name in ('cube_force', 'table_force')}}
     if world3d:
-        from config import load_export_config
-        effective=load_export_config(cfg)
-        selection=cfg['export'].get('world3d_rgb_backend','recorded')
-        settings=effective['world3d']
+        selection=cfg['export']['world3d_rgb_backend']
+        settings=cfg['world3d']
         backend=settings['rgb_backend'] if selection=='recorded' else selection
         result['world3d']={'selection':selection,'backend':backend,'cameras':settings['cameras']}
         if backend=='godot':
-            result['world3d']['settings']=cfg['world3d'].get('godot',settings['godot'])
+            result['world3d'].update(settings=settings['godot'],executable=settings['godot_executable'])
         elif backend=='blender':
-            result['world3d']['settings']=settings['blender_gpu_backend']
+            result['world3d'].update(settings=settings['blender_gpu_backend'],directory=settings['blender_dir'])
     return result
 
 
@@ -63,18 +62,18 @@ class DerivedCache:
         explicit = paths is not None
         if paths is None:
             paths = sorted(reader.path.parent.glob(reader.path.stem+'.derived-*.h5'))
+        world3d=reader.file.attrs.get('pipeline')=='world3d'
+        render_parameters=_render_parameters(cfg,world3d)
+        numeric_parameters=_numeric_parameters(cfg['storage']['numeric_export'])
         try:
             for path in paths:
                 file = h5py.File(Path(path), 'r')
                 try:
                     parameters=json.loads(file.attrs['parameters'])['config']
-                    world3d=reader.file.attrs.get('pipeline')=='world3d'
                     compatible = (matches_source(file, reader) and
-                                  _render_parameters(parameters,world3d) == _render_parameters(cfg,world3d))
+                                  _render_parameters(parameters,world3d) == render_parameters)
                     if compatible and file.attrs.get('array_archive_version') == 3:
-                        from config import load_export_config
-                        compatible=(_numeric_parameters(json.loads(file.attrs['settings'])) ==
-                                    _numeric_parameters(load_export_config(cfg)['storage']['numeric_export']))
+                        compatible=_numeric_parameters(json.loads(file.attrs['settings'])) == numeric_parameters
                 except (KeyError, ValueError, TypeError):
                     compatible = False
                 if compatible:

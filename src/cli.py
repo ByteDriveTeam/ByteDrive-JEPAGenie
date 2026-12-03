@@ -1,7 +1,7 @@
 """管理采集、重建、导出、离线标准化、训练、验证及潜变量采样命令。
 
 模块: src/cli.py
-依赖: config, src.recording, src.reconstruction, src.training（训练命令延迟导入）, data, vis, 标准库
+依赖: config, src.recording, src.reconstruction, src.training（训练命令延迟导入）, data, vis, PyYAML, 标准库
 读取配置: CLI 显式覆盖及统一 YAML
 对外接口: main
 """
@@ -163,13 +163,10 @@ def main(argv=None):
         from src.reconstruction import reconstruct
         cfg=None
         if args.config:
-            # 基于采集配置递归覆盖，不能以当前默认值覆盖旧记录参数。
-            from data import EpisodeReader
             import yaml
-            from config import merge_config,load_export_config
-            with EpisodeReader(project_path(args.episode),allow_world3d_render_upgrade=True) as reader:
-                cfg=load_export_config(reader.cfg)
-            cfg=merge_config(cfg,yaml.safe_load(project_path(args.config).read_text(encoding='utf-8')))
+            cfg=yaml.safe_load(project_path(args.config).read_text(encoding='utf-8'))
+            if not isinstance(cfg,dict):
+                parser.error('--config 必须包含 YAML 配置映射')
         print(reconstruct(project_path(args.episode),project_path(args.output) if args.output else None,cfg,
                           args.modalities.split(',') if args.modalities else None,_indices(args.frames),
                           rgb_backend=args.rgb_backend))

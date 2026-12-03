@@ -22,7 +22,7 @@ import numpy as np
 from config import project_path
 from data import EpisodeWriter
 from src.execution import episode_map
-from src.physics import snapshot
+from src.physics import snapshot, state_attributes
 from src.scene.checks import validate_aloha_assets
 from src.sensors import CameraSuite, ForceEstimator
 
@@ -39,20 +39,6 @@ POINT_POS='point_cloud/xyz'
 POINT_COLOR='point_cloud/color'
 ARM_ACTION='robot/cartesian_action'
 ARM_STATE='robot/cartesian_state'
-
-
-def _state_attributes(model):
-    layout=[]
-    offset=0
-    for name,flag in mujoco.mjtState.__members__.items():
-        bit=int(flag)
-        if name=='mjNSTATE' or bit==0 or bit&(bit-1):
-            continue
-        size=mujoco.mj_stateSize(model,flag)
-        layout.append({'name':name,'bit':bit,'offset':offset,'size':size})
-        offset+=size
-    return {'state_spec':int(mujoco.mjtState.mjSTATE_INTEGRATION),'state_layout':json.dumps(layout),
-            'nq':model.nq,'nv':model.nv}
 
 
 def _advance(control,commands,count,counters):
@@ -169,7 +155,7 @@ def _attempt(cfg,task,attempt_group,seed,path,failure_capacity,*,rgb_worker=None
     policy=TaskPolicy(control,spec.task,attempt_group,np.random.default_rng(policy_seed),settings)
     writer=EpisodeWriter(path,cfg,None,spec,seed,encode_during_capture=True)
     writer.set_attributes(pipeline='world3d',task=task,attempt_group=attempt_group,
-                          rgb_backend=settings.get('rgb_backend','opengl'),**_state_attributes(model))
+                          rgb_backend=settings.get('rgb_backend','opengl'),**state_attributes(model))
     last_index=max(1,round(settings['limits'][task]['duration_s']/dt))
     hold=max(1,round(settings['success_hold_s']/dt))
     sustained=0

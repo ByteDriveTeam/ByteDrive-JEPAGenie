@@ -5,12 +5,12 @@
 读取配置: storage, model, training
 对外接口: 回合读写、资产、标准化统计、桌面投影、EpisodeDataset、collate_episodes
 """
-from .storage import EpisodeWriter, EpisodeReader, save_bundle, SCHEMA_VERSION,frame_metadata
+from .storage import EpisodeWriter, EpisodeReader, save_bundle, SCHEMA_VERSION,frame_metadata,frame_physics
 from .array_archive import ArrayArchiveWriter,ArrayArchiveReader
 from .array_codec import canonical_array
 from .learning import prepare_statistics, load_statistics, EpisodeDataset, collate_episodes
 from .learning_preprocessing import TableProjection, FramePreprocessor, ChannelMoments
 
-__all__ = ['EpisodeWriter','EpisodeReader','save_bundle','SCHEMA_VERSION','ArrayArchiveWriter','ArrayArchiveReader','frame_metadata','canonical_array',
+__all__ = ['EpisodeWriter','EpisodeReader','save_bundle','SCHEMA_VERSION','ArrayArchiveWriter','ArrayArchiveReader','frame_metadata','frame_physics','canonical_array',
            'prepare_statistics','load_statistics','EpisodeDataset','collate_episodes',
            'TableProjection','FramePreprocessor','ChannelMoments']

@@ -1,10 +1,12 @@
 """记录积分前状态与同次求解结果，避免步进后新旧时刻混合。
 
 模块: src/physics/snapshot.py
-依赖: mujoco, numpy
+依赖: mujoco, numpy, 标准库
 读取配置: —
-对外接口: snapshot, advance, restore, ModelTracker
+对外接口: snapshot, advance, restore, state_attributes, ModelTracker
 """
+
+import json
 
 import numpy as np
 import mujoco
@@ -35,6 +37,20 @@ class ModelTracker:
                 patch[name] = current.tolist()
                 self.previous[name] = current.copy()
         return patch
+
+
+def state_attributes(model):
+    """生成归档和跨版本重放共用的 MuJoCo 积分状态头。"""
+    layout=[]
+    offset=0
+    for name,flag in mujoco.mjtState.__members__.items():
+        bit=int(flag)
+        if name=='mjNSTATE' or bit==0 or bit&(bit-1):
+            continue
+        size=mujoco.mj_stateSize(model,flag)
+        layout.append({'name':name,'bit':bit,'offset':offset,'size':size})
+        offset+=size
+    return {'state_spec':int(STATE),'state_layout':json.dumps(layout),'nq':model.nq,'nv':model.nv}
 
 
 def _state(model, data):

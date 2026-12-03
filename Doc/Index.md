@@ -22,8 +22,8 @@
 - `src/scene/clutter.py` — 按交互或清空通道布局放置具有真实碰撞的球体及方块。
 - `src/scene/checks/__init__.py` — 导出场景运行检查接口。
 - `src/scene/checks/scene_checks.py` — 检查已编译场景的实体、相机、传感面及 ALOHA 资产入口。
-- `src/physics/__init__.py` — 导出同步快照、恢复及属性追踪接口。
-- `src/physics/snapshot.py` — 记录同一时刻的完整状态、加速度、实体运动与接触结果。
+- `src/physics/__init__.py` — 导出同步快照、状态布局、恢复及属性追踪接口。
+- `src/physics/snapshot.py` — 生成积分状态布局，记录同一时刻的状态、加速度、实体运动与接触结果。
 - `src/control/__init__.py` — 导出动作、任务指标及控制器接口。
 - `src/control/policy.py` — 实现默认几何反馈、可选预测推动、持续随机 WASD 及按动作段混合探索。
 - `src/sensors/__init__.py` — 导出相机模态、联合渲染、稠密力估计和指端接触力接口。
@@ -55,7 +55,7 @@
 - `src/reconstruction/__init__.py` — 导出统一帧解析、派生数据及几何光流接口。
 - `src/reconstruction/resolver.py` — 按需加载状态/仿真资源，以载荷或一次量化结果补齐同格式回合。
 - `src/reconstruction/flow.py` — 按逐几何姿态计算前向光流，精确匹配后复用静态投影并逐帧检查可见性。
-- `src/reconstruction/cache.py` — 校验源文件、渲染参数和数值精度，跨编码表示复用完整派生缓存。
+- `src/reconstruction/cache.py` — 校验源文件、渲染后端与运行设置及数值精度，跨编码表示复用派生缓存。
 - `data/__init__.py` — 导出回合、资产、紧凑数值包、标准化与训练数据接口。
 - `data/storage.py` — 适配紧凑采集与延迟物理读取，支持自包含资产、共享资产发布和旧版兼容。
 - `data/hdf5_io.py` — 将完整内存 HDF5 镜像单次写为新磁盘文件并拒绝覆盖。

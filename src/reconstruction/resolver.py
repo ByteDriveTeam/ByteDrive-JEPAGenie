@@ -1,24 +1,22 @@
 """复用已存模态/恢复状态，按需补齐几何与基准并归档同格式回合。
 
 模块: src/reconstruction/resolver.py
-依赖: data, src.physics, src.scene, src.sensors, h5py, numpy, 标准库
+依赖: config, data, src.physics, src.scene, src.sensors, h5py, mujoco, 标准库
 读取配置: cameras, scene.hide_target, force, modalities, storage.numeric_export, storage.encoding_workers,
           world3d, export.world3d_rgb_backend
 对外接口: FrameResolver, reconstruct
 """
 
-from copy import deepcopy
 from collections import OrderedDict
 import hashlib
 import json
 from pathlib import Path
 import h5py
-import numpy as np
 import mujoco
-from data import EpisodeReader,ArrayArchiveWriter,frame_metadata,canonical_array
+from data import EpisodeReader,ArrayArchiveWriter,frame_metadata,frame_physics,canonical_array
 from data.array_archive import DeferredValues
 from data.array_codec import prepare_array
-from config import target_is_hidden
+from config import load_export_config, target_is_hidden
 from src.physics import restore,MODEL_FIELDS
 from src.scene import SurfaceSpec
 from src.sensors import CameraSuite,ForceEstimator
@@ -33,14 +31,12 @@ class FrameResolver:
     """请求参数不变则优先读原值；相机/力参数变化生成新派生结果。"""
     def __init__(self,reader,cfg=None,derived_paths=None,*,world3d_blender=False,world3d_rgb_backend=None):
         self.reader=reader
-        self.cfg=deepcopy(cfg or reader.cfg)
+        self.cfg=load_export_config(reader.cfg,cfg)
         selection=(world3d_rgb_backend if world3d_rgb_backend is not None else 'blender' if world3d_blender else
                    (cfg or {}).get('export',{}).get('world3d_rgb_backend','recorded'))
         self.cfg['export']['world3d_rgb_backend']=selection
-        from config import load_export_config
-        effective=load_export_config(self.cfg)
-        self.numeric=effective['storage']['numeric_export']
-        self.encoding_workers=effective['storage']['encoding_workers']
+        self.numeric=self.cfg['storage']['numeric_export']
+        self.encoding_workers=self.cfg['storage']['encoding_workers']
         self._model=self._cameras=self._estimator=None
         self._data=None
         self._constants_changed = False
@@ -64,7 +60,7 @@ class FrameResolver:
         self.world3d=reader.file.attrs.get('pipeline')=='world3d'
         self.world3d_rgb_backend=(self.cfg['export'].get('world3d_rgb_backend','recorded') if self.world3d else 'recorded')
         self.world3d_blender=self.world3d_rgb_backend=='blender'
-        self._rgb_settings=effective.get('world3d')
+        self._rgb_settings=self.cfg.get('world3d')
         self._rgb_backend=(self._rgb_settings.get('rgb_backend','opengl') if self.world3d_rgb_backend=='recorded'
                            else self.world3d_rgb_backend) if self.world3d else None
         self._rgb_replay=None
@@ -233,7 +229,7 @@ class FrameResolver:
         return self._last_frame
 
     def resolve(self,index,names=None,*,prepare_baselines=False,lazy=False):
-        """返回数组、逐数组来源、力诊断；names 默认请求全部相机和力模态。"""
+        """返回数组、逐数组来源、力诊断；prepare_baselines 可按数组判断是否需要基准。"""
         if self.world3d:
             self._lazy=lazy
             return self._recorded_world3d(index,names,lazy)
@@ -315,6 +311,8 @@ class FrameResolver:
                 for name,value in generated.items():
                     if name not in arrays:
                         arrays[name]=value; sources[name]='reconstructed'
+        if callable(prepare_baselines):
+            prepare_baselines=prepare_baselines(arrays)
         if prepare_baselines and any(name.endswith('/depth') for name in arrays):
             # 在光流读取相邻几何、改变当前恢复状态前准备归档需要的基准。
             self._prepared_baselines=(index,tuple(self.numeric['baseline_classes']),
@@ -397,6 +395,15 @@ class FrameResolver:
                 patch[field]=getattr(self.model,field).tolist()
         return patch
 
+    def write_archive_frame(self,archive,arrays,physics,metadata):
+        """保留原始帧号和累计补丁，按需生成深度基准并写入紧凑帧。"""
+        frame=self.last_frame
+        index=frame['index']
+        baselines=(self.depth_baselines(index,archive.settings['baseline_classes'])
+                   if not self.world3d and archive.needs_baselines(arrays) else None)
+        archive.write(frame.get('source_index',index),arrays,physics,
+                      {**metadata,'patch':self.scene_patch(index)},baselines)
+
     def close(self):
         if self._rgb_replay is not None:
             self._rgb_replay.close()
@@ -419,17 +426,19 @@ def reconstruct(path,output=None,cfg=None,names=None,indices=None,*,rgb_backend=
     """向独立 HDF5 派生文件写结果；参数指纹区分不同相机与估计器。"""
     requested=rgb_backend or (cfg or {}).get('export',{}).get('world3d_rgb_backend','recorded')
     with EpisodeReader(path,allow_world3d_render_upgrade=requested!='recorded') as reader:
-        from config import load_export_config
-        effective=load_export_config(reader.cfg,cfg) if cfg is not None else None
         if requested!='recorded' and reader.file.attrs.get('pipeline')!='world3d':
             raise ValueError('RGB 后端重渲染只支持 3DWS 回合')
-        with FrameResolver(reader,effective,world3d_rgb_backend=requested) as resolver:
+        with FrameResolver(reader,cfg,world3d_rgb_backend=requested) as resolver:
             return _reconstruct(reader,resolver,path,output,names,indices)
 
 
 def _reconstruct(reader,resolver,path,output,names,indices):
     """统一写入重建结果；真实渲染后补充后端、设备及设置元信息。"""
-    signature=json.dumps({'config':resolver.cfg,'names':names,'indices':indices},sort_keys=True,separators=(',',':'))
+    identity=source_identity(reader)
+    parameters={'config':resolver.cfg,'names':names,'indices':indices}
+    if resolver.world3d:
+        parameters['cache_version']=identity['cache_version']
+    signature=json.dumps(parameters,sort_keys=True,separators=(',',':'))
     key=hashlib.sha256(signature.encode()).hexdigest()[:16]
     target=Path(output) if output else Path(path).with_name(Path(path).stem+'.derived-'+key+'.h5')
     if target.resolve() == Path(path).resolve():
@@ -440,26 +449,15 @@ def _reconstruct(reader,resolver,path,output,names,indices):
                 return target
         raise FileExistsError(f'目标已存在但不匹配当前源记录或参数: {target}')
     target.parent.mkdir(parents=True,exist_ok=True)
-    from config import load_export_config
-    numeric=load_export_config(resolver.cfg)['storage']['numeric_export']
     context=reader.archive_context(resolver.cfg)
-    context['attributes'].update(parameters=signature,**source_identity(reader))
-    with ArrayArchiveWriter(target,numeric,**context,encoding_workers=resolver.encoding_workers) as out:
-        copy_packets=(out.can_copy_from(reader.archive) and resolver.camera_compatible and resolver.force_compatible)
+    context['attributes'].update(parameters=signature,**identity)
+    with ArrayArchiveWriter(target,resolver.numeric,**context,encoding_workers=resolver.encoding_workers) as out:
         selected=range(reader.length) if indices is None else indices
         for index in selected:
-            arrays,sources,diag=resolver.resolve(index,names,prepare_baselines=not copy_packets,lazy=True)
+            arrays,sources,diag=resolver.resolve(index,names,prepare_baselines=out.needs_baselines,lazy=True)
             frame=resolver.last_frame
             metadata=frame_metadata(frame,resolver.calibration,sources,diag,resolver.flow_pair)
-            metadata['patch']=resolver.scene_patch(frame['index'])
-            if copy_packets and set(sources.values()) <= {'recorded'}:
-                out.write_encoded(frame.get('source_index',frame['index']),reader.archive,arrays,metadata)
-            else:
-                baselines=(resolver.depth_baselines(index,numeric['baseline_classes'])
-                           if not resolver.world3d and out.needs_baselines(arrays) else None)
-                names_physics=('state','qacc','qacc_warmstart','bodies','contacts')
-                physics=frame.subset(names_physics) if isinstance(frame,DeferredValues) else {name:frame[name] for name in names_physics}
-                out.write(frame.get('source_index',frame['index']),arrays,physics,metadata,baselines)
+            resolver.write_archive_frame(out,arrays,frame_physics(frame),metadata)
         if resolver.rgb_used:
             out.set_attributes(rgb_backend=resolver.rgb_backend,render_mujoco_version=mujoco.__version__,
                                **resolver.rgb_attributes)

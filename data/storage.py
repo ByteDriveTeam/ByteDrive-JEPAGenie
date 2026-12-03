@@ -3,7 +3,7 @@
 模块: data/storage.py
 依赖: h5py, numpy, mujoco, data.array_archive, 标准库
 读取配置: storage
-对外接口: EpisodeWriter, EpisodeReader, save_bundle, SCHEMA_VERSION, frame_metadata
+对外接口: EpisodeWriter, EpisodeReader, save_bundle, SCHEMA_VERSION, frame_metadata, frame_physics
 """
 
 import hashlib
@@ -19,6 +19,7 @@ import h5py
 import numpy as np
 import mujoco
 from src.physics import CONTACT_WIDTH
+from .array_archive import DeferredValues
 from .checks import validate_frame
 
 SCHEMA_VERSION = 2
@@ -78,6 +79,12 @@ def frame_metadata(frame,calibration,sources,diagnostics,flow_pair=None):
             'sources':sources,'force_diagnostics':diagnostics,'flow_pair':flow_pair}
 
 
+def frame_physics(frame):
+    """选择归档物理数组，保留紧凑回合的延迟载荷。"""
+    names=('state','qacc','qacc_warmstart','bodies','contacts')
+    return frame.subset(names) if isinstance(frame,DeferredValues) else {name:frame[name] for name in names}
+
+
 class EpisodeWriter:
     """在线采集适配器；与离线合成共用 ArrayArchiveWriter 编码。"""
     def __init__(self,path,cfg,bundle_id,spec,seed,*,encode_during_capture=False):
@@ -90,7 +97,6 @@ class EpisodeWriter:
         self.count=0
         self.closed=False
         self._needs_bundle=bundle_id is None
-        self._metadata={}
         effective=load_export_config(cfg)
         settings=effective['storage']['numeric_export']
         attributes=dict(schema_version=SCHEMA_VERSION,bundle_id=bundle_id,
@@ -131,7 +137,6 @@ class EpisodeWriter:
     def discard(self):
         """释放未发布回合，不生成档案或 partial。"""
         self.archive.discard()
-        self._metadata.clear()
         self.closed=True
 
     def append(self,frame,modalities,patch,diagnostics,calibration,event,baselines=None):
@@ -141,17 +146,12 @@ class EpisodeWriter:
         validate_frame(frame,self.entity_count,CONTACT_WIDTH)
         metadata=frame_metadata(frame,calibration,{name:'recorded' for name in modalities},diagnostics)
         metadata.update(patch=patch,event=event)
-        physics={name:frame[name] for name in ('state','qacc','qacc_warmstart','bodies','contacts')}
-        self.archive.write(self.count,modalities,physics,metadata,baselines)
-        self._metadata[self.count]=deepcopy(metadata)
+        self.archive.write(self.count,modalities,frame_physics(frame),metadata,baselines)
         self.count+=1
 
     def add_modalities(self,index,arrays,flow_pair=None):
         """补齐需要下一帧才能计算的光流，使用相同编码与掩码。"""
-        metadata=self._metadata[index]
-        metadata['sources'].update({name:'recorded' for name in arrays})
-        metadata['flow_pair']=flow_pair
-        self.archive.add_arrays(index,arrays,metadata)
+        self.archive.add_arrays(index,arrays,{'sources':dict.fromkeys(arrays,'recorded'),'flow_pair':flow_pair})
 
     def finish(self,status,metrics=None):
         """结束回合并统一编码、压缩、原子发布。"""
@@ -163,7 +163,7 @@ class EpisodeWriter:
         try:
             self.archive.__exit__(None,None,None)
         finally:
-            self.closed=True;self._metadata.clear()
+            self.closed=True
 
     def abort(self,message):
         """可捕获异常保存统一格式的未完成前缀。"""
@@ -173,7 +173,7 @@ class EpisodeWriter:
         try:
             self.archive.__exit__(RuntimeError,message,None)
         finally:
-            self.closed=True;self._metadata.clear()
+            self.closed=True
 
 
 class EpisodeReader:
@@ -275,7 +275,6 @@ class EpisodeReader:
                           patch=metadata['patch'],event=metadata['event'],calibration=metadata['calibration'],
                           diagnostics=metadata['force_diagnostics'],index=index,source_index=source)
             if lazy:
-                from .array_archive import DeferredValues
                 return DeferredValues(result)
             return result
         result = {}

@@ -13,7 +13,7 @@ import json
 import mujoco
 import numpy as np
 
-from src.physics import MODEL_FIELDS, restore
+from src.physics import MODEL_FIELDS, restore, state_attributes
 from .rendering import SceneBridge, create_rgb_worker, render_cameras
 from .points import DepthCloud
 
@@ -21,7 +21,7 @@ from .points import DepthCloud
 class RGBReplay:
     """按需恢复同一帧并缓存最多两帧，保留异步曝光与点云采样位置。"""
     def __init__(self,reader,settings,backend):
-        from .collector import _state_attributes, world_cameras
+        from .collector import world_cameras
         self.reader=reader
         self.backend=backend
         description=reader.description
@@ -29,7 +29,7 @@ class RGBReplay:
         self.model=reader.world3d_render_model()
         if reader.world3d_render_upgrade:
             recorded=reader.file.attrs
-            actual=_state_attributes(self.model)
+            actual=state_attributes(self.model)
             if (any(recorded.get(key)!=actual[key] for key in ('state_spec','nq','nv')) or
                     json.loads(recorded.get('state_layout','[]'))!=json.loads(actual['state_layout'])):
                 raise ValueError('旧 3DWS 回合的物理状态布局与重编译场景不一致')

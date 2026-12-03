@@ -272,10 +272,19 @@ class ArrayArchiveWriter:
             self.file.flush();self.file.attrs['committed_frames']=len(self._indices);self.file.flush()
 
     def add_arrays(self,index,arrays,metadata_updates=None):
-        """为已提交帧补入需要下一帧才能计算的光流，仍使用同一编码路径。"""
+        """为已提交帧补入数组及其来源，保留已记录数组的来源。"""
         if self.closed or index not in self._indices:
             raise ValueError('无法补齐未提交或已关闭的帧')
         copied={name:np.array(value,copy=True) for name,value in arrays.items()}
+
+        def updated_metadata(text):
+            metadata=json.loads(text)
+            updates=dict(metadata_updates or {})
+            if 'sources' in updates:
+                updates['sources']={**metadata.get('sources',{}),**updates['sources']}
+            metadata.update(updates)
+            return json.dumps(metadata,ensure_ascii=False,allow_nan=False)
+
         if self.write_mode == 'episode':
             position=self._pending_positions[index]
             while self._pending[position] is None:
@@ -283,15 +292,15 @@ class ArrayArchiveWriter:
             frame_index,values,physics,metadata,baselines=self._pending[position]
             if values.keys() & copied.keys():
                 raise ValueError('模态已存在，拒绝覆盖')
+            metadata=updated_metadata(metadata)
             values.update(copied)
-            meta=json.loads(metadata);meta.update(metadata_updates or {})
-            self._pending[position]=(frame_index,values,physics,json.dumps(meta,ensure_ascii=False,allow_nan=False),baselines)
+            self._pending[position]=(frame_index,values,physics,metadata,baselines)
         else:
             group=self.file[f'frames/{index:08d}']
+            metadata=updated_metadata(group['metadata'].asstr()[()])
             for name,value in copied.items():
                 self._encode_dataset(group,'arrays',name,value,{})
-            meta=json.loads(group['metadata'].asstr()[()]);meta.update(metadata_updates or {})
-            group['metadata'][()]=json.dumps(meta,ensure_ascii=False,allow_nan=False)
+            group['metadata'][()]=metadata
         self.original_bytes+=sum(value.nbytes for value in copied.values())
 
     def _write_frame(self,index,arrays,physics,metadata_json,baselines):

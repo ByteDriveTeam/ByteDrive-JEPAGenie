@@ -15,7 +15,7 @@ import numpy as np
 import mujoco
 from config import project_path,target_is_hidden
 from src.scene import load_scene,sample_goal
-from src.physics import snapshot,advance,ModelTracker
+from src.physics import snapshot,advance,state_attributes,ModelTracker
 from src.control import make_controller,apply_action,task_metrics
 from src.sensors import CameraSuite,ForceEstimator
 from data import EpisodeWriter,save_bundle
@@ -41,17 +41,7 @@ class RecordSession:
         self.path=Path(path)
         key=save_bundle(self.path.parent,spec,model)
         self.writer=EpisodeWriter(self.path,cfg,key,spec,seed)
-        layout=[]; offset=0
-        for name,flag in mujoco.mjtState.__members__.items():
-            bit=int(flag)
-            if name == 'mjNSTATE' or bit == 0 or bit & (bit-1):
-                continue
-            size=mujoco.mj_stateSize(model,flag)
-            layout.append({'name':name,'bit':bit,'offset':offset,'size':size})
-            offset+=size
-        import json
-        self.writer.set_attributes(state_spec=int(mujoco.mjtState.mjSTATE_INTEGRATION),
-                                      state_layout=json.dumps(layout),nq=model.nq,nv=model.nv)
+        self.writer.set_attributes(**state_attributes(model))
         self.tracker=ModelTracker(model)
         self.cameras=CameraSuite(model,cfg['cameras'],spec.entities,hide_target=target_is_hidden(cfg))
         self.force=ForceEstimator(model,spec.surfaces,cfg['force'],spec.sampler_plugin)

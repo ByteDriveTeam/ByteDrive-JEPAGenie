@@ -106,9 +106,13 @@ def test_schema1_legacy_episode_remains_readable_and_converts_to_unified_format(
         assert not reader.compact and reader.length == 4
         np.testing.assert_array_equal(reader.frame(0)['state'],frames[0]['state'])
     converted=export_episode(legacy,tmp_path/'converted',video=False)/'arrays.h5'
-    with EpisodeReader(converted) as reader,ArrayArchiveReader(converted) as archive:
-        assert reader.compact and archive.file.attrs['array_archive_version'] == 3
-        assert reader.model().nbody > 0 and reader.length == 4
+    rebuilt=reconstruct(legacy,tmp_path/'rebuilt.h5')
+    for path in (converted,rebuilt):
+        with EpisodeReader(path) as reader,ArrayArchiveReader(path) as archive:
+            assert reader.compact and archive.file.attrs['array_archive_version'] == 3
+            assert reader.model().nbody > 0 and reader.length == 4
+            for index,frame in enumerate(frames):
+                np.testing.assert_array_equal(reader.frame(index)['state'],frame['state'])
 
 
 def test_camera_precision_overrides_survive_independent_reconstruction_and_reuse_cache(tmp_path,monkeypatch):

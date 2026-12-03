@@ -1,7 +1,7 @@
 """验证三后端共用的数据契约、Godot 传输、失败回收和重建/导出选择。
 
 模块: tests/test_godot.py
-依赖: pytest, mujoco, numpy, config, data, src.world3d, src.reconstruction, vis
+依赖: pytest, mujoco, numpy, h5py, config, data, src.physics, src.world3d, src.reconstruction, vis
 读取配置: config/default.yaml
 对外接口: —
 说明: 单元测试替换 RGB 工作进程；真实 GPU 验收使用 scripts.verify_godot。
@@ -11,17 +11,17 @@ import json
 from pathlib import Path
 import sys
 
+import h5py
 import mujoco
 import numpy as np
 import pytest
 
 from config import load_config,load_export_config
 from data import EpisodeReader,EpisodeWriter
-from src.physics import snapshot
+from src.physics import snapshot, state_attributes
 from src.scene import SceneSpec
 from src.sensors import CameraSuite
 from src.world3d.godot import GodotWorker,mesh_corner_normals
-from src.world3d.collector import _state_attributes
 from src.reconstruction import FrameResolver,reconstruct
 from vis import export_episode
 
@@ -181,7 +181,7 @@ def small_world(tmp_path):
     data=mujoco.MjData(model)
     path=tmp_path/'source.h5'
     writer=EpisodeWriter(path,cfg,None,spec,0)
-    writer.set_attributes(pipeline='world3d',rgb_backend='opengl',**_state_attributes(model))
+    writer.set_attributes(pipeline='world3d',rgb_backend='opengl',**state_attributes(model))
     with CameraSuite(model,cameras,spec.entities,workspace=spec.task['workspace']) as suite:
         for index in range(3):
             data.time=index/50
@@ -277,6 +277,37 @@ def test_rgb_cache_retains_backend_metadata_and_invalidates_quality(small_world,
         cfg['world3d']['godot']['taa_settle_frames']+=1
         with FrameResolver(reader,cfg) as resolver:
             assert not resolver.cache.files
+
+
+@pytest.mark.parametrize('backend,overrides',[
+    ('godot',{'godot_executable':'alternate/godot.exe'}),
+    ('blender',{'blender_dir':'alternate/blender','blender_gpu_backend':'vulkan'}),
+])
+def test_rgb_replay_uses_explicit_runtime_settings_and_versions_cache(small_world,tmp_path,monkeypatch,backend,overrides):
+    from src.world3d import replay
+    launches=fake_worker(monkeypatch)
+    create=replay.create_rgb_worker
+
+    def create_checked(settings,selected):
+        assert selected==backend
+        assert {key:settings[key] for key in overrides}==overrides
+        return create(settings,selected)
+
+    monkeypatch.setattr(replay,'create_rgb_worker',create_checked)
+    cfg={'world3d':overrides,'export':{'world3d_rgb_backend':backend}}
+    target=reconstruct(small_world,cfg=cfg,names=['rgb'])
+    export_episode(small_world,tmp_path/'export',cfg=cfg,video=False,modalities=['rgb'])
+    assert len(launches)==1
+
+    for key in overrides:
+        changed={'world3d':{**overrides,key:load_config()['world3d'][key]},'export':cfg['export']}
+        with EpisodeReader(small_world) as reader,FrameResolver(reader,changed) as resolver:
+            assert not resolver.cache.files
+
+    with h5py.File(target,'r+') as file:
+        file.attrs['cache_version']=1
+    with EpisodeReader(small_world) as reader,FrameResolver(reader,cfg) as resolver:
+        assert not resolver.cache.files
 
 
 def test_missing_rgb_export_holds_the_previous_original_exposure(small_world,tmp_path,monkeypatch):

@@ -12,9 +12,8 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 import imageio.v2 as imageio
-from config import project_path, load_export_config, merge_config, target_is_hidden
-from data import EpisodeReader,ArrayArchiveWriter,frame_metadata
-from data.array_archive import DeferredValues
+from config import project_path, target_is_hidden
+from data import EpisodeReader,ArrayArchiveWriter,frame_metadata,frame_physics
 from src.reconstruction import FrameResolver
 from .presentation import heatmap, labels_image, DepthDisplay, modality_images, compose_preview, compose_world3d_preview
 from .world3d import World3DDisplay
@@ -61,16 +60,18 @@ def export_episode(path,output=None,indices=None,video=None,save_arrays=True,der
     默认用几何光流替换实例显示，保留实例数值；显式 modalities 精确选择。
     """
     rgb_requested=(cfg or {}).get('export',{}).get('world3d_rgb_backend','recorded')
-    with EpisodeReader(path,allow_world3d_render_upgrade=rgb_requested!='recorded') as reader:
+    with EpisodeReader(path,allow_world3d_render_upgrade=rgb_requested!='recorded') as reader,ExitStack() as stack:
         world3d=reader.file.attrs.get('pipeline')=='world3d'
         if rgb_requested!='recorded' and not world3d:
             raise ValueError('RGB 后端重渲染只支持 3DWS 回合')
-        explicit_fps='video_fps' in (cfg or {}).get('export',{})
-        cfg = load_export_config(reader.cfg, cfg)
-        if video_mode is not None:
-            cfg = merge_config(cfg, {'export': {'video_mode': video_mode}})
-        if instance_view is not None:
-            cfg = merge_config(cfg, {'export': {'instance_view': instance_view}})
+        display_overrides={**(cfg or {}).get('export',{})}
+        explicit_fps='video_fps' in display_overrides
+        for key,value in (('video_mode',video_mode),('instance_view',instance_view)):
+            if value is not None:
+                display_overrides[key]=value
+        resolver=stack.enter_context(FrameResolver(reader,{**(cfg or {}),'export':display_overrides},
+                                                   derived_paths=derived_paths))
+        cfg=resolver.cfg
         settings = cfg['export']
         if world3d and not explicit_fps:
             settings['video_fps']=reader.cfg['simulation']['frame_hz']
@@ -143,8 +144,7 @@ def export_episode(path,output=None,indices=None,video=None,save_arrays=True,der
                     manifest['videos'][name]['source_arrays']=[World3DDisplay.point_position]
             writers[name].append_data(image)
 
-        with FrameResolver(reader,cfg,derived_paths=derived_paths,
-                           world3d_rgb_backend=settings.get('world3d_rgb_backend','recorded')) as resolver,ExitStack() as numeric_stack:
+        with ExitStack() as numeric_stack:
             world_display=None
             world_tiles={}
             if world3d and needs_images:
@@ -156,13 +156,11 @@ def export_episode(path,output=None,indices=None,video=None,save_arrays=True,der
                     raise ValueError('没有可显示的 3D 点云、相机或指端力模态')
             context=reader.archive_context(cfg)
             archive=numeric_stack.enter_context(ArrayArchiveWriter(root/'arrays.h5',numeric,**context,
-                encoding_workers=cfg['storage'].get('encoding_workers'))) if save_arrays and numeric['format'] in ('compact','both') else None
-            copy_packets=(archive is not None and archive.can_copy_from(reader.archive) and
-                          resolver.camera_compatible and resolver.force_compatible)
+                encoding_workers=resolver.encoding_workers)) if save_arrays and numeric['format'] in ('compact','both') else None
             try:
                 for index in selected:
                     arrays,sources,diagnostics=resolver.resolve(index,requested,
-                        prepare_baselines=archive is not None and not copy_packets and not world3d,lazy=True)
+                        prepare_baselines=archive.needs_baselines if archive is not None else False,lazy=True)
                     frame=resolver.last_frame
                     calibration = getattr(resolver,'calibration',{})
                     flow_pair = resolver.flow_pair if include_flow else None
@@ -190,17 +188,9 @@ def export_episode(path,output=None,indices=None,video=None,save_arrays=True,der
                     if save_arrays:
                         pair={key:value for key,value in flow_pair.items() if key != 'calibration'} if flow_pair else None
                         metadata=frame_metadata(frame,calibration,sources,diagnostics,pair)
-                        physics_names=('state','qacc','qacc_warmstart','bodies','contacts')
-                        physics=frame.subset(physics_names) if isinstance(frame,DeferredValues) else {key:frame[key] for key in physics_names}
+                        physics=frame_physics(frame)
                         if archive is not None:
-                            # 抽帧输出保留原始源帧号，并把其之前累计的模型变更带入本帧。
-                            cumulative=resolver.scene_patch(index)
-                            if copy_packets and set(sources.values()) <= {'recorded'}:
-                                archive.write_encoded(frame.get('source_index',index),reader.archive,arrays,{**metadata,'patch':cumulative})
-                            else:
-                                baselines=(resolver.depth_baselines(index,numeric['baseline_classes'])
-                                           if not world3d and archive.needs_baselines(arrays) else None)
-                                archive.write(frame.get('source_index',index),arrays,physics,{**metadata,'patch':cumulative},baselines)
+                            resolver.write_archive_frame(archive,arrays,physics,metadata)
                         if numeric['format'] in ('npy','both'):
                             directory.mkdir(exist_ok=False)
                             for key,value in physics.items():
