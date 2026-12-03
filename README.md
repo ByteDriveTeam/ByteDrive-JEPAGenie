@@ -2,7 +2,7 @@
 
 [简体中文](README.zh-CN.md)
 
-ByteDrive JEPAGenie uses MuJoCo 4.0 to collect and reconstruct multimodal robot interaction data. The v3 world model and its training, validation, and sampling pipelines support Push T in cluttered environments. A separate 3DWS pipeline collects, reconstructs, and exports bimanual trajectories for future bimanual model development.
+ByteDrive JEPAGenie uses MuJoCo 4.0 to collect and reconstruct multimodal robot interaction data. The v3 world model and its training, validation, and sampling pipelines support Push T in cluttered environments. The separate 3DWS pipeline draws on the multimodal 3D simulation ideas of 3D World Simulator to collect, reconstruct, and export trajectories for future bimanual model development. [3D World Simulator](https://jwang771.github.io/3dworldsimulator/)
 
 ## Setup
 

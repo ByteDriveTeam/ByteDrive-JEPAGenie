@@ -2,7 +2,7 @@
 
 [English](README.md)
 
-项目基于 MuJoCo 4.0。当前的多模态世界模型 v3 及其训练、验证和采样管线专用于复杂环境 Push T。3DWS 双臂管线独立提供采集、重建和导出，为后续开发的双臂模型准备数据。
+项目基于 MuJoCo 4.0。当前的多模态世界模型 v3 及其训练、验证和采样管线专用于复杂环境 Push T。独立的 3DWS 双臂管线借鉴了 3D World Simulator 的多模态三维仿真思路，通过采集、重建和导出轨迹为后续双臂模型开发准备数据。[3D World Simulator](https://jwang771.github.io/3dworldsimulator/)
 
 ## 3DWS 双臂任务采集
 
