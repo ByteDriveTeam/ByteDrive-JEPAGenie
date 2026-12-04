@@ -1,6 +1,6 @@
 """以本地FileStore验证CPU双进程DDP/JVP和空验证分片，不代替Linux CUDA验收。
 
-模块: tests/test_ddp_learning.py
+模块: tests/meanflow/test_ddp_learning.py
 依赖: pytest, torch.distributed, tests.test_learning_pipeline, src.training
 读取配置: model, training（合成小模型与测试目录）
 对外接口: —

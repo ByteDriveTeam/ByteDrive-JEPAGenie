@@ -1,6 +1,6 @@
 """固定桌面投影、连续量标准化和训练模态预处理，不创建仿真/渲染资源。
 
-模块: data/learning_preprocessing.py
+模块: data/meanflow/learning_preprocessing.py
 依赖: numpy, 标准库
 读取配置: model（由调用方传入），回合内记录标定和桌面几何
 对外接口: TableProjection, ChannelMoments, FramePreprocessor, preprocessing_contract

@@ -1,6 +1,6 @@
 """窗口训练、精度退火与显存选批、预测头冻结、DDP、确定性续训及采样。
 
-模块: src/training/engine.py
+模块: src/training/meanflow/engine.py
 依赖: torch, numpy, config, data, src.model, 标准库
 读取配置: model, training
 对外接口: train, validate_checkpoint, sample_episode, load_model
@@ -23,7 +23,7 @@ from torch.utils.data import DataLoader, DistributedSampler
 
 from config import project_path
 from data import ArrayArchiveReader, EpisodeDataset, collate_episodes, load_statistics
-from data.learning import window_frames
+from data.meanflow.learning import window_frames
 from src.model import WorldModel, MODEL_VERSION
 
 

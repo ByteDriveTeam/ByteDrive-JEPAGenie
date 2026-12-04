@@ -1,7 +1,7 @@
 """VISReg、自适应加权MeanFlow与稳定性指标，支持冻结表征的预测头微调。
 
-模块: src/model/losses.py
-依赖: torch, src.model.world_model
+模块: src/model/meanflow/losses.py
+依赖: torch, src.model.meanflow.world_model
 读取配置: training（由模型传入）
 对外接口: visreg_regularizer, global_visreg, meanflow_loss, world_model_loss
 说明: 公式参考 arxiv:2606.02572 与 arxiv:2505.13447，未移植第三方代码。

@@ -1,0 +1,181 @@
+"""编码彩色点云并从稠密 latent 解码全网格带纹理 3D Gaussian。
+
+模块: src/model/world3d/encoder_decoder/model.py
+依赖: torch, .sparse, .checks
+读取配置: world3d_encoder_decoder
+对外接口: PointCloudAutoencoder, GaussianGrid, DecoderOutput, normalize_xyz, rotation_matrix
+"""
+
+from dataclasses import dataclass
+import math
+from time import perf_counter
+
+import torch
+from torch import nn
+from torch.nn import functional as F
+
+from .checks import validate_cloud, validate_latent
+from .sparse import (PointBlock, SparseBlock, SparseDownsample, flat_index, grid_coordinates,
+                     mean_by_index, point_neighborhood, voxel_coordinates)
+
+
+def normalize_xyz(xyz, bounds):
+    """用回合工作区逐轴将米制世界坐标映射到 [-1,1]。"""
+    return ((xyz - bounds[0]) * 2 / (bounds[1] - bounds[0]) - 1).clamp(-1, 1)
+
+
+def unit_vectors(values):
+    norm = torch.linalg.vector_norm(values, dim=-1, keepdim=True)
+    basis = torch.zeros_like(values)
+    basis[..., 0] = 1
+    return torch.where(norm > 1e-8, values / norm.clamp_min(1e-8), basis)
+
+
+def rotation_matrix(quaternion):
+    """单位 wxyz 四元数映射到局部轴为列的旋转矩阵。"""
+    w, x, y, z = quaternion.unbind(-1)
+    return torch.stack((1-2*(y*y+z*z), 2*(x*y-z*w), 2*(x*z+y*w),
+                        2*(x*y+z*w), 1-2*(x*x+z*z), 2*(y*z-x*w),
+                        2*(x*z-y*w), 2*(y*z+x*w), 1-2*(x*x+y*y)), dim=-1).unflatten(-1, (3, 3))
+
+
+def voxel_centers(size, reference):
+    coordinates = grid_coordinates(torch.arange(math.prod(size), device=reference.device), size)
+    return (coordinates + 0.5) * (2 / reference.new_tensor(size)) - 1
+
+
+def pixel_shuffle_3d(values, channels):
+    batch, _, x, y, z = values.shape
+    return (values.reshape(batch, channels, 2, 2, 2, x, y, z)
+            .permute(0, 1, 5, 2, 6, 3, 7, 4).reshape(batch, channels, x*2, y*2, z*2))
+
+
+def _record(device, start, name, profile):
+    if profile is not None:
+        if device.type == "cuda":
+            torch.cuda.synchronize(device)
+        profile[name] = profile.get(name, 0.0) + perf_counter() - start
+
+
+@dataclass
+class GaussianGrid:
+    """字段布局 [B,X,Y,Z,K,...]，纹理尾轴为 [U,V,RGB]。"""
+
+    center: torch.Tensor
+    scale: torch.Tensor
+    rotation: torch.Tensor
+    opacity: torch.Tensor
+    texture: torch.Tensor
+
+
+@dataclass
+class DecoderOutput:
+    """占用 logits 从最粗到最细排列，形状为 [B,X,Y,Z]。"""
+
+    occupancy: tuple
+    gaussians: GaussianGrid
+
+
+class PointCloudAutoencoder(nn.Module):
+    """仅用 RGB 点云学习稠密单位模长 latent。"""
+
+    def __init__(self, settings):
+        super().__init__()
+        self.settings = settings
+        self.sizes = [tuple(v // 2**i for v in settings["grid_size"]) for i in range(4)]
+        self.register_buffer("frequencies", torch.pi * 2**torch.arange(settings["position_bands"]),
+                             persistent=False)
+        self.register_buffer("rgb_mean", torch.tensor([0.485, 0.456, 0.406]), persistent=False)
+        self.register_buffer("rgb_std", torch.tensor([0.229, 0.224, 0.225]), persistent=False)
+        position_dim = settings["position_bands"] * 6
+        self.point_input = nn.Linear(9 + position_dim, 8)
+        self.point_blocks = nn.ModuleList(PointBlock() for _ in range(3))
+        self.sparse = nn.ModuleList(SparseBlock(channels, expansion)
+                                    for channels, expansion in zip((8, 16, 32, 64), (2, 2, 4, 4)))
+        self.down = nn.ModuleList(SparseDownsample(a, b) for a, b in ((8, 16), (16, 32), (32, 64)))
+        self.fill = nn.Sequential(nn.Linear(64 + position_dim, 64), nn.GELU(), nn.Linear(64, 64))
+        self.fuse = nn.Conv3d(64, 64, 3, padding=1)
+        self.latent = nn.Conv3d(64, 8, 1)
+        channels = (256, 128, 64, 32)
+        self.decoder_input = nn.Conv3d(8, channels[0], 1)
+        self.up = nn.ModuleList(nn.Conv3d(a, 8*b, 1) for a, b in zip(channels, channels[1:]))
+        self.refine = nn.ModuleList(nn.Conv3d(c, c, 3, padding=1, groups=c) for c in channels)
+        self.occupancy = nn.ModuleList(nn.Conv3d(c, 1, 1) for c in channels)
+        self.splat_head = nn.Conv3d(channels[-1], settings["gaussians_per_voxel"] * 23, 1)
+
+    def _position(self, xyz):
+        phase = xyz[..., None] * self.frequencies
+        return torch.cat((phase.sin(), phase.cos()), dim=-1).flatten(-2)
+
+    def _encode_one(self, xyz, rgb, profile):
+        start = perf_counter()
+        size = self.sizes[0]
+        coordinates = voxel_coordinates(xyz, size)
+        keys, inverse = flat_index(coordinates, size).unique(sorted=True, return_inverse=True)
+        if len(xyz):
+            local = (xyz + 1) * xyz.new_tensor(size) - 2 * coordinates - 1
+            rgb = (rgb.float() / 255 - self.rgb_mean) / self.rgb_std
+            features = self.point_input(torch.cat((rgb, xyz, local, self._position(xyz)), dim=-1))
+            source, target = point_neighborhood(local.detach(), inverse, len(keys))
+            delta = (local[source] - local[target]) / 2
+            for block in self.point_blocks:
+                features = block(features, source, target, delta)
+            _record(xyz.device, start, "point_convolution", profile)
+            start = perf_counter()
+            features = self.sparse[0](mean_by_index(features, inverse, len(keys)), keys, size)
+            for level, down in enumerate(self.down):
+                features, keys = down(features, keys, self.sizes[level])
+                features = self.sparse[level + 1](features, keys, self.sizes[level + 1])
+            gap = features.mean(0)
+            _record(xyz.device, start, "sparse_backbone", profile)
+        else:
+            features = xyz.new_empty((0, 64))
+            gap = xyz.new_zeros(64)
+        size = self.sizes[-1]
+        count = math.prod(size)
+        empty = torch.ones(count, device=xyz.device, dtype=torch.bool)
+        empty[keys] = False
+        empty_keys = torch.where(empty)[0]
+        positions = self._position(voxel_centers(size, xyz)[empty_keys])
+        fill = self.fill(torch.cat((gap.expand(len(positions), -1), positions), dim=-1))
+        dense = features.new_zeros((count, 64)).index_copy(0, keys, features)
+        dense = dense.index_copy(0, empty_keys, fill)
+        return dense.transpose(0, 1).reshape(64, *size)
+
+    def encode_normalized(self, xyz, rgb, profile=None):
+        """训练入口接收已经归一化的变长点云视图。"""
+        dense = torch.stack([self._encode_one(points, colors, profile)
+                             for points, colors in zip(xyz, rgb, strict=True)])
+        values = self.latent(dense + F.gelu(self.fuse(dense)))
+        return unit_vectors(values.movedim(1, -1)).movedim(-1, 1)
+
+    def encode(self, xyz, rgb, bounds):
+        """接受三个等长批序列，输出 [B,8,X/8,Y/8,Z/8]。"""
+        normalized = []
+        for points, colors, box in zip(xyz, rgb, bounds, strict=True):
+            validate_cloud(points, colors, box)
+            normalized.append(normalize_xyz(points.float(), box.float()))
+        return self.encode_normalized(normalized, rgb)
+
+    def decode(self, latent):
+        """全空间解码，二分类占用从 logits > 0 取得。"""
+        validate_latent(latent, self.sizes[-1])
+        features = F.gelu(self.decoder_input(latent))
+        occupancy = []
+        for level, (refine, head) in enumerate(zip(self.refine, self.occupancy)):
+            if level:
+                features = F.gelu(pixel_shuffle_3d(self.up[level - 1](features), head.in_channels))
+            features = features + F.gelu(refine(features))
+            occupancy.append(head(features)[:, 0])
+        size = self.sizes[0]
+        raw = self.splat_head(features).movedim(1, -1).unflatten(-1, (-1, 23))
+        center = voxel_centers(size, raw).reshape(*size, 1, 3)
+        center = center + raw[..., :3].tanh() / raw.new_tensor(size)
+        edge = 2 / max(size)
+        tangent = edge * (0.05 + 0.70 * raw[..., 3:5].sigmoid())
+        thickness = 0.05 * edge + (tangent.amin(-1, keepdim=True) - 0.05 * edge) * raw[..., 5:6].sigmoid()
+        scale = torch.cat((tangent, thickness), dim=-1)
+        rotation = unit_vectors(raw[..., 6:10])
+        opacity = raw[..., 10].sigmoid()
+        texture = raw[..., 11:].sigmoid().unflatten(-1, (2, 2, 3))
+        return DecoderOutput(tuple(occupancy), GaussianGrid(center, scale, rotation, opacity, texture))

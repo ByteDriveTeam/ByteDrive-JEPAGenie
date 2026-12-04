@@ -218,6 +218,9 @@ def validate_config(cfg: dict, *, include_learning=True) -> None:
     if include_learning:
         from .checks import validate_learning_config
         validate_learning_config(cfg)
+        if "world3d_encoder_decoder" in cfg:
+            from .checks.world3d_encoder_decoder import validate_encoder_decoder
+            validate_encoder_decoder(cfg["world3d_encoder_decoder"])
 
 
 def world3d_workspace(settings,task):

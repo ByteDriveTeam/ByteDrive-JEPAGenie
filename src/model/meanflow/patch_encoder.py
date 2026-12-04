@@ -1,7 +1,7 @@
 """仅在原始Patch内执行分辨率受限卷积、固定低通下采样和通道处理。
 
-模块: src/model/patch_encoder.py
-依赖: torch, src.model.layers
+模块: src/model/meanflow/patch_encoder.py
+依赖: torch, src.model.meanflow.layers
 读取配置: model.encoder_*、patch_size、tubelet_size、dim、norm_eps
 对外接口: PatchEncoder, PatchDownsample
 说明: 所有填充均在独立Patch内；低通滤波为固定buffer，未移植第三方代码。

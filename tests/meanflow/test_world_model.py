@@ -1,6 +1,6 @@
 """验证块因果、内容隔离、寄存器、掩码、官方时间尺度及自适应MeanFlow梯度。
 
-模块: tests/test_world_model.py
+模块: tests/meanflow/test_world_model.py
 依赖: pytest, torch, config, src.model
 读取配置: model, training（测试显式缩小）
 对外接口: —
@@ -13,11 +13,11 @@ torch = pytest.importorskip("torch")
 from torch.nn.attention import sdpa_kernel, SDPBackend
 from config import load_config
 from src.model import WorldModel
-from src.model.layers import AdaFuse, Attention, Layout
-from src.model.losses import meanflow_loss, visreg_regularizer, global_visreg
-from src.model.world_model import sample_visibility
-from src.model.world_model import TimeCondition
-from src.model.patch_encoder import PatchDownsample
+from src.model.meanflow.layers import AdaFuse, Attention, Layout
+from src.model.meanflow.losses import meanflow_loss, visreg_regularizer, global_visreg
+from src.model.meanflow.world_model import sample_visibility
+from src.model.meanflow.world_model import TimeCondition
+from src.model.meanflow.patch_encoder import PatchDownsample
 
 
 @pytest.fixture

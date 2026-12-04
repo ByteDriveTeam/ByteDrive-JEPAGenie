@@ -95,21 +95,43 @@
 - `Doc/架构与数据契约.md` — 定义物理时刻、字段、坐标、力模型和公开接口。
 - `Doc/验收记录.md` — 记录实际验证证据、产物位置和已知限制。
 - `Doc/重建与导出性能.md` — 记录硬件路径、真实数据剖析、数据一致性与前后性能对比。
-- `requirements-train.txt` — 声明可选PyTorch训练依赖，不改变采集依赖安装方式。
+- `requirements-train.txt` — 声明 PyTorch 和 3DWS 线性分配所需的 SciPy 训练依赖。
 - `config/checks/__init__.py` — 导出模型与训练配置静态约束。
-- `config/checks/model_checks.py` — 校验模型维度、RoPE、分块及训练参数。
-- `data/learning_preprocessing.py` — 预计算桌面力投影并统一连续量统计与输入预处理。
-- `data/learning.py` — 冻结episode划分、离线标准化统计、按源频率切重叠窗口及批次补齐。
+- `config/checks/meanflow/__init__.py` — 标识 MeanFlow 专属配置校验包。
+- `config/checks/meanflow/model_checks.py` — 校验模型维度、RoPE、分块及训练参数。
+- `data/meanflow/__init__.py` — 标识 MeanFlow 专属数据处理包。
+- `data/meanflow/learning_preprocessing.py` — 预计算桌面力投影并统一连续量统计与输入预处理。
+- `data/meanflow/learning.py` — 冻结episode划分、离线标准化统计、按源频率切重叠窗口及批次补齐。
 - `src/model/__init__.py` — 导出世界模型公开接口。
-- `src/model/layers.py` — 实现SDPA、可微只读条件、只读CLS、低维残差、BlockAttnRes及AdaFuse。
-- `src/model/patch_encoder.py` — 在独立Patch内执行分辨率受限卷积、对齐低通下采样及通道编码。
-- `src/model/world_model.py` — 编码局部输入与条件，支持冻结表征后微调MeanFlow预测头及潜变量rollout。
-- `src/model/losses.py` — 计算VISReg、自适应加权MeanFlow及稳定性指标，预测头阶段停止骨干梯度并只优化MeanFlow。
+- `src/model/meanflow/__init__.py` — 标识 MeanFlow 模型实现包。
+- `src/model/meanflow/layers.py` — 实现SDPA、可微只读条件、只读CLS、低维残差、BlockAttnRes及AdaFuse。
+- `src/model/meanflow/patch_encoder.py` — 在独立Patch内执行分辨率受限卷积、对齐低通下采样及通道编码。
+- `src/model/meanflow/world_model.py` — 编码局部输入与条件，支持冻结表征后微调MeanFlow预测头及潜变量rollout。
+- `src/model/meanflow/losses.py` — 计算VISReg、自适应加权MeanFlow及稳定性指标，预测头阶段停止骨干梯度并只优化MeanFlow。
 - `src/training/__init__.py` — 导出训练、验证、检查点和采样接口。
-- `src/training/engine.py` — 管理窗口训练、FP32退火、显存选批与累积、预测头冻结、DDP、精确续训及采样。
-- `scripts/verify_world_model.py` — 使用显式真实短片段分别检查默认模型与训练联通。
-- `tests/test_world_model.py` — 验证因果性、掩码、CLS隔离、寄存器、官方时间尺度与自适应MeanFlow梯度。
-- `tests/test_learning_pipeline.py` — 验证投影守恒、统计隔离、窗口边界/尾块丢弃、裁剪监控、续训和采样。
-- `tests/test_ddp_learning.py` — 使用FileStore检查CPU双进程DDP、JVP、空验证分片及跨冻结阶段累积/续训。
-- `tests/test_training_phases.py` — 验证退火边界、CUDA模拟显存选批、有效批量、冻结参数及跨阶段精确续训。
+- `src/training/meanflow/__init__.py` — 标识 MeanFlow 训练实现包。
+- `src/training/meanflow/engine.py` — 管理窗口训练、FP32退火、显存选批与累积、预测头冻结、DDP、精确续训及采样。
+- `scripts/meanflow/verify_world_model.py` — 使用显式真实短片段分别检查默认模型与训练联通。
+- `scripts/meanflow/__init__.py` — 标识 MeanFlow 验证脚本包。
+- `scripts/verify_world_model.py` — 保留 MeanFlow 真实片段验证的外部入口。
+- `tests/meanflow/test_world_model.py` — 验证因果性、掩码、CLS隔离、寄存器、官方时间尺度与自适应MeanFlow梯度。
+- `tests/meanflow/test_learning_pipeline.py` — 验证投影守恒、统计隔离、窗口边界/尾块丢弃、裁剪监控、续训和采样。
+- `tests/meanflow/test_ddp_learning.py` — 使用FileStore检查CPU双进程DDP、JVP、空验证分片及跨冻结阶段累积/续训。
+- `tests/meanflow/test_training_phases.py` — 验证退火边界、CUDA模拟显存选批、有效批量、冻结参数及跨阶段精确续训。
 - `Doc/模型与训练.md` — 说明模型、损失、标准化、运行接口及验证边界。
+
+## 3DWS 点云自编码器
+
+- `config/checks/world3d_encoder_decoder.py` — 校验点云自编码器的网格、增强、损失和训练设置。
+- `data/world3d/__init__.py` — 导出 3DWS 回合划分与点云帧读取接口。
+- `data/world3d/point_clouds.py` — 冻结完整 3DWS 回合划分并逐帧读取成对 XYZ 和 RGB。
+- `src/model/world3d/__init__.py` — 标识 3DWS 模型包。
+- `src/model/world3d/encoder_decoder/__init__.py` — 导出点云自编码器及稠密解码结果。
+- `src/model/world3d/encoder_decoder/checks/__init__.py` — 校验点云输入与紧凑 latent 的模型接口。
+- `src/model/world3d/encoder_decoder/sparse.py` — 实现体素内点卷积、稀疏深度卷积和稀疏降采样。
+- `src/model/world3d/encoder_decoder/model.py` — 实现非空 GAP 条件填充、稠密 latent 和带局部纹理的全网格 Gaussian 解码。
+- `src/model/world3d/encoder_decoder/losses.py` — 计算四级占用、双向线性分配、纹理颜色、覆盖和增强一致性监督。
+- `src/training/world3d/__init__.py` — 标识 3DWS 训练组件包。
+- `src/training/world3d/encoder_decoder/__init__.py` — 导出点云自编码器训练与检查点加载接口。
+- `src/training/world3d/encoder_decoder/engine.py` — 管理训练、验证、五份 epoch 检查点轮换和断点恢复。
+- `tests/world3d/test_encoder_decoder.py` — 验证稀疏数值、坐标与纹理契约、完整监督和确定性 CPU 续训。

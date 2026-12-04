@@ -1,6 +1,6 @@
 """验证投影守恒、统计隔离、重叠窗口、精确续训和采样数据契约。
 
-模块: tests/test_learning_pipeline.py
+模块: tests/meanflow/test_learning_pipeline.py
 依赖: pytest, numpy, torch（模型集成测试）, config, data, src.training
 读取配置: model, training（测试显式缩小）
 对外接口: —
@@ -14,7 +14,7 @@ import pytest
 from config import load_config
 from data import (ArrayArchiveWriter, ArrayArchiveReader, prepare_statistics, load_statistics,
                   TableProjection, FramePreprocessor, EpisodeDataset, collate_episodes, ChannelMoments)
-from data.learning import complete_indices, window_frames
+from data.meanflow.learning import complete_indices, window_frames
 
 
 @pytest.fixture

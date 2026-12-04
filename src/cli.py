@@ -47,6 +47,13 @@ def main(argv=None):
             child.add_argument('--resume')
             child.add_argument('--device')
             child.add_argument('--max-steps', type=int)
+    child = sub.add_parser('train-3dws-encoder-decoder', help='训练 3DWS 彩色点云自编码器')
+    child.add_argument('--config')
+    child.add_argument('--data')
+    child.add_argument('--output')
+    child.add_argument('--device')
+    child.add_argument('--max-steps', type=int)
+    child.add_argument('--resume', help='检查点路径或 latest')
     child = sub.add_parser('validate')
     child.add_argument('checkpoint')
     child.add_argument('--device', default='auto')
@@ -82,6 +89,14 @@ def main(argv=None):
             child.add_argument('--instance-view',choices=['flow','instance','both'],help='默认实例显示替换为光流，也可恢复实例或同时显示')
             child.add_argument('--modalities',help='选择可视化模态。3D 回合可选 point_cloud 和 robot/finger_contact_field')
     args=parser.parse_args(argv)
+    if args.command == 'train-3dws-encoder-decoder':
+        from src.training.world3d.encoder_decoder import train
+        key = 'world3d_encoder_decoder'
+        overrides = {name: getattr(args, name) for name in ('data', 'output', 'device', 'max_steps')
+                     if getattr(args, name) is not None}
+        settings = load_config(args.config, {key: overrides})[key]
+        print(json.dumps(train(settings, args.resume), ensure_ascii=False, indent=2))
+        return
     if args.command in ('stats', 'train', 'validate', 'sample'):
         if args.command in ('stats', 'train'):
             overrides = {}

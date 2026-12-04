@@ -1,0 +1,93 @@
+"""只读取原始 3DWS 回合的彩色点云采样帧。
+
+模块: data/world3d/point_clouds.py
+依赖: h5py, numpy, config, data.ArrayArchiveReader
+读取配置: —
+对外接口: CloudFrames, split_episodes
+"""
+
+from contextlib import AbstractContextManager
+from itertools import accumulate
+from bisect import bisect_right
+
+import h5py
+import numpy as np
+
+from config import project_path
+from data import ArrayArchiveReader
+
+
+XYZ = "point_cloud/xyz"
+RGB = "point_cloud/color"
+
+
+def split_episodes(path, validation_fraction, seed):
+    """在展开帧号前冻结原始回合划分，并记录用于恢复的源文件标识。"""
+    root = project_path(path)
+    paths = [root] if root.is_file() else sorted(root.rglob("*.h5"))
+    episodes = []
+    for source in paths:
+        if source.name.endswith(".partial.h5"):
+            continue
+        with h5py.File(source, "r") as handle:
+            attrs = handle.attrs
+            if (attrs.get("pipeline") != "world3d" or attrs.get("array_archive_version") != 3
+                    or not attrs.get("bundle_id") or not attrs.get("completed", False)):
+                continue
+            identity = [str(attrs.get("task", "")), str(attrs.get("seed", attrs["bundle_id"]))]
+        with ArrayArchiveReader(source) as reader:
+            frames = []
+            for index in reader.indices:
+                names = f"frames/{index:08d}/arrays/"
+                xyz, rgb = names + XYZ in reader.file, names + RGB in reader.file
+                if xyz != rgb:
+                    raise ValueError(f"{source} 帧 {index} 的 XYZ 与 RGB 未成对归档")
+                if xyz:
+                    frames.append(index)
+            if frames:
+                stat = source.stat()
+                episodes.append({"path": str(source), "size": stat.st_size, "mtime_ns": stat.st_mtime_ns,
+                                 "identity": identity,
+                                 "bounds": reader.description["task"]["workspace"], "frames": frames})
+    if not episodes:
+        raise FileNotFoundError(f"没有完整的 3DWS 点云回合: {root}")
+    identities = sorted({tuple(entry["identity"]) for entry in episodes})
+    count = min(len(identities)-1, max(1, round(len(identities)*validation_fraction))) if validation_fraction else 0
+    selected = np.random.default_rng(seed).permutation(len(identities))[:count]
+    validation = {identities[i] for i in selected}
+    # 同任务同种子的多个渲染版本须留在同一个划分。
+    return {"train": [entry for entry in episodes if tuple(entry["identity"]) not in validation],
+            "validation": [entry for entry in episodes if tuple(entry["identity"]) in validation]}
+
+
+class CloudFrames(AbstractContextManager):
+    """按冻结索引读取，每个数据集最多保留一个打开的归档。"""
+
+    def __init__(self, episodes):
+        self.episodes = episodes
+        self.ends = list(accumulate(len(entry["frames"]) for entry in episodes))
+        self.archive = None
+        self.current = None
+
+    def __len__(self):
+        return self.ends[-1] if self.ends else 0
+
+    def __getitem__(self, index):
+        if not 0 <= index < len(self):
+            raise IndexError(index)
+        number = bisect_right(self.ends, index)
+        entry = self.episodes[number]
+        frame = entry["frames"][index - (self.ends[number-1] if number else 0)]
+        if self.current != number or self.archive is None:
+            self.close()
+            self.archive = ArrayArchiveReader(entry["path"])
+            self.current = number
+        return self.archive.array(frame, XYZ), self.archive.array(frame, RGB), np.array(entry["bounds"], np.float32)
+
+    def close(self):
+        if self.archive is not None:
+            self.archive.close()
+            self.archive = None
+
+    def __exit__(self, *_exc):
+        self.close()

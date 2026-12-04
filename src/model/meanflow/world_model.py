@@ -1,7 +1,7 @@
 """三分支输入、只读内容CLS、寄存器及条件MeanFlow世界模型。
 
-模块: src/model/world_model.py
-依赖: torch, src.model.layers, src.model.patch_encoder, src.model.losses
+模块: src/model/meanflow/world_model.py
+依赖: torch, src.model.meanflow.layers, src.model.meanflow.patch_encoder, src.model.meanflow.losses
 读取配置: model, training（由调用方传入）
 对外接口: WorldModel.encode, compute_loss, set_head_only, sample_next, rollout
 """

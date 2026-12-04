@@ -407,3 +407,28 @@ training:
   validate_every: 100
   log_every: 1
   sample_count: 1
+
+# 3DWS 点云自编码器。网格依次减半三次，坐标归一化使用各回合归档的工作区。
+world3d_encoder_decoder:
+  grid_size: [48, 48, 24]
+  position_bands: 4
+  gaussians_per_voxel: 16
+  data: output/3dworldsimulator
+  output: output/training/3dws-encoder-decoder
+  device: auto
+  seed: 0
+  epochs: 100
+  batch_size: 1
+  max_steps: 0  # 0 表示由 epoch 数决定
+  checkpoint_every: 100
+  validation_fraction: 0.1
+  learning_rate: 0.0003
+  weight_decay: 0.01
+  clip_grad: 1.0
+  mask_fraction: 0.15
+  noise_std: 0.01  # [-1,1] 工作区坐标中的标准差
+  color_chunk: 256
+  background_opacity: 0.01
+  minimum_mass: 0.25  # 真实点处的最低 Gaussian 核响应
+  loss_weights: {occupancy: 1.0, coordinates: 1.0, color: 1.0, uniformity: 0.1,
+                 continuity: 0.1, background: 1.0, consistency: 0.1}

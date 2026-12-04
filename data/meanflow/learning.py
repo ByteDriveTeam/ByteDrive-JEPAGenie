@@ -1,7 +1,7 @@
 """episode划分、离线统计和重叠时间窗口加载，保持现有紧凑档案契约。
 
-模块: data/learning.py
-依赖: numpy, torch（仅取训练样本时）, data.array_archive, data.learning_preprocessing
+模块: data/meanflow/learning.py
+依赖: numpy, torch（仅取训练样本时）, data.array_archive, data.meanflow.learning_preprocessing
 读取配置: model, training
 对外接口: prepare_statistics, load_statistics, EpisodeDataset, collate_episodes, window_frames
 """
@@ -12,7 +12,7 @@ import math
 from pathlib import Path
 import numpy as np
 from config import project_path
-from .array_archive import ArrayArchiveReader
+from ..array_archive import ArrayArchiveReader
 from .learning_preprocessing import TableProjection, FramePreprocessor, ChannelMoments, preprocessing_contract
 
 

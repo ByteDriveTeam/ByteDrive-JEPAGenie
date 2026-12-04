@@ -1,6 +1,6 @@
 """实现原生SDPA、内容隔离、低维残差、BlockAttnRes及AdaFuse。
 
-模块: src/model/layers.py
+模块: src/model/meanflow/layers.py
 依赖: torch
 读取配置: model（由调用方传入）
 对外接口: RMSNorm, Layout, ReadContext, TransformerBlock, AdaFuse, isolate

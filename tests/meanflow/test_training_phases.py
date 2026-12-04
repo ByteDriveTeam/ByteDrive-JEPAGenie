@@ -1,6 +1,6 @@
 """验证精度退火、显存选批、冻结参数及跨阶段精确续训。
 
-模块: tests/test_training_phases.py
+模块: tests/meanflow/test_training_phases.py
 依赖: pytest, torch, config, src.training, tests.test_learning_pipeline
 读取配置: model, training（合成小模型与测试目录）
 对外接口: —
