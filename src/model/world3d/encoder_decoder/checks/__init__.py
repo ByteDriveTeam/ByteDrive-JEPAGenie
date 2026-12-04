@@ -12,6 +12,6 @@ def validate_cloud(xyz, rgb, bounds):
         raise ValueError("点云必须有限且工作区各轴上界必须大于下界")
 
 
-def validate_latent(latent, size):
-    if latent.ndim != 5 or latent.shape[1:] != (8, *size) or not latent.is_floating_point():
-        raise ValueError(f"latent 需要浮点 [B,8,{size[0]},{size[1]},{size[2]}]")
+def validate_latent(latent, channels, size):
+    if latent.ndim != 5 or latent.shape[1:] != (channels, *size) or not latent.is_floating_point():
+        raise ValueError(f"latent 需要浮点 [B,{channels},{size[0]},{size[1]},{size[2]}]")

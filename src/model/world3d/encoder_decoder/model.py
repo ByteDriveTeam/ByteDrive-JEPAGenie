@@ -19,6 +19,9 @@ from .sparse import (PointBlock, SparseBlock, SparseDownsample, flat_index, grid
                      mean_by_index, point_neighborhood, voxel_coordinates)
 
 
+LATENT_CHANNELS = 16
+
+
 def normalize_xyz(xyz, bounds):
     """用回合工作区逐轴将米制世界坐标映射到 [-1,1]。"""
     return ((xyz - bounds[0]) * 2 / (bounds[1] - bounds[0]) - 1).clamp(-1, 1)
@@ -95,9 +98,9 @@ class PointCloudAutoencoder(nn.Module):
         self.down = nn.ModuleList(SparseDownsample(a, b) for a, b in ((8, 16), (16, 32), (32, 64)))
         self.fill = nn.Sequential(nn.Linear(64 + position_dim, 64), nn.GELU(), nn.Linear(64, 64))
         self.fuse = nn.Conv3d(64, 64, 3, padding=1)
-        self.latent = nn.Conv3d(64, 8, 1)
+        self.latent = nn.Conv3d(64, LATENT_CHANNELS, 1)
         channels = (256, 128, 64, 32)
-        self.decoder_input = nn.Conv3d(8, channels[0], 1)
+        self.decoder_input = nn.Conv3d(LATENT_CHANNELS, channels[0], 1)
         self.up = nn.ModuleList(nn.Conv3d(a, 8*b, 1) for a, b in zip(channels, channels[1:]))
         self.refine = nn.ModuleList(nn.Conv3d(c, c, 3, padding=1, groups=c) for c in channels)
         self.occupancy = nn.ModuleList(nn.Conv3d(c, 1, 1) for c in channels)
@@ -150,7 +153,7 @@ class PointCloudAutoencoder(nn.Module):
         return unit_vectors(values.movedim(1, -1)).movedim(-1, 1)
 
     def encode(self, xyz, rgb, bounds):
-        """接受三个等长批序列，输出 [B,8,X/8,Y/8,Z/8]。"""
+        """接受三个等长批序列，输出 [B,16,X/8,Y/8,Z/8]。"""
         normalized = []
         for points, colors, box in zip(xyz, rgb, bounds, strict=True):
             validate_cloud(points, colors, box)
@@ -159,7 +162,7 @@ class PointCloudAutoencoder(nn.Module):
 
     def decode(self, latent):
         """全空间解码，二分类占用从 logits > 0 取得。"""
-        validate_latent(latent, self.sizes[-1])
+        validate_latent(latent, LATENT_CHANNELS, self.sizes[-1])
         features = F.gelu(self.decoder_input(latent))
         occupancy = []
         for level, (refine, head) in enumerate(zip(self.refine, self.occupancy)):

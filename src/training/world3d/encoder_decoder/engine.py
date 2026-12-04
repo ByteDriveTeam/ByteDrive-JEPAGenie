@@ -19,10 +19,10 @@ from src.model.world3d.encoder_decoder import PointCloudAutoencoder
 from src.model.world3d.encoder_decoder.checks import validate_cloud
 from src.model.world3d.encoder_decoder.losses import (PointTargets, augmented_view, consistency_loss,
                                                       reconstruction_terms)
-from src.model.world3d.encoder_decoder.model import normalize_xyz
+from src.model.world3d.encoder_decoder.model import LATENT_CHANNELS, normalize_xyz
 
 
-VERSION = 1
+VERSION = 2
 
 
 def select_device(name):
@@ -43,8 +43,11 @@ def sync(device):
 
 def _load(path):
     state = torch.load(path, map_location="cpu", weights_only=True)
-    if state["version"] != VERSION or state.get("kind") != "world3d_encoder_decoder":
+    if state.get("kind") != "world3d_encoder_decoder":
         raise ValueError(f"不支持的 3DWS 检查点: {path}")
+    if state.get("version") != VERSION:
+        raise ValueError(f"3DWS 检查点版本 {state.get('version')} 不兼容，"
+                         f"当前 v{VERSION} 使用 {LATENT_CHANNELS} 通道 latent，请用原点云归档重新训练: {path}")
     return state
 
 
