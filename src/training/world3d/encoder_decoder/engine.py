@@ -19,7 +19,7 @@ from src.model.world3d.encoder_decoder import PointCloudAutoencoder
 from src.model.world3d.encoder_decoder.checks import validate_cloud
 from src.model.world3d.encoder_decoder.losses import (PointTargets, augmented_view, consistency_loss,
                                                       reconstruction_terms)
-from src.model.world3d.encoder_decoder.model import LATENT_CHANNELS, normalize_xyz
+from src.model.world3d.encoder_decoder.model import normalize_xyz
 
 
 VERSION = 2
@@ -47,7 +47,10 @@ def _load(path):
         raise ValueError(f"不支持的 3DWS 检查点: {path}")
     if state.get("version") != VERSION:
         raise ValueError(f"3DWS 检查点版本 {state.get('version')} 不兼容，"
-                         f"当前 v{VERSION} 使用 {LATENT_CHANNELS} 通道 latent，请用原点云归档重新训练: {path}")
+                         f"当前版本为 v{VERSION}，请用原点云归档重新训练: {path}")
+    if "latent_channels" not in state["settings"]:
+        # 早期 v2 检查点省略了这一固定架构字段。
+        state["settings"]["latent_channels"] = state["model"]["latent.weight"].shape[0]
     return state
 
 
@@ -177,6 +180,9 @@ def train(settings, resume=None):
     if resume is not None:
         path = _latest(output) if resume == "latest" else project_path(resume)
         saved = _load(path)
+        saved_channels = saved["settings"]["latent_channels"]
+        if settings["latent_channels"] != saved_channels:
+            raise ValueError(f"续训需设置 latent_channels: {saved_channels}，与检查点保持一致")
         adjustable = {"output", "max_steps", "epochs", "checkpoint_every"}
         if any(settings[key] != saved["settings"][key] for key in settings if key not in adjustable):
             raise ValueError("续训配置与检查点不兼容")

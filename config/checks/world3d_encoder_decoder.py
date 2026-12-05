@@ -9,7 +9,7 @@ def validate_encoder_decoder(settings):
     grid = settings["grid_size"]
     if not isinstance(grid, list) or len(grid) != 3 or any(type(n) is not int or n < 8 or n % 8 for n in grid):
         raise ValueError(f"{prefix}.grid_size: 三个轴须为 8 的正整数倍")
-    for key in ("position_bands", "gaussians_per_voxel", "epochs", "batch_size", "checkpoint_every",
+    for key in ("latent_channels", "position_bands", "gaussians_per_voxel", "epochs", "batch_size", "checkpoint_every",
                 "color_chunk", "seed", "max_steps"):
         minimum = 0 if key in ("seed", "max_steps") else 2 if key == "gaussians_per_voxel" else 1
         if type(settings[key]) is not int or settings[key] < minimum:

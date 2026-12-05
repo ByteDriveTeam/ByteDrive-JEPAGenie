@@ -411,19 +411,20 @@ training:
 # 3DWS 点云自编码器。网格依次减半三次，坐标归一化使用各回合归档的工作区。
 world3d_encoder_decoder:
   grid_size: [48, 48, 24]
+  latent_channels: 32
   position_bands: 4
-  gaussians_per_voxel: 16
+  gaussians_per_voxel: 32
   data: output/3dworldsimulator
   output: output/training/3dws-encoder-decoder
   device: auto
   seed: 0
   epochs: 100
-  batch_size: 1
+  batch_size: 8
   max_steps: 0  # 0 表示由 epoch 数决定
-  checkpoint_every: 100
+  checkpoint_every: 10
   validation_fraction: 0.1
   learning_rate: 0.0003
-  weight_decay: 0.01
+  weight_decay: 0.001
   clip_grad: 1.0
   mask_fraction: 0.15
   noise_std: 0.01  # [-1,1] 工作区坐标中的标准差
