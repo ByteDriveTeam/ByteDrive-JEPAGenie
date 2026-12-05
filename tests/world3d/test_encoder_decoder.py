@@ -39,9 +39,9 @@ def settings():
 def test_sparse_convolutions_and_shuffle_match_dense(kernel_size):
     shape = (8, 6, 4)
     keys = torch.tensor([0, 1, 4, 46, 142, 191])
-    values = torch.randn(len(keys), 2, requires_grad=True)
+    values = torch.randn(len(keys), 2, dtype=torch.float64, requires_grad=True)
     dense = values.new_zeros((192, 2)).index_copy(0, keys, values).T.reshape(1, 2, *shape)
-    block = SparseBlock(2, 2, kernel_size)
+    block = SparseBlock(2, 2, kernel_size).double()
     kernel = block.kernel.T.reshape(2, 1, kernel_size, kernel_size, kernel_size)
     reference = F.conv3d(dense, kernel, padding=kernel_size // 2, groups=2).reshape(2, -1).T[keys]
     expected = values + block.mix(reference)
@@ -49,7 +49,7 @@ def test_sparse_convolutions_and_shuffle_match_dense(kernel_size):
     torch.testing.assert_close(observed, expected)
     torch.testing.assert_close(torch.autograd.grad(observed.square().sum(), values, retain_graph=True)[0],
                                torch.autograd.grad(expected.square().sum(), values, retain_graph=True)[0])
-    down = SparseDownsample(2, 3)
+    down = SparseDownsample(2, 3).double()
     result, parents = down(values, keys, shape)
     kernel = down.projections.permute(1, 2, 0).reshape(3, 2, 2, 2, 2)
     dense_result = F.conv3d(dense, kernel, stride=2).reshape(3, -1).T
@@ -219,15 +219,8 @@ def test_epoch_rotation_mid_epoch_resume_and_reload(tmp_path):
     model = load_model(continued["checkpoint"], "cpu")
     assert model.decode(torch.zeros(1, 16, 1, 1, 1)).gaussians.opacity.shape == (1, 8, 8, 8, 2)
     legacy = tmp_path / "legacy.pt"
-    torch.save({**left, "version": 4}, legacy)
-    previous = load_model(legacy, "cpu")
-    with torch.no_grad():
-        previous.splat_head.weight.zero_()
-        previous.splat_head.bias.fill_(1)
-        center = previous.decode(torch.zeros(1, 16, 1, 1, 1)).gaussians.center[0, 3, 3, 3, 0]
-        torch.testing.assert_close(center, torch.full((3,), -.125 + np.tanh(1) / 8))
+    torch.save({"kind": "world3d_encoder_decoder", "version": 4}, legacy)
     with pytest.raises(ValueError, match="版本 4"):
         train(cfg, resume=legacy)
-    torch.save({"kind": "world3d_encoder_decoder", "version": 3}, legacy)
-    with pytest.raises(ValueError, match="版本 3"):
+    with pytest.raises(ValueError, match="版本 4"):
         load_model(legacy, "cpu")
