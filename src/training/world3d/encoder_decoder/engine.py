@@ -22,7 +22,7 @@ from src.model.world3d.encoder_decoder.losses import (PointTargets, augmented_vi
 from src.model.world3d.encoder_decoder.model import normalize_xyz
 
 
-VERSION = 4
+VERSION = 5
 
 
 def select_device(name):
@@ -41,20 +41,21 @@ def sync(device):
         torch.cuda.synchronize(device)
 
 
-def _load(path):
+def _load(path, *, inference=False):
     state = torch.load(path, map_location="cpu", weights_only=True)
     if state.get("kind") != "world3d_encoder_decoder":
         raise ValueError(f"不支持的 3DWS 检查点: {path}")
-    if state.get("version") != VERSION:
-        raise ValueError(f"3DWS 检查点版本 {state.get('version')} 不兼容，"
+    version = state.get("version")
+    if version != VERSION and not (inference and version == 4):
+        raise ValueError(f"3DWS 检查点版本 {version} 不兼容，"
                          f"当前版本为 v{VERSION}，请用原点云归档重新训练: {path}")
     return state
 
 
 def load_model(path, device="auto"):
     """从独立检查点恢复推理模型。"""
-    state = _load(project_path(path))
-    model = PointCloudAutoencoder(state["settings"])
+    state = _load(project_path(path), inference=True)
+    model = PointCloudAutoencoder(state["settings"], center_in_anchor=state["version"] == 4)
     model.load_state_dict(state["model"])
     return model.to(select_device(device)).eval()
 

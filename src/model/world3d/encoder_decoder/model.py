@@ -59,7 +59,7 @@ def _record(device, start, name, profile):
 
 @dataclass
 class GaussianGrid:
-    """字段布局 [B,X,Y,Z,K,...]，纹理尾轴为 [U,V,RGB]。"""
+    """字段按预测体素排列为 [B,X,Y,Z,K,...]，纹理尾轴为 [U,V,RGB]。"""
 
     center: torch.Tensor
     scale: torch.Tensor
@@ -94,9 +94,10 @@ class DenseBlock(nn.Module):
 class PointCloudAutoencoder(nn.Module):
     """仅用 RGB 点云学习稠密单位模长 latent。"""
 
-    def __init__(self, settings):
+    def __init__(self, settings, *, center_in_anchor=False):
         super().__init__()
         self.settings = settings
+        self._center_in_anchor = center_in_anchor
         self.sizes = [tuple(v // 2**i for v in settings["grid_size"]) for i in range(4)]
         self.register_buffer("frequencies", torch.pi * 2**torch.arange(settings["position_bands"]),
                              persistent=False)
@@ -199,8 +200,18 @@ class PointCloudAutoencoder(nn.Module):
             occupancy.append(head(features)[:, 0])
         size = self.sizes[0]
         raw = self.splat_head(features).movedim(1, -1).unflatten(-1, (-1, 23))
-        center = voxel_centers(size, raw).reshape(*size, 1, 3)
-        center = center + raw[..., :3].tanh() / raw.new_tensor(size)
+        anchor = voxel_centers(size, raw).reshape(*size, 1, 3)
+        grid_size = raw.new_tensor(size)
+        offset = raw[..., :3].tanh()
+        if self._center_in_anchor:
+            center = anchor + offset / grid_size
+        else:
+            # 避免饱和的 tanh 因体素边界取整落入两格之外。
+            radius = 3 / anchor.new_tensor(size) - 4 * torch.finfo(anchor.dtype).eps
+            # 边界两侧分别取可达距离，零偏移仍位于预测体素中心。
+            left = (anchor + 1).minimum(radius)
+            right = (1 - anchor).minimum(radius)
+            center = anchor + offset * torch.where(offset < 0, left, right)
         edge = 2 / max(size)
         tangent = edge * (0.05 + 0.70 * raw[..., 3:5].sigmoid())
         thickness = 0.05 * edge + (tangent.amin(-1, keepdim=True) - 0.05 * edge) * raw[..., 5:6].sigmoid()

@@ -13,10 +13,11 @@ from config import load_config
 from data import ArrayArchiveWriter
 from data.world3d import split_episodes
 from src.model.world3d.encoder_decoder import PointCloudAutoencoder
-from src.model.world3d.encoder_decoder.losses import (PointTargets, complete_assignment, reconstruction_terms,
-                                                      texture_sample)
+from src.model.world3d.encoder_decoder.losses import (PointTargets, complete_assignment, coordinate_loss,
+                                                      reconstruction_terms, texture_sample)
 from src.model.world3d.encoder_decoder.model import normalize_xyz, pixel_shuffle_3d
-from src.model.world3d.encoder_decoder.sparse import PointBlock, SparseBlock, SparseDownsample, point_neighborhood
+from src.model.world3d.encoder_decoder.sparse import (PointBlock, SparseBlock, SparseDownsample, point_neighborhood,
+                                                     voxel_coordinates)
 from src.training.world3d.encoder_decoder import load_model, train
 
 
@@ -145,6 +146,31 @@ def test_assignment_texture_and_empty_supervision():
     assert (isolated.neighbors >= 0).sum(1).tolist() == [1, 1]
 
 
+@torch.no_grad()
+def test_gaussian_centers_can_match_across_neighboring_voxels():
+    pytest.importorskip("scipy")
+    model = PointCloudAutoencoder(settings())
+    model.splat_head.weight.zero_()
+    offset = torch.full((3,), 2 / 3).atanh()
+    model.splat_head.bias.view(2, 23)[:, :3].copy_(torch.stack((offset, -offset)))
+    gaussian = model.decode(torch.zeros(1, 32, 1, 1, 1)).gaussians
+    xyz = torch.tensor([[-.125, -.125, -.125], [.125, .125, .125]])
+    centers = torch.stack((gaussian.center[0, 3, 3, 3, 0], gaussian.center[0, 4, 4, 4, 1]))[:, None]
+    torch.testing.assert_close(centers[:, 0], xyz.flip(0), atol=1e-6, rtol=0)
+    target = PointTargets(xyz, torch.zeros((2, 3), dtype=torch.uint8), model.sizes)
+    torch.testing.assert_close(coordinate_loss(centers, target), torch.zeros(()))
+    assert (gaussian.center.abs() <= 1).all()
+    near_edge = torch.full((3,), 1 - (1 - 2 / 3) / 8)
+    torch.testing.assert_close(gaussian.center[0, 0, 0, 0, 1], -near_edge)
+    torch.testing.assert_close(gaussian.center[0, 7, 7, 7, 0], near_edge)
+    model.splat_head.bias.view(2, 23)[0, :3].fill_(20)
+    model.splat_head.bias.view(2, 23)[1, :3].fill_(-20)
+    centers = model.decode(torch.zeros(1, 32, 1, 1, 1)).gaussians.center[0]
+    anchors = torch.stack(torch.meshgrid(*[torch.arange(8)] * 3, indexing="ij"), dim=-1)
+    assert (centers.abs() <= 1).all()
+    assert ((voxel_coordinates(centers, (8, 8, 8)) - anchors[..., None, :]).abs() <= 1).all()
+
+
 def test_epoch_rotation_mid_epoch_resume_and_reload(tmp_path):
     pytest.importorskip("scipy")
     data = tmp_path / "episodes"
@@ -181,7 +207,7 @@ def test_epoch_rotation_mid_epoch_resume_and_reload(tmp_path):
     uninterrupted = train({**cfg, "max_steps": 0, "output": str(tmp_path / "baseline")})
     left = torch.load(continued["checkpoint"], weights_only=True)
     right = torch.load(uninterrupted["checkpoint"], weights_only=True)
-    assert left["version"] == right["version"] == 4
+    assert left["version"] == right["version"] == 5
     assert left["settings"]["latent_channels"] == 16
     assert continued["step"] == uninterrupted["step"] == 12
     assert all(torch.equal(tensor, right["model"][name]) for name, tensor in left["model"].items())
@@ -193,6 +219,15 @@ def test_epoch_rotation_mid_epoch_resume_and_reload(tmp_path):
     model = load_model(continued["checkpoint"], "cpu")
     assert model.decode(torch.zeros(1, 16, 1, 1, 1)).gaussians.opacity.shape == (1, 8, 8, 8, 2)
     legacy = tmp_path / "legacy.pt"
+    torch.save({**left, "version": 4}, legacy)
+    previous = load_model(legacy, "cpu")
+    with torch.no_grad():
+        previous.splat_head.weight.zero_()
+        previous.splat_head.bias.fill_(1)
+        center = previous.decode(torch.zeros(1, 16, 1, 1, 1)).gaussians.center[0, 3, 3, 3, 0]
+        torch.testing.assert_close(center, torch.full((3,), -.125 + np.tanh(1) / 8))
+    with pytest.raises(ValueError, match="版本 4"):
+        train(cfg, resume=legacy)
     torch.save({"kind": "world3d_encoder_decoder", "version": 3}, legacy)
     with pytest.raises(ValueError, match="版本 3"):
         load_model(legacy, "cpu")
