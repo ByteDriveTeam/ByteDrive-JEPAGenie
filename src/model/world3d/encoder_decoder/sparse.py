@@ -65,10 +65,16 @@ def point_neighborhood(local, inverse, count):
 class PointBlock(nn.Module):
     """用体素内相对坐标产生逐通道卷积权重，再做逐点通道混合。"""
 
-    def __init__(self):
+    def __init__(self, channels):
         super().__init__()
-        self.kernel = nn.Sequential(nn.Linear(3, 16), nn.GELU(), nn.Linear(16, 8), nn.Tanh())
-        self.mix = nn.Sequential(nn.LayerNorm(8), nn.Linear(8, 16), nn.GELU(), nn.Linear(16, 8))
+        hidden = 2 * channels
+        projection = nn.Linear(hidden, channels)
+        # 初始空间权重为零，首层仍提供可训练的坐标基底。
+        nn.init.zeros_(projection.weight)
+        nn.init.zeros_(projection.bias)
+        self.kernel = nn.Sequential(nn.Linear(3, hidden), nn.GELU(), projection, nn.Tanh())
+        self.mix = nn.Sequential(nn.LayerNorm(channels), nn.Linear(channels, hidden), nn.GELU(),
+                                 nn.Linear(hidden, channels))
 
     def forward(self, features, source, target, delta):
         aggregate = mean_by_index(features[source] * self.kernel(delta), target, len(features))
@@ -76,14 +82,16 @@ class PointBlock(nn.Module):
 
 
 class SparseBlock(nn.Module):
-    """在固定有效坐标上实现等价于零填充的 7³ 深度卷积。"""
+    """在固定有效坐标上实现等价于零填充的深度卷积。"""
 
-    def __init__(self, channels, expansion):
+    def __init__(self, channels, expansion, kernel_size):
         super().__init__()
-        self.register_buffer("offsets", torch.tensor(tuple(product(range(-3, 4), repeat=3))),
+        radius = kernel_size // 2
+        self.register_buffer("offsets", torch.tensor(tuple(product(range(-radius, radius + 1), repeat=3))),
                              persistent=False)
-        self.kernel = nn.Parameter(torch.empty(343, channels))
-        nn.init.uniform_(self.kernel, -1 / math.sqrt(343), 1 / math.sqrt(343))
+        self.kernel = nn.Parameter(torch.empty(len(self.offsets), channels))
+        bound = 1 / math.sqrt(len(self.offsets))
+        nn.init.uniform_(self.kernel, -bound, bound)
         self.mix = nn.Sequential(nn.LayerNorm(channels), nn.Linear(channels, channels * expansion),
                                  nn.GELU(), nn.Linear(channels * expansion, channels))
 

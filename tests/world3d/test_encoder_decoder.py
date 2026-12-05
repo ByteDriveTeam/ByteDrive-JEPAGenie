@@ -16,7 +16,7 @@ from src.model.world3d.encoder_decoder import PointCloudAutoencoder
 from src.model.world3d.encoder_decoder.losses import (PointTargets, complete_assignment, reconstruction_terms,
                                                       texture_sample)
 from src.model.world3d.encoder_decoder.model import normalize_xyz, pixel_shuffle_3d
-from src.model.world3d.encoder_decoder.sparse import SparseBlock, SparseDownsample, point_neighborhood
+from src.model.world3d.encoder_decoder.sparse import PointBlock, SparseBlock, SparseDownsample, point_neighborhood
 from src.training.world3d.encoder_decoder import load_model, train
 
 
@@ -34,14 +34,15 @@ def settings():
                                                              "batch_size": 1}})["world3d_encoder_decoder"]
 
 
-def test_sparse_convolutions_and_shuffle_match_dense():
+@pytest.mark.parametrize("kernel_size", [3, 7])
+def test_sparse_convolutions_and_shuffle_match_dense(kernel_size):
     shape = (8, 6, 4)
     keys = torch.tensor([0, 1, 4, 46, 142, 191])
     values = torch.randn(len(keys), 2, requires_grad=True)
     dense = values.new_zeros((192, 2)).index_copy(0, keys, values).T.reshape(1, 2, *shape)
-    block = SparseBlock(2, 2)
-    kernel = block.kernel.T.reshape(2, 1, 7, 7, 7)
-    reference = F.conv3d(dense, kernel, padding=3, groups=2).reshape(2, -1).T[keys]
+    block = SparseBlock(2, 2, kernel_size)
+    kernel = block.kernel.T.reshape(2, 1, kernel_size, kernel_size, kernel_size)
+    reference = F.conv3d(dense, kernel, padding=kernel_size // 2, groups=2).reshape(2, -1).T[keys]
     expected = values + block.mix(reference)
     observed = block(values, keys, shape)
     torch.testing.assert_close(observed, expected)
@@ -63,6 +64,16 @@ def test_point_layout_gap_and_full_decode():
     cfg = settings()
     cfg["grid_size"] = [16, 16, 16]
     model = PointCloudAutoencoder(cfg)
+    assert [block.kernel[2].out_features for block in model.point_blocks] == [8, 8, 16, 16]
+    assert (model.point_expand.in_features, model.point_expand.out_features) == (8, 16)
+    assert (model.voxel_projection.in_features, model.voxel_projection.out_features) == (16, 8)
+    assert [len(stage) for stage in model.sparse] == [1, 1, 4, 1]
+    assert [[block.kernel.shape for block in stage] for stage in model.sparse] == [
+        [(343, 8)], [(343, 16)], [(27, 64)] * 4, [(27, 128)]
+    ]
+    assert [[block.depthwise.kernel_size[0] for block in stage] for stage in model.refine] == [
+        [3] * 2, [3] * 4, [7] * 3, [7] * 2
+    ]
     bounds = torch.tensor([[0., 1., 2.], [1., 3., 6.]])
     lo, hi = normalize_xyz(bounds, bounds)
     torch.testing.assert_close(lo, torch.full((3,), -1.))
@@ -74,15 +85,15 @@ def test_point_layout_gap_and_full_decode():
     src, dest = point_neighborhood(xyz, torch.zeros(2, dtype=torch.long), 1)
     assert set(zip(src.tolist(), dest.tolist())) == {(0, 0), (1, 0), (0, 1), (1, 1)}
     last, fills = [], []
-    first_hook = model.sparse[-1].register_forward_hook(lambda _module, _args, result: last.append(result))
+    first_hook = model.sparse[-1][-1].register_forward_hook(lambda _module, _args, result: last.append(result))
     second_hook = model.fill.register_forward_pre_hook(lambda _module, args: fills.append(args[0]))
     latent = model.encode_normalized([xyz, other, xyz[:0]], [rgb, rgb, rgb[:0]])
     first_hook.remove()
     second_hook.remove()
     assert latent.shape == (3, 32, 2, 2, 2)
     assert not torch.allclose(latent[0], latent[1])
-    torch.testing.assert_close(fills[0][:, :64], last[0].mean(0).expand(len(fills[0]), -1))
-    assert not fills[2][:, :64].any()
+    torch.testing.assert_close(fills[0][:, :128], last[0].mean(0).expand(len(fills[0]), -1))
+    assert not fills[2][:, :128].any()
     torch.testing.assert_close(latent.norm(dim=1), torch.ones(3, 2, 2, 2))
     decoded = model.decode(torch.zeros_like(latent))
     with pytest.raises(ValueError, match=r"\[B,32,2,2,2\]"):
@@ -94,6 +105,25 @@ def test_point_layout_gap_and_full_decode():
     assert gs.texture.shape == (3, 16, 16, 16, 2, 2, 2, 3)
     assert (gs.scale > 0).all() and (gs.scale[..., 2] <= gs.scale[..., :2].amin(-1)).all()
     torch.testing.assert_close(gs.rotation.norm(dim=-1), torch.ones_like(gs.opacity))
+
+
+@pytest.mark.parametrize("channels", [8, 16])
+def test_point_kernel_zero_output_and_learns(channels):
+    torch.manual_seed(0)
+    block = PointBlock(channels)
+    features = torch.randn(2, channels)
+    local = torch.tensor([[-.2, .3, -.4], [.2, -.4, .5]])
+    source, target = point_neighborhood(local, torch.zeros(2, dtype=torch.long), 1)
+    delta = (local[source] - local[target]) / 2
+    optimizer = torch.optim.AdamW(block.parameters(), lr=3e-4)
+    assert not block.kernel(delta).any()
+    block(features, source, target, delta).square().mean().backward()
+    assert not block.kernel[0].weight.grad.any()
+    assert block.kernel[2].weight.grad.norm() > 0
+    optimizer.step()
+    optimizer.zero_grad(set_to_none=True)
+    block(features, source, target, delta).square().mean().backward()
+    assert block.kernel[0].weight.grad.norm() > 0
 
 
 def test_assignment_texture_and_empty_supervision():
@@ -142,9 +172,6 @@ def test_epoch_rotation_mid_epoch_resume_and_reload(tmp_path):
     first = train(cfg)
     assert first["step"] == 1 and first["epoch"] == 0
     assert Path(first["checkpoint"]).name == "last.pt"
-    state = torch.load(first["checkpoint"], weights_only=True)
-    del state["settings"]["latent_channels"]
-    torch.save(state, first["checkpoint"])
     assert load_model(first["checkpoint"], "cpu").decoder_input.in_channels == 16
     with pytest.raises(ValueError, match="latent_channels: 16"):
         train({**cfg, "latent_channels": 32}, resume="latest")
@@ -154,7 +181,7 @@ def test_epoch_rotation_mid_epoch_resume_and_reload(tmp_path):
     uninterrupted = train({**cfg, "max_steps": 0, "output": str(tmp_path / "baseline")})
     left = torch.load(continued["checkpoint"], weights_only=True)
     right = torch.load(uninterrupted["checkpoint"], weights_only=True)
-    assert left["version"] == right["version"] == 2
+    assert left["version"] == right["version"] == 4
     assert left["settings"]["latent_channels"] == 16
     assert continued["step"] == uninterrupted["step"] == 12
     assert all(torch.equal(tensor, right["model"][name]) for name, tensor in left["model"].items())
@@ -166,6 +193,6 @@ def test_epoch_rotation_mid_epoch_resume_and_reload(tmp_path):
     model = load_model(continued["checkpoint"], "cpu")
     assert model.decode(torch.zeros(1, 16, 1, 1, 1)).gaussians.opacity.shape == (1, 8, 8, 8, 2)
     legacy = tmp_path / "legacy.pt"
-    torch.save({"kind": "world3d_encoder_decoder", "version": 1}, legacy)
-    with pytest.raises(ValueError, match="版本 1"):
+    torch.save({"kind": "world3d_encoder_decoder", "version": 3}, legacy)
+    with pytest.raises(ValueError, match="版本 3"):
         load_model(legacy, "cpu")

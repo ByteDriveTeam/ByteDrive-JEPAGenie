@@ -22,7 +22,7 @@ from src.model.world3d.encoder_decoder.losses import (PointTargets, augmented_vi
 from src.model.world3d.encoder_decoder.model import normalize_xyz
 
 
-VERSION = 2
+VERSION = 4
 
 
 def select_device(name):
@@ -48,9 +48,6 @@ def _load(path):
     if state.get("version") != VERSION:
         raise ValueError(f"3DWS 检查点版本 {state.get('version')} 不兼容，"
                          f"当前版本为 v{VERSION}，请用原点云归档重新训练: {path}")
-    if "latent_channels" not in state["settings"]:
-        # 早期 v2 检查点省略了这一固定架构字段。
-        state["settings"]["latent_channels"] = state["model"]["latent.weight"].shape[0]
     return state
 
 

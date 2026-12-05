@@ -76,6 +76,21 @@ class DecoderOutput:
     gaussians: GaussianGrid
 
 
+class DenseBlock(nn.Module):
+    """在完整网格上依次执行深度卷积和逐体素通道混合。"""
+
+    def __init__(self, channels, expansion, kernel_size):
+        super().__init__()
+        self.depthwise = nn.Conv3d(channels, channels, kernel_size, padding=kernel_size // 2,
+                                   groups=channels)
+        self.mix = nn.Sequential(nn.LayerNorm(channels), nn.Linear(channels, channels * expansion),
+                                 nn.GELU(), nn.Linear(channels * expansion, channels))
+
+    def forward(self, features):
+        spatial = self.depthwise(features).movedim(1, -1)
+        return features + self.mix(spatial).movedim(-1, 1)
+
+
 class PointCloudAutoencoder(nn.Module):
     """仅用 RGB 点云学习稠密单位模长 latent。"""
 
@@ -89,18 +104,28 @@ class PointCloudAutoencoder(nn.Module):
         self.register_buffer("rgb_std", torch.tensor([0.229, 0.224, 0.225]), persistent=False)
         position_dim = settings["position_bands"] * 6
         self.point_input = nn.Linear(9 + position_dim, 8)
-        self.point_blocks = nn.ModuleList(PointBlock() for _ in range(3))
-        self.sparse = nn.ModuleList(SparseBlock(channels, expansion)
-                                    for channels, expansion in zip((8, 16, 32, 64), (2, 2, 4, 4)))
-        self.down = nn.ModuleList(SparseDownsample(a, b) for a, b in ((8, 16), (16, 32), (32, 64)))
-        self.fill = nn.Sequential(nn.Linear(64 + position_dim, 64), nn.GELU(), nn.Linear(64, 64))
-        self.fuse = nn.Conv3d(64, 64, 3, padding=1)
+        self.point_blocks = nn.ModuleList(PointBlock(channels) for channels in (8, 8, 16, 16))
+        self.point_expand = nn.Linear(8, 16)
+        self.voxel_projection = nn.Linear(16, 8)
+        encoder_channels = (8, 16, 64, 128)
+        self.sparse = nn.ModuleList(
+            nn.ModuleList(SparseBlock(channels, expansion, kernel) for _ in range(depth))
+            for channels, expansion, kernel, depth in zip(encoder_channels, (2, 2, 4, 4), (7, 7, 3, 3), (1, 1, 4, 1))
+        )
+        self.down = nn.ModuleList(SparseDownsample(a, b) for a, b in zip(encoder_channels, encoder_channels[1:]))
+        coarsest = encoder_channels[-1]
+        self.fill = nn.Sequential(nn.Linear(coarsest + position_dim, coarsest), nn.GELU(),
+                                  nn.Linear(coarsest, coarsest))
+        self.fuse = nn.Conv3d(coarsest, coarsest, 3, padding=1)
         latent_channels = settings["latent_channels"]
-        self.latent = nn.Conv3d(64, latent_channels, 1)
+        self.latent = nn.Conv3d(coarsest, latent_channels, 1)
         channels = (256, 128, 64, 32)
         self.decoder_input = nn.Conv3d(latent_channels, channels[0], 1)
         self.up = nn.ModuleList(nn.Conv3d(a, 8*b, 1) for a, b in zip(channels, channels[1:]))
-        self.refine = nn.ModuleList(nn.Conv3d(c, c, 3, padding=1, groups=c) for c in channels)
+        self.refine = nn.ModuleList(
+            nn.Sequential(*(DenseBlock(c, expansion, kernel) for _ in range(depth)))
+            for c, expansion, kernel, depth in zip(channels, (4, 4, 2, 2), (3, 3, 7, 7), (2, 4, 3, 2))
+        )
         self.occupancy = nn.ModuleList(nn.Conv3d(c, 1, 1) for c in channels)
         self.splat_head = nn.Conv3d(channels[-1], settings["gaussians_per_voxel"] * 23, 1)
 
@@ -119,19 +144,23 @@ class PointCloudAutoencoder(nn.Module):
             features = self.point_input(torch.cat((rgb, xyz, local, self._position(xyz)), dim=-1))
             source, target = point_neighborhood(local.detach(), inverse, len(keys))
             delta = (local[source] - local[target]) / 2
-            for block in self.point_blocks:
+            for index, block in enumerate(self.point_blocks, start=1):
                 features = block(features, source, target, delta)
+                if index == 2:
+                    features = self.point_expand(features)
             _record(xyz.device, start, "point_convolution", profile)
             start = perf_counter()
-            features = self.sparse[0](mean_by_index(features, inverse, len(keys)), keys, size)
-            for level, down in enumerate(self.down):
-                features, keys = down(features, keys, self.sizes[level])
-                features = self.sparse[level + 1](features, keys, self.sizes[level + 1])
+            features = self.voxel_projection(mean_by_index(features, inverse, len(keys)))
+            for level, blocks in enumerate(self.sparse):
+                if level:
+                    features, keys = self.down[level - 1](features, keys, self.sizes[level - 1])
+                for block in blocks:
+                    features = block(features, keys, self.sizes[level])
             gap = features.mean(0)
             _record(xyz.device, start, "sparse_backbone", profile)
         else:
-            features = xyz.new_empty((0, 64))
-            gap = xyz.new_zeros(64)
+            features = xyz.new_empty((0, self.fuse.in_channels))
+            gap = xyz.new_zeros(self.fuse.in_channels)
         size = self.sizes[-1]
         count = math.prod(size)
         empty = torch.ones(count, device=xyz.device, dtype=torch.bool)
@@ -139,9 +168,9 @@ class PointCloudAutoencoder(nn.Module):
         empty_keys = torch.where(empty)[0]
         positions = self._position(voxel_centers(size, xyz)[empty_keys])
         fill = self.fill(torch.cat((gap.expand(len(positions), -1), positions), dim=-1))
-        dense = features.new_zeros((count, 64)).index_copy(0, keys, features)
+        dense = features.new_zeros((count, features.shape[1])).index_copy(0, keys, features)
         dense = dense.index_copy(0, empty_keys, fill)
-        return dense.transpose(0, 1).reshape(64, *size)
+        return dense.transpose(0, 1).reshape(features.shape[1], *size)
 
     def encode_normalized(self, xyz, rgb, profile=None):
         """训练入口接收已经归一化的变长点云视图。"""
@@ -166,7 +195,7 @@ class PointCloudAutoencoder(nn.Module):
         for level, (refine, head) in enumerate(zip(self.refine, self.occupancy)):
             if level:
                 features = F.gelu(pixel_shuffle_3d(self.up[level - 1](features), head.in_channels))
-            features = features + F.gelu(refine(features))
+            features = refine(features)
             occupancy.append(head(features)[:, 0])
         size = self.sizes[0]
         raw = self.splat_head(features).movedim(1, -1).unflatten(-1, (-1, 23))
