@@ -3,7 +3,7 @@
 模块: src/model/world3d/encoder_decoder/model.py
 依赖: torch, .sparse, .checks
 读取配置: world3d_encoder_decoder
-对外接口: PointCloudAutoencoder, GaussianGrid, DecoderOutput, normalize_xyz, rotation_matrix
+对外接口: PointCloudAutoencoder, GaussianGrid, DecoderOutput, normalize_xyz, unit_vectors, rotation_matrix
 """
 
 from dataclasses import dataclass
@@ -25,6 +25,7 @@ def normalize_xyz(xyz, bounds):
 
 
 def unit_vectors(values):
+    """沿末轴归一化，近零向量采用第一根单位基向量。"""
     norm = torch.linalg.vector_norm(values, dim=-1, keepdim=True)
     basis = torch.zeros_like(values)
     basis[..., 0] = 1

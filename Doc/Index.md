@@ -104,7 +104,7 @@
 - `data/meanflow/learning.py` — 冻结episode划分、离线标准化统计、按源频率切重叠窗口及批次补齐。
 - `src/model/__init__.py` — 导出世界模型公开接口。
 - `src/model/meanflow/__init__.py` — 标识 MeanFlow 模型实现包。
-- `src/model/meanflow/layers.py` — 实现SDPA、可微只读条件、只读CLS、低维残差、BlockAttnRes及AdaFuse。
+- `src/model/meanflow/layers.py` — 实现SDPA、可微只读条件、只读CLS、低维残差、BlockAttnRes、AdaFuse及共享 SwiGLU。
 - `src/model/meanflow/patch_encoder.py` — 在独立Patch内执行分辨率受限卷积、对齐低通下采样及通道编码。
 - `src/model/meanflow/world_model.py` — 编码局部输入与条件，支持冻结表征后微调MeanFlow预测头及潜变量rollout。
 - `src/model/meanflow/losses.py` — 计算VISReg、自适应加权MeanFlow及稳定性指标，预测头阶段停止骨干梯度并只优化MeanFlow。
@@ -124,14 +124,27 @@
 
 - `config/checks/world3d_encoder_decoder.py` — 校验点云自编码器的网格、增强、损失和训练设置。
 - `data/world3d/__init__.py` — 导出 3DWS 回合划分与点云帧读取接口。
-- `data/world3d/point_clouds.py` — 冻结完整 3DWS 回合划分并逐帧读取成对 XYZ 和 RGB。
+- `data/world3d/point_clouds.py` — 发现完整 3DWS 点云回合，按种子分组划分并逐帧读取成对 XYZ 和 RGB。
 - `src/model/world3d/__init__.py` — 标识 3DWS 模型包。
-- `src/model/world3d/encoder_decoder/__init__.py` — 导出点云自编码器及稠密解码结果。
+- `src/model/world3d/encoder_decoder/__init__.py` — 导出点云自编码器、稠密解码结果和单位向量归一化。
 - `src/model/world3d/encoder_decoder/checks/__init__.py` — 校验点云输入与紧凑 latent 的模型接口。
 - `src/model/world3d/encoder_decoder/sparse.py` — 实现体素内点卷积、稀疏深度卷积和稀疏降采样。
 - `src/model/world3d/encoder_decoder/model.py` — 实现非空 GAP 条件填充、稠密 latent 和带局部纹理的全网格 Gaussian 解码。
 - `src/model/world3d/encoder_decoder/losses.py` — 计算四级占用、双向线性分配、纹理颜色、覆盖和增强一致性监督。
 - `src/training/world3d/__init__.py` — 标识 3DWS 训练组件包。
-- `src/training/world3d/encoder_decoder/__init__.py` — 导出点云自编码器训练与检查点加载接口。
+- `src/training/world3d/encoder_decoder/__init__.py` — 导出点云自编码器训练、设备选择和检查点加载接口。
 - `src/training/world3d/encoder_decoder/engine.py` — 管理训练、验证、五份 epoch 检查点轮换和断点恢复。
 - `tests/world3d/test_encoder_decoder.py` — 验证稀疏数值、坐标与纹理契约、完整监督和确定性 CPU 续训。
+
+## 3DWS 动作条件预测器
+
+- `config/checks/world3d_world_model.py` — 定义预测窗口长度并校验模型、训练和精度配置。
+- `data/world3d/latent_windows.py` — 对齐双臂命令和点云帧，发布逐回合 latent 缓存并按阶段读取窗口。
+- `src/model/world3d/world_model/__init__.py` — 导出双臂动作条件预测器。
+- `src/model/world3d/world_model/checks/__init__.py` — 校验历史 latent 和双臂条件的输入形状。
+- `src/model/world3d/world_model/model.py` — 实现双臂热图、间隔 FiLM、分解时空注意力和单位范数预测头。
+- `src/training/precision.py` — 共享 FP32 算术作用域及保持有效批量的显存选批逻辑。
+- `src/training/world3d/world_model/__init__.py` — 导出离线编码、训练和推理加载接口。
+- `src/training/world3d/world_model/engine.py` — 管理离线编码、手动训练阶段、验证、阶段迁移和断点保存。
+- `src/training/world3d/world_model/rollout.py` — 实现噪声日程、两步截断反传、精度切换及显存探测。
+- `tests/world3d/test_world_model.py` — 验证预测契约、因果性、FiLM、噪声日程、截断梯度、缓存和 CPU 四阶段续训。

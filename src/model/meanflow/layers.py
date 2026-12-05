@@ -3,7 +3,7 @@
 模块: src/model/meanflow/layers.py
 依赖: torch
 读取配置: model（由调用方传入）
-对外接口: RMSNorm, Layout, ReadContext, TransformerBlock, AdaFuse, isolate
+对外接口: RMSNorm, Layout, ReadContext, TransformerBlock, AdaFuse, FeedForward, isolate
 """
 
 from dataclasses import dataclass, replace
@@ -108,10 +108,12 @@ class Attention(nn.Module):
 
 
 class FeedForward(nn.Module):
-    def __init__(self, dim):
+    """逐位置的 SwiGLU 前馈层，可投影到指定输出通道。"""
+
+    def __init__(self, dim, output_dim=None):
         super().__init__()
         self.up = nn.Linear(dim, 4 * dim, bias=False)
-        self.down = nn.Linear(2 * dim, dim, bias=False)
+        self.down = nn.Linear(2 * dim, dim if output_dim is None else output_dim, bias=False)
 
     def forward(self, x):
         gate, value = self.up(x).chunk(2, -1)

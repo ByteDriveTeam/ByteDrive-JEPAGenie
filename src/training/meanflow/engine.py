@@ -1,13 +1,13 @@
 """窗口训练、精度退火与显存选批、预测头冻结、DDP、确定性续训及采样。
 
 模块: src/training/meanflow/engine.py
-依赖: torch, numpy, config, data, src.model, 标准库
+依赖: torch, numpy, config, data, src.model, src.training.precision, 标准库
 读取配置: model, training
 对外接口: train, validate_checkpoint, sample_episode, load_model
 说明: 只加载本项目可信的训练检查点；不启动MuJoCo仿真或渲染。
 """
 
-from contextlib import contextmanager, nullcontext
+from contextlib import nullcontext
 from copy import deepcopy
 import json
 import math
@@ -25,6 +25,7 @@ from config import project_path
 from data import ArrayArchiveReader, EpisodeDataset, collate_episodes, load_statistics
 from data.meanflow.learning import window_frames
 from src.model import WorldModel, MODEL_VERSION
+from src.training.precision import fp32_math as _fp32_math, select_batch as _select_batch
 
 
 def _device(name):
@@ -46,23 +47,6 @@ def _autocast(cfg, device):
     return nullcontext()
 
 
-@contextmanager
-def _fp32_math(device):
-    """FP32矩阵乘法和卷积禁用TF32，作用域覆盖反向过程。"""
-    if device.type != "cuda":
-        yield
-        return
-    matmul = torch.backends.cuda.matmul.allow_tf32
-    convolution = torch.backends.cudnn.allow_tf32
-    try:
-        torch.backends.cuda.matmul.allow_tf32 = False
-        torch.backends.cudnn.allow_tf32 = False
-        yield
-    finally:
-        torch.backends.cuda.matmul.allow_tf32 = matmul
-        torch.backends.cudnn.allow_tf32 = convolution
-
-
 def _phase(c, epoch, device):
     """epoch从0计数；短训练按重叠的末尾区间选择阶段。"""
     annealing = c.get("precision_annealing")
@@ -71,23 +55,6 @@ def _phase(c, epoch, device):
     return {"phase": "head_only" if head else "fp32" if fp32 else "joint",
             "precision": "fp32" if fp32 or device.type == "cpu" else c["precision"],
             "head_only": head}
-
-
-def _select_batch(effective, maximum, fits):
-    """搜索有效批量的约数，使BS与累计步数的乘积精确保持。"""
-    candidates = [n for n in range(1, maximum + 1) if effective % n == 0]
-    low, high, selected = 0, len(candidates) - 1, None
-    while low <= high:
-        middle = (low + high) // 2
-        candidate = candidates[middle]
-        if fits(candidate):
-            selected, low = candidate, middle + 1
-        else:
-            high = middle - 1
-    if selected is None:
-        raise RuntimeError("FP32 training cannot fit batch_size=1 within the CUDA memory budget; "
-                           "reduce the model/window or increase precision_annealing.memory_fraction")
-    return selected
 
 
 def _calibrate_batch(model, optimizer, dataset, cfg, device, world, samples):

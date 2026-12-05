@@ -7,7 +7,7 @@ world3d:
   output: datasets_output/world3d-cloth-6h
   tasks: [cloth]
   rgb_backend: godot  # 点云着色使用 Godot RGB
-  frame_hz: 50  # 记录物理状态和 robot/ 数组的频率
+  frame_hz: 10  # 记录物理状态和 robot/ 数组的频率
   record_robot_arrays: true  # 归档双臂动作、末端状态与指腹接触力
   limits:
     cloth: {duration_s: 30.0}  # 单回合仿真时长上限，提前成功时结束

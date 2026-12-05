@@ -3,7 +3,7 @@
 模块: data/world3d/point_clouds.py
 依赖: h5py, numpy, config, data.ArrayArchiveReader
 读取配置: —
-对外接口: CloudFrames, split_episodes
+对外接口: CloudFrames, cloud_episodes, split_episode_groups, split_episodes
 """
 
 from contextlib import AbstractContextManager
@@ -21,8 +21,8 @@ XYZ = "point_cloud/xyz"
 RGB = "point_cloud/color"
 
 
-def split_episodes(path, validation_fraction, seed):
-    """在展开帧号前冻结原始回合划分，并记录用于恢复的源文件标识。"""
+def cloud_episodes(path):
+    """查找包含彩色点云的原始回合及其源文件标识。"""
     root = project_path(path)
     paths = [root] if root.is_file() else sorted(root.rglob("*.h5"))
     episodes = []
@@ -51,6 +51,11 @@ def split_episodes(path, validation_fraction, seed):
                                  "bounds": reader.description["task"]["workspace"], "frames": frames})
     if not episodes:
         raise FileNotFoundError(f"没有完整的 3DWS 点云回合: {root}")
+    return episodes
+
+
+def split_episode_groups(episodes, validation_fraction, seed):
+    """确定性划分原始回合，同任务同种子的版本留在同一侧。"""
     identities = sorted({tuple(entry["identity"]) for entry in episodes})
     count = min(len(identities)-1, max(1, round(len(identities)*validation_fraction))) if validation_fraction else 0
     selected = np.random.default_rng(seed).permutation(len(identities))[:count]
@@ -58,6 +63,11 @@ def split_episodes(path, validation_fraction, seed):
     # 同任务同种子的多个渲染版本须留在同一个划分。
     return {"train": [entry for entry in episodes if tuple(entry["identity"]) not in validation],
             "validation": [entry for entry in episodes if tuple(entry["identity"]) in validation]}
+
+
+def split_episodes(path, validation_fraction, seed):
+    """在展开帧号前冻结原始回合划分。"""
+    return split_episode_groups(cloud_episodes(path), validation_fraction, seed)
 
 
 class CloudFrames(AbstractContextManager):

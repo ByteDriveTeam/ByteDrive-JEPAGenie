@@ -1,0 +1,42 @@
+"""定义并校验 3DWS 世界模型的时间窗口与训练设置。"""
+
+import math
+import re
+
+
+HISTORY_FRAMES = 8
+ROLLOUT_STEPS = (1, 1, 8, 16)
+
+
+def validate_world_model(settings):
+    prefix = "world3d_world_model"
+    for key in ("layers", "encoding_batch_size", "batch_size", "accumulation_steps",
+                "epochs", "checkpoint_every", "max_steps", "seed"):
+        minimum = 0 if key in ("max_steps", "seed") else 1
+        if type(settings[key]) is not int or settings[key] < minimum:
+            raise ValueError(f"{prefix}.{key}: 必须为不小于 {minimum} 的整数")
+    for key in ("heatmap_sigma", "rope_base", "learning_rate", "weight_decay", "clip_grad",
+                "validation_fraction", "noise_max", "noise_ramp_fraction", "memory_fraction"):
+        value = settings[key]
+        if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
+            raise ValueError(f"{prefix}.{key}: 必须为有限非负数")
+    if min(settings["heatmap_sigma"], settings["learning_rate"], settings["clip_grad"]) <= 0:
+        raise ValueError(f"{prefix}: 热图标准差、学习率和梯度裁剪必须为正")
+    if settings["rope_base"] <= 1 or settings["validation_fraction"] >= 1:
+        raise ValueError(f"{prefix}: RoPE 基数须大于 1，验证比例须小于 1")
+    if settings["noise_max"] > 0.25 or not 0 < settings["noise_ramp_fraction"] < 1:
+        raise ValueError(f"{prefix}: 噪声上限须在 [0,0.25]，升幅比例须在 (0,1)")
+    if not 0 < settings["memory_fraction"] < 1 or type(settings["adaptive_batch"]) is not bool:
+        raise ValueError(f"{prefix}: 显存预算比例须在 (0,1)，自动批量开关须为布尔值")
+    tails = settings["fp32_epochs"]
+    if (not isinstance(tails, list) or len(tails) != len(ROLLOUT_STEPS)
+            or any(type(tail) is not int or tail < 0 for tail in tails)):
+        raise ValueError(f"{prefix}.fp32_epochs: 需要四个非负整数")
+    for key in ("data", "cache", "output", "device", "manifest", "encoder_checkpoint"):
+        if not isinstance(settings[key], str) or (key not in ("manifest", "encoder_checkpoint")
+                                                  and not settings[key].strip()):
+            raise ValueError(f"{prefix}.{key}: 路径和设备须为字符串")
+    if re.fullmatch(r"auto|cpu|cuda(?::\d+)?", settings["device"]) is None:
+        raise ValueError(f"{prefix}.device: 需要 auto、cpu 或 cuda")
+    if settings["precision"] not in ("bf16", "fp32"):
+        raise ValueError(f"{prefix}.precision: 需要 bf16 或 fp32")

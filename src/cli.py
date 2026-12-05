@@ -10,6 +10,7 @@ import argparse
 import json
 import sys
 from config import load_config,project_path
+from config.checks.world3d_world_model import ROLLOUT_STEPS
 
 
 def _indices(text):
@@ -54,6 +55,19 @@ def main(argv=None):
     child.add_argument('--device')
     child.add_argument('--max-steps', type=int)
     child.add_argument('--resume', help='检查点路径或 latest')
+    for command, fields in (
+        ('prepare-3dws-world-model', ('data', 'encoder-checkpoint', 'cache')),
+        ('train-3dws-world-model', ('manifest', 'output')),
+    ):
+        child = sub.add_parser(command)
+        for name in ('config', 'device', *fields):
+            child.add_argument(f'--{name}')
+        if command == 'train-3dws-world-model':
+            child.add_argument('--stage', type=int, choices=range(1, len(ROLLOUT_STEPS) + 1), required=True)
+            child.add_argument('--max-steps', type=int)
+            checkpoint = child.add_mutually_exclusive_group()
+            checkpoint.add_argument('--resume', help='同一阶段的检查点路径或 latest')
+            checkpoint.add_argument('--init-from', help='上一阶段检查点，仅继承模型权重')
     child = sub.add_parser('validate')
     child.add_argument('checkpoint')
     child.add_argument('--device', default='auto')
@@ -96,6 +110,16 @@ def main(argv=None):
                      if getattr(args, name) is not None}
         settings = load_config(args.config, {key: overrides})[key]
         print(json.dumps(train(settings, args.resume), ensure_ascii=False, indent=2))
+        return
+    if args.command in ('prepare-3dws-world-model', 'train-3dws-world-model'):
+        from src.training.world3d.world_model import prepare, train
+        key = 'world3d_world_model'
+        names = ('data', 'encoder_checkpoint', 'cache', 'manifest', 'output', 'device', 'max_steps')
+        overrides = {name: value for name in names if (value := getattr(args, name, None)) is not None}
+        settings = load_config(args.config, {key: overrides})[key]
+        result = (prepare(settings) if args.command == 'prepare-3dws-world-model'
+                  else train(settings, args.stage, args.resume, args.init_from))
+        print(json.dumps(result, ensure_ascii=False, indent=2))
         return
     if args.command in ('stats', 'train', 'validate', 'sample'):
         if args.command in ('stats', 'train'):

@@ -433,3 +433,32 @@ world3d_encoder_decoder:
   minimum_mass: 0.25  # 真实点处的最低 Gaussian 核响应
   loss_weights: {occupancy: 1.0, coordinates: 1.0, color: 1.0, uniformity: 0.1,
                  continuity: 0.1, background: 1.0, consistency: 0.1}
+
+# 3DWS 预测器。离线编码和训练分别指定 Encoder 权重与缓存 manifest。
+world3d_world_model:
+  layers: 12  # 奇数层注入 FiLM
+  heatmap_sigma: 1.0  # latent 网格单元
+  rope_base: 10000.0
+  data: output/3dworldsimulator
+  cache: output/cache/3dws-world-model
+  encoder_checkpoint: ""
+  manifest: ""
+  output: output/training/3dws-world-model
+  device: auto
+  encoding_batch_size: 4
+  seed: 0
+  epochs: 100  # 当前手动选择阶段的轮数
+  batch_size: 2
+  accumulation_steps: 4
+  max_steps: 0
+  checkpoint_every: 10
+  validation_fraction: 0.1
+  learning_rate: 0.0003
+  weight_decay: 0.001
+  clip_grad: 1.0
+  noise_max: 0.25  # 阶段 2 的噪声 RMS 模长上限
+  noise_ramp_fraction: 0.25  # 线性升幅占计划优化步数的比例
+  precision: bf16
+  fp32_epochs: [0, 0, 0, 4]  # 各阶段末尾切回 FP32 的轮数
+  adaptive_batch: true
+  memory_fraction: 0.85
