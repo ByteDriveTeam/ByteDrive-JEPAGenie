@@ -213,7 +213,7 @@ world3d:
   success_hold_s: 0.20  # 成功判据连续满足该时长后结束回合
   phase_timeout_s: 5.0  # 专家策略单阶段的推进时限
   max_speed_m_s: 0.18  # 末端平移限速
-  max_rotation_rad_s: 2.0  # 末端俯仰与偏航的合成变化率，滚转指令固定为零
+  max_rotation_rad_s: 2.0  # 末端三轴旋转的合成角速度上限
   max_joint_target_speed_rad_s: 3.0  # 单关节位置指令变化率上限
   ik_damping: 0.025  # 逆运动学阻尼
   workspace_margin_m: 0.004  # 末端运动目标距有效任务边界的安全余量

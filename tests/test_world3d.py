@@ -408,7 +408,6 @@ def test_box_recovers_from_lost_support_without_requesting_a_grasp(tmp_path):
         events=[reader.frame(i,lazy=True)['event'] for i in range(reader.length)]
         assert all(e['contact_grasps']==[None,None] for e in events)
         assert all(e['requested_grasps']==[None,None] for e in events[:-1])
-        assert all(not reader.modality(i,'robot/cartesian_action')[:,8].any() for i in range(reader.length-1))
         assert any(e['metrics']['lid_supports']>0 for e in events[:index])
         failed=events[index]
         assert failed['failure_type']=='lost_lid_support'
@@ -705,8 +704,11 @@ def test_random_preferences_hold_for_twenty_frames_and_preserve_direction():
         assert 1<probabilities.max()/probabilities.min()<=1.30
         if index%20==0:
             blocks.append(event['probabilities'])
+            rolls=[command.roll for command in commands]
+            assert all(0<abs(roll)<=.35 for roll in rolls)
         else:
             assert event['probabilities']==blocks[-1]
+            assert [command.roll for command in commands]==rolls
         target=np.stack([command.position for command in commands])
         assert np.all(target>=policy.random_lower) and np.all(target<=policy.random_upper)
         displacement=target-position
@@ -811,17 +813,25 @@ def test_expert_random_timeout_and_action_stream(tmp_path,intervals,probability,
         assert not events[-1]['action_valid']
         for i in range(reader.length-1):
             action=reader.modality(i,'robot/cartesian_action')
-            assert not action[:,8].any()
-            assert (np.cross(action[:,3:6],action[:,6:9])[:,2]>0).all()
+            state=reader.modality(i,'robot/cartesian_state')
+            action_axes=action[:,3:9].reshape(2,2,3)
+            state_axes=state[:,3:9].reshape(2,2,3)
+            trace=(action_axes*state_axes).sum(axis=(1,2))
+            trace+=(np.cross(*action_axes.transpose(1,0,2))*np.cross(*state_axes.transpose(1,0,2))).sum(axis=1)
+            angle=np.arccos(np.clip((trace-1)/2,-1,1))
+            assert (angle<=default['max_rotation_rad_s']/default['frame_hz']+1e-4).all()
+        if actual:
+            assert any(np.abs(reader.modality(i,'robot/cartesian_action')[:,8]).max()>.01 for i in actual)
 
 
-def test_tool_orientation_saturates_pitch_without_roll():
+def test_tool_roll_rotates_about_forward_axis_even_past_vertical():
     for arm in (0,1):
-        for pitch in (-2.,2.):
-            rotation=_orientation(arm,pitch,yaw=.61)
-            assert rotation[2,1]==0
-            assert rotation[2,2]>0
-            assert np.arctan2(rotation[2,1],rotation[2,2])==0
+        neutral=_orientation(arm,2.,yaw=.61)
+        rolled=_orientation(arm,2.,yaw=.61,roll=np.pi/2)
+        assert neutral[2,2]<0
+        np.testing.assert_allclose(rolled[:,0],neutral[:,0])
+        np.testing.assert_allclose(rolled[:,1],neutral[:,2])
+        np.testing.assert_allclose(rolled[:,2],-neutral[:,1],atol=1e-15)
 
 
 @pytest.mark.parametrize('mode,reason',[
@@ -931,4 +941,3 @@ def test_mixed_expert_keeps_epochs_with_and_without_recovery(tmp_path,duration,e
         assert observed['metrics']['object_rise_m']<.010
         assert any(reader.frame(i,lazy=True)['event']['controller_stage']=='failure_random'
                    for i in range(final['failure_frame']+1,reader.length))
-        assert all(not reader.modality(i,'robot/cartesian_action')[:,8].any() for i in range(reader.length-1))

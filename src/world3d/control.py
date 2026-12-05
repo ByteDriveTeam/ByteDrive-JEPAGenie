@@ -25,7 +25,7 @@ class Grasp:
 
 @dataclass(frozen=True)
 class Command:
-    """单臂期望交互位置、闭合状态和抓持目标。"""
+    """单臂期望交互位姿、闭合状态和抓持目标。"""
 
     position: np.ndarray
     closed: bool = False
@@ -33,6 +33,7 @@ class Command:
     pitch: float = 0.0
     yaw: float = 0.0
     speed_scale: float = 1.0
+    roll: float = 0.0
 
 
 def _rotation_error(current,target):
@@ -45,15 +46,16 @@ def _rotation_error(current,target):
     return current@axis_angle
 
 
-def _orientation(side,pitch,yaw=0.):
-    # 保持俯仰在零滚转的表示区间，避免越过竖直方向后出现等效 180° 滚转。
-    pitch=max(-np.pi/2,min(np.pi/2,pitch))
+def _orientation(side,pitch,yaw=0.,roll=0.):
     c,s=np.cos(pitch),np.sin(pitch)
     sign=1 if side==0 else -1
     base=np.array([[sign*c,0,sign*s],[0,sign,0],[-s,0,c]])
     if yaw:
         a,b=np.cos(yaw),np.sin(yaw)
         base=np.array([[a,-b,0],[b,a,0],[0,0,1]])@base
+    if roll:
+        a,b=np.cos(roll),np.sin(roll)
+        base=base@np.array([[1,0,0],[0,a,-b],[0,b,a]])
     return base
 
 
@@ -195,13 +197,16 @@ class ArmControl:
             setpoint+=_bounded_delta(goal-setpoint,dt*self.settings['max_speed_m_s']*command.speed_scale)
             setpoint[:]=current+_bounded_delta(setpoint-current,self.servo['lead_m'])
             target=np.clip(setpoint,minimum,maximum)
-            forward=self.data.site_xmat[self.sites[arm]].reshape(3,3)[:,0]
-            sign=1 if arm==0 else -1
-            pitch=np.arctan2(-forward[2],np.hypot(forward[0],forward[1]))
-            yaw=np.arctan2(sign*forward[1],sign*forward[0])
-            yaw_error=(command.yaw-yaw+np.pi)%(2*np.pi)-np.pi
-            angular=_bounded_delta(np.array([command.pitch-pitch,yaw_error]),dt*self.settings['max_rotation_rad_s'])
-            rotation=_orientation(arm,pitch+angular[0],yaw+angular[1])
+            rotation=_orientation(arm,command.pitch,command.yaw,command.roll)
+            current_quaternion=np.empty(4)
+            target_quaternion=np.empty(4)
+            angular=np.empty(3)
+            mujoco.mju_mat2Quat(current_quaternion,self.data.site_xmat[self.sites[arm]])
+            mujoco.mju_mat2Quat(target_quaternion,rotation.ravel())
+            mujoco.mju_subQuat(angular,target_quaternion,current_quaternion)
+            angular=_bounded_delta(angular,dt*self.settings['max_rotation_rad_s'])
+            mujoco.mju_quatIntegrate(current_quaternion,angular,1.)
+            mujoco.mju_quat2Mat(rotation.ravel(),current_quaternion)
             joints=self._solve(arm,target,rotation,5,0.08)
             acts=self.actuators[arm]
             bias=self.data.qfrc_bias[self.dofs[arm]]/self.model.actuator_gainprm[acts,0]

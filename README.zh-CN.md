@@ -92,7 +92,7 @@ Blender 使用 MuJoCo 的同帧状态和相机标定生成 RGB。深度、有效
 
 所有 3D 任务仅由关节驱动、碰撞和摩擦改变物体状态。两侧内指腹都对同一任务物体施加足够法向载荷时，`event.contact_grasps` 才记录持物。抓空或夹持丢失的专家阶段按时限重试。新回合以 `description.task.grasp_model=contact` 标识，历史回合仍保留其原始模型与轨迹。
 
-所有 3D 任务的末端姿态仅控制俯仰和偏航，滚转指令固定为零。`world3d.max_joint_target_speed_rad_s` 限制关节位置指令的变化率。关盖用两臂末端的球头接触盒盖，随实测铰链角度扶推。
+3D 任务的末端姿态支持俯仰、偏航和绕工具前向轴的横滚。随机段为两臂分别采样横滚目标。`world3d.max_rotation_rad_s` 限制三轴合成角速度，`world3d.max_joint_target_speed_rad_s` 限制关节位置指令的变化率。关盖用两臂末端的球头接触盒盖，随实测铰链角度扶推。
 
 混合专家每回合从 `world3d.failure_templates.<任务名>` 抽取一种故障。可设为单元素列表定向采集，例如 `box: [lost_lid_support]`。物理指标确认故障后，记录故障帧与类型，再经过一段随机扰动继续操作。是否触发故障和是否恢复成功分别记录。 [失败模板和判据](Doc/架构与数据契约.md)
 

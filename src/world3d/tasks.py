@@ -27,8 +27,8 @@ class Phase:
     lid_goal: float | None=None
 
 
-def _command(position,closed=False,grasp=None,pitch=0.14,yaw=0.):
-    return Command(np.asarray(position,dtype=float),closed,grasp,pitch,yaw)
+def _command(position,closed=False,grasp=None,pitch=0.14,yaw=0.,roll=0.):
+    return Command(np.asarray(position,dtype=float),closed,grasp,pitch,yaw,roll=roll)
 
 
 def _mask(polygons,origin,scale,shape):
@@ -279,7 +279,7 @@ class TaskPolicy:
         pitch=tilt-np.arctan2(local_axis[0],np.hypot(*local_axis[1:]))
         tip=self.data.xpos[body]-axis*axis_length
         tip_in_wrist=wrist_rotation.T@(tip-self.data.site_xpos[site])
-        goal=self.position(fixture)+[offset,0,height]-_orientation(arm,pitch,command.yaw)@tip_in_wrist
+        goal=self.position(fixture)+[offset,0,height]-_orientation(arm,pitch,command.yaw,command.roll)@tip_in_wrist
         return replace(command,position=goal,pitch=pitch)
 
     def _cloth(self,fault):
@@ -476,7 +476,8 @@ class TaskPolicy:
                     anchor=self.site(grasp.site) if grasp.site else self.position(grasp.body)
                     point=anchor+self.rng.uniform(-0.025,0.025,3)
             positions[arm]=np.clip(point,self.random_lower[arm],self.random_upper[arm])
-            commands.append(_command(positions[arm],closed,grasp,pitch=float(self.rng.uniform(0.08,0.19))))
+            commands.append(_command(positions[arm],closed,grasp,pitch=float(self.rng.uniform(0.08,0.19)),
+                                     roll=float(self.rng.uniform(-0.35,0.35))))
 
         # 候选共享前进方向，逐帧可在左右或高低方向微调。
         targets=[positions.copy()]
