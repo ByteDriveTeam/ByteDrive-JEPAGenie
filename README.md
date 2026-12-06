@@ -4,6 +4,14 @@
 
 ByteDrive JEPAGenie uses MuJoCo 4.0 to collect and reconstruct multimodal robot interaction data. The v3 world model and its training, validation, and sampling pipelines support Push T in cluttered environments. The separate 3DWS pipeline draws on the multimodal 3D simulation ideas of 3D World Simulator to collect, reconstruct, and export trajectories for future bimanual model development. [3D World Simulator](https://jwang771.github.io/3dworldsimulator/)
 
+## 3DWS demo
+
+[![3D World Simulation demo cover showing an ALOHA 2 workbench as a point cloud](Doc/media/3dws-promo-cover.jpg)](Doc/media/3dws-promo.mp4?raw=true)
+
+[Watch or download the demo (1080p MP4)](Doc/media/3dws-promo.mp4?raw=true)
+
+The video shows the six bimanual tasks, multimodal sensing, and the Godot, MuJoCo OpenGL, and Blender EEVEE rendering backends. The model diagrams reflect the design at the time of production. [Current model architecture and interfaces](Doc/模型与训练.md)
+
 ## Setup
 
 Run these commands from the repository root in PowerShell. The lockfile pins MuJoCo to 4.0.0.
@@ -16,6 +24,14 @@ py -3.12 -m venv .venv
 ## 3DWS bimanual data collection
 
 `collect-3d` uses ALOHA 2 for six tasks from Appendix C of the 3D World Simulator paper. The tasks are assembly, cloth folding, Push T, box closing, rope threading, and pen insertion. Episodes can record multiview RGB-D, continuous actions for both arms, fingertip contact forces, and workspace point clouds. Use `collect` for the standalone cluttered Push T environment. [3D World Simulator](https://jwang771.github.io/3dworldsimulator/)
+
+**Cloth-folding episode.** Five RGB-D views, a colored point cloud, and a fingertip contact-force panel.
+
+<img src="Doc/media/3dws-cloth-multimodal.png" alt="Cloth-folding preview with overhead, front, and wrist RGB-D views, a point cloud, and fingertip force maps" width="480">
+
+**Voxel occupancy.** A single cloth-folding point cloud voxelized on a 48 × 48 × 24 grid, with projections along all three axes.
+
+![Voxel occupancy and orthographic projections of a cloth-folding scene](Doc/media/3dws-cloth-voxel-occupancy.png)
 
 ```powershell
 git clone --filter=blob:none --sparse https://github.com/google-deepmind/mujoco_menagerie.git output/3dws-menagerie
@@ -120,6 +136,10 @@ world3d:
 ### Collection and reconstruction
 
 To inspect, reconstruct, or export an existing Push T episode, use the same MuJoCo version as the collector.
+
+**Push T episode.** Overhead RGB, depth, semantic segmentation, optical flow, and contact-force maps.
+
+![Multimodal preview of the T-shaped block and clutter on the table](Doc/media/push-t-multimodal.png)
 
 ```powershell
 .\.venv\Scripts\python.exe -m src.cli collect --mode feedback
@@ -427,3 +447,7 @@ The verification notes record current checks, known limitations, and sample path
 ## License
 
 This project is licensed under Apache License 2.0. [License](LICENSE)
+
+## Acknowledgments
+
+This project's 3DWS world model builds on [3D World Simulator](https://jwang771.github.io/3dworldsimulator/), which researchers at Columbia University and their collaborators introduced in [*Hybrid Particle-Voxel Dynamics for Multimodal 3D World Simulation*](https://arxiv.org/abs/2611.04492).

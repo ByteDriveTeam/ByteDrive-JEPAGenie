@@ -4,9 +4,25 @@
 
 项目基于 MuJoCo 4.0。当前的多模态世界模型 v3 及其训练、验证和采样管线专用于复杂环境 Push T。独立的 3DWS 双臂管线借鉴了 3D World Simulator 的多模态三维仿真思路，通过采集、重建和导出轨迹为后续双臂模型开发准备数据。[3D World Simulator](https://jwang771.github.io/3dworldsimulator/)
 
+## 3DWS 演示
+
+[![3D 世界仿真宣传片封面，显示 ALOHA 2 双臂工作台的点云](Doc/media/3dws-promo-cover.jpg)](Doc/media/3dws-promo.mp4?raw=true)
+
+[观看或下载宣传片（1080p MP4）](Doc/media/3dws-promo.mp4?raw=true)
+
+视频展示六项双臂任务、多模态传感，以及 Godot、MuJoCo OpenGL 和 Blender EEVEE 三种渲染后端。片中的模型图反映制作时的设计。[当前模型架构与接口](Doc/模型与训练.md)
+
 ## 3DWS 双臂任务采集
 
 `collect-3d` 使用 ALOHA 2 采集论文附录 C 的装配、叠布、推 T、关盒盖、穿绳和插笔任务。可记录多视角 RGB-D、双臂连续动作、指端接触力和工作区点云。复杂环境 Push T 的采集入口是 `collect`。
+
+**叠布回合预览。** 展示五路 RGB-D、彩色点云和指端接触力面板。
+
+<img src="Doc/media/3dws-cloth-multimodal.png" alt="叠布回合的俯视、前视和腕部 RGB-D 画面，以及点云和指端接触力图" width="480">
+
+**体素占用。** 将叠布任务的单帧点云映射到 48 × 48 × 24 的体素网格，并沿三个坐标轴投影。
+
+![叠布场景的体素占用和三轴正交投影](Doc/media/3dws-cloth-voxel-occupancy.png)
 
 ```powershell
 git clone --filter=blob:none --sparse https://github.com/google-deepmind/mujoco_menagerie.git output/3dws-menagerie
@@ -112,6 +128,10 @@ world3d:
 ### 采集与重建
 
 Windows 上直接调用项目虚拟环境的 Python。新建环境时使用 Python 3.12，并安装 `requirements-lock.txt` 中的版本，其中 MuJoCo 固定为 4.0.0。对已有 Push T 回合执行 `inspect`、`reconstruct` 或 `export` 时，使用与采集时相同的 MuJoCo 版本。
+
+**Push T 回合预览。** 展示俯视 RGB、深度、语义分割、光流和接触力图。
+
+![带有 T 形推块和桌面障碍物的 Push T 多模态预览](Doc/media/push-t-multimodal.png)
 
 ```powershell
 .\.venv\Scripts\python.exe -m src.cli collect --mode feedback
@@ -403,3 +423,7 @@ git diff --check
 ```
 
 当前验收、已知限制和样例路径见 [验收记录](Doc/验收记录.md)。文件职责索引见 [Doc/Index.md](Doc/Index.md)。
+
+## 致谢
+
+本项目的 3DWS 世界模型基于哥伦比亚大学研究人员及其合作者在论文《[Hybrid Particle-Voxel Dynamics for Multimodal 3D World Simulation](https://arxiv.org/abs/2611.04492)》中提出的 [3D World Simulator](https://jwang771.github.io/3dworldsimulator/)。

@@ -2,6 +2,8 @@
 
 索引包含全部功能文件和交付文档；运行数据、缓存及虚拟环境不纳入索引。
 
+两个 README 共用 `Doc/media/` 的 [3DWS 宣传片](media/3dws-promo.mp4)、[封面](media/3dws-promo-cover.jpg)、[叠布多模态预览](media/3dws-cloth-multimodal.png)、[体素占用示例](media/3dws-cloth-voxel-occupancy.png)和 [Push T 多模态预览](media/push-t-multimodal.png)。
+
 - `.gitignore` — 排除环境、缓存、模型权重和运行输出。
 - `README.md` — 提供英文的采集、模型训练、配置、重建及外部接入说明。
 - `README.zh-CN.md` — 提供采集、模型训练、配置、重建及外部接入的中文说明。
