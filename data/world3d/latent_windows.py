@@ -19,18 +19,18 @@ import numpy as np
 from scipy.spatial.transform import Rotation
 
 from config import project_path
-from config.checks.world3d_world_model import HISTORY_FRAMES, ROLLOUT_STEPS
+from config.checks.world3d_world_model import ACTION_CONDITION_DIM, HISTORY_FRAMES, ROLLOUT_STEPS
 from data import ArrayArchiveReader
 
 from .point_clouds import RGB, XYZ
 
 
-CACHE_VERSION = 1
+CACHE_VERSION = 2
 CARTESIAN_ACTION = "robot/cartesian_action"
 
 
 def action_conditions(previous, current, bounds):
-    """由成对的 [...,2,10] 双臂命令计算目标位置、相邻位姿差和夹爪条件。"""
+    """由成对的 [...,2,10] 双臂命令计算 [...,2,7] 的位姿差和夹爪条件。"""
     bounds = np.asarray(bounds, dtype=np.float64)
     if (bounds.shape != (2, 3) or not np.isfinite(bounds).all()
             or np.any(bounds[1] <= bounds[0])):
@@ -48,11 +48,10 @@ def action_conditions(previous, current, bounds):
         return Rotation.from_matrix(np.stack((x, y, z), axis=-1).reshape(-1, 3, 3))
 
     span = bounds[1] - bounds[0]
-    target = 2 * (current[..., :3] - bounds[0]) / span - 1
     translation = (current[..., :3] - previous[..., :3]) / span
     rotation = (orientation(current) * orientation(previous).inv()).as_rotvec()
     rotation = rotation.reshape(*current.shape[:-1], 3) / np.pi
-    return np.concatenate((target.clip(-1, 1), translation, rotation, current[..., 9:]), axis=-1).astype(np.float32)
+    return np.concatenate((translation, rotation, current[..., 9:]), axis=-1).astype(np.float32)
 
 
 def _digest(value):
@@ -107,7 +106,7 @@ def _timeline(reader, entry):
     horizon = np.minimum(horizon[starts - 2], max(ROLLOUT_STEPS))
     windows = np.column_stack((starts, horizon))
     pairs = np.flatnonzero(links[:-1] & action_rows[:-1] & action_rows[1:])
-    conditions = np.zeros_like(commands)
+    conditions = np.zeros((len(indices), 2, ACTION_CONDITION_DIM), dtype=np.float32)
     conditions[pairs + 1] = action_conditions(commands[pairs], commands[pairs + 1], entry["bounds"])
     coverage = np.zeros(len(indices) + 1, dtype=np.int64)
     np.add.at(coverage, starts, 1)
@@ -195,8 +194,10 @@ def load_manifest(path):
     """读取经过内容摘要校验的缓存清单。"""
     path = project_path(path)
     manifest = json.loads(path.read_text(encoding="utf-8"))
-    if manifest.get("version") != CACHE_VERSION or path.stem != f"manifest-{_digest(manifest)}":
-        raise ValueError(f"latent manifest 的身份或版本无效: {path}")
+    if manifest.get("version") != CACHE_VERSION:
+        raise ValueError(f"latent manifest 需要 v{CACHE_VERSION}，请重新运行 prepare-3dws-world-model: {path}")
+    if path.stem != f"manifest-{_digest(manifest)}":
+        raise ValueError(f"latent manifest 的身份无效: {path}")
     return path, manifest
 
 
@@ -218,7 +219,7 @@ class LatentWindows(AbstractContextManager):
                 if (handle.attrs.get("identity") != episode["shard"]
                         or handle["latents"].shape != (count, *shape)
                         or handle["latents"].dtype != np.float32
-                        or handle["conditions"].shape != (count, 2, 10)
+                        or handle["conditions"].shape != (count, 2, ACTION_CONDITION_DIM)
                         or rows.ndim != 2 or rows.shape[1] != 2 or rows.dtype.kind not in "iu"
                         or np.any(rows[:, 0] < 2) or np.any(rows[:, 1] < 1)
                         or np.any(rows[:, 1] > max(ROLLOUT_STEPS))

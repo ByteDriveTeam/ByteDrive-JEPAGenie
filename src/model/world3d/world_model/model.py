@@ -68,10 +68,11 @@ class Block(nn.Module):
         self.gate = nn.Linear(DIM, DIM)
         self.ffn_norm = nn.LayerNorm(DIM)
         self.ffn = FeedForward(DIM)
-        self.film = nn.Linear(2 * (6 * 4 + 1), 2 * DIM) if inject_action else None
+        self.film = (nn.Sequential(nn.Linear(2 * (6 * 4 + 2), 64), nn.SiLU(), nn.Linear(64, 2 * DIM))
+                     if inject_action else None)
         if self.film is not None:
-            nn.init.zeros_(self.film.weight)
-            nn.init.zeros_(self.film.bias)
+            nn.init.zeros_(self.film[-1].weight)
+            nn.init.zeros_(self.film[-1].bias)
 
     def modulate(self, x, condition):
         if self.film is None:
@@ -95,15 +96,13 @@ class WorldModel(nn.Module):
         super().__init__()
         self.latent_channels = latent_channels
         self.grid_size = tuple(grid_size)
-        self.heatmap_sigma = settings["heatmap_sigma"]
         self.input = nn.Linear(latent_channels, DIM)
-        self.heatmap = nn.Sequential(nn.Linear(2 * 4, DIM), nn.SiLU(), nn.Linear(DIM, DIM))
         self.blocks = nn.ModuleList(Block(index % 2 == 0) for index in range(settings["layers"]))
         self.norm = nn.LayerNorm(DIM)
         self.head = FeedForward(DIM, latent_channels)
         xyz = torch.cartesian_prod(*(torch.arange(side) for side in self.grid_size))
-        self.register_buffer("coordinates", xyz, persistent=False)
-        self.register_buffer("cell_scale", torch.tensor(self.grid_size) / 2, persistent=False)
+        self.query = nn.Parameter(torch.empty(len(xyz), DIM))
+        nn.init.normal_(self.query, std=0.02)
         self.register_buffer("bands", torch.pi * torch.tensor([1., 2.]), persistent=False)
         for axis, coordinates, pairs in (("space", xyz, HEAD_DIM // 6),
                                          ("time", torch.arange(HISTORY_FRAMES + 1)[:, None], HEAD_DIM // 2)):
@@ -111,24 +110,20 @@ class WorldModel(nn.Module):
             self.register_buffer(f"{axis}_cos", phase.cos(), persistent=False)
             self.register_buffer(f"{axis}_sin", phase.sin(), persistent=False)
 
-    def _heatmaps(self, positions):
-        centers = (positions.float().clamp(-1, 1) + 1) * self.cell_scale - 0.5
-        offset = self.coordinates[None, None, :, None, :] - centers[:, :, None, :, :]
-        return (-offset.square().sum(-1) / (2 * self.heatmap_sigma ** 2)).exp()
-
     def _features(self, history, actions):
-        heatmaps = _fourier(self._heatmaps(actions[..., :3]), self.bands)
-        action_grid = self.heatmap(heatmaps)
         historical = self.input(history.flatten(3).transpose(2, 3))
-        x = torch.cat((historical + action_grid[:, :-1], action_grid[:, -1:]), dim=1)
-        offset = _fourier(actions[..., 3:9], self.bands)
-        condition = torch.cat((offset, actions[..., 9:10].float()), -1).flatten(-2)
+        query = self.query.to(historical.dtype).expand(historical.shape[0], 1, -1, -1)
+        x = torch.cat((historical, query), dim=1)
+        offset = _fourier(actions[..., :-1], self.bands)
+        gripper = actions[..., -1].float()
+        gripper_one_hot = torch.stack((1 - gripper, gripper), dim=-1)
+        condition = torch.cat((offset, gripper_one_hot), dim=-1).flatten(-2)
         for block in self.blocks:
             x = block(x, condition, (self.space_cos, self.space_sin), (self.time_cos, self.time_sin))
         return x
 
     def forward(self, history, actions):
-        """历史为 [B,8,C,X,Y,Z]，动作条件为 [B,9,2,10]。"""
+        """历史为 [B,8,C,X,Y,Z]，动作条件为 [B,9,2,7]，每臂依次为平移差、旋转差、夹爪。"""
         validate_inputs(history, actions, self.latent_channels, self.grid_size)
         query = self._features(history, actions)[:, -1]
         latents = unit_vectors(self.head(self.norm(query)).float())

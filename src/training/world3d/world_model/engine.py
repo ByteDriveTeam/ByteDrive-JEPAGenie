@@ -25,9 +25,9 @@ from src.training.world3d.encoder_decoder import load_model as load_encoder, sel
 from .rollout import calibrate_batch, epoch_precision, noisy_history, rollout
 
 
-VERSION = 1
+VERSION = 4
 KIND = "world3d_world_model"
-MODEL_SETTINGS = ("layers", "heatmap_sigma", "rope_base")
+MODEL_SETTINGS = ("layers", "rope_base")
 
 
 @torch.no_grad()
@@ -75,8 +75,11 @@ def prepare(settings):
 
 def _load(path):
     state = torch.load(path, map_location="cpu", weights_only=True)
-    if state.get("kind") != KIND or state.get("version") != VERSION:
+    if state.get("kind") != KIND:
         raise ValueError(f"不支持的 3DWS 预测器检查点: {path}")
+    if state.get("version") != VERSION:
+        raise ValueError(f"3DWS 预测器检查点版本 {state.get('version')} 不兼容，"
+                         f"当前版本为 v{VERSION}，请重新准备 latent 缓存并从第 1 阶段训练: {path}")
     return state
 
 

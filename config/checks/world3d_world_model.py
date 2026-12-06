@@ -5,6 +5,7 @@ import re
 
 
 HISTORY_FRAMES = 8
+ACTION_CONDITION_DIM = 7
 ROLLOUT_STEPS = (1, 1, 8, 16)
 
 
@@ -15,13 +16,13 @@ def validate_world_model(settings):
         minimum = 0 if key in ("max_steps", "seed") else 1
         if type(settings[key]) is not int or settings[key] < minimum:
             raise ValueError(f"{prefix}.{key}: 必须为不小于 {minimum} 的整数")
-    for key in ("heatmap_sigma", "rope_base", "learning_rate", "weight_decay", "clip_grad",
+    for key in ("rope_base", "learning_rate", "weight_decay", "clip_grad",
                 "validation_fraction", "noise_max", "noise_ramp_fraction", "memory_fraction"):
         value = settings[key]
         if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
             raise ValueError(f"{prefix}.{key}: 必须为有限非负数")
-    if min(settings["heatmap_sigma"], settings["learning_rate"], settings["clip_grad"]) <= 0:
-        raise ValueError(f"{prefix}: 热图标准差、学习率和梯度裁剪必须为正")
+    if min(settings["learning_rate"], settings["clip_grad"]) <= 0:
+        raise ValueError(f"{prefix}: 学习率和梯度裁剪必须为正")
     if settings["rope_base"] <= 1 or settings["validation_fraction"] >= 1:
         raise ValueError(f"{prefix}: RoPE 基数须大于 1，验证比例须小于 1")
     if settings["noise_max"] > 0.25 or not 0 < settings["noise_ramp_fraction"] < 1:

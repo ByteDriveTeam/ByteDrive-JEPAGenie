@@ -44,27 +44,35 @@ def test_film_identity_attention_causality_and_decoder_contract():
     assert [i + 1 for i, block in enumerate(model.blocks) if block.film is not None] == [1, 3, 5, 7, 9, 11]
     features = torch.randn(1, 9, 8, 256)
     for block in model.blocks:
-        torch.testing.assert_close(block.modulate(features, torch.randn(1, 9, 50)), features, rtol=0, atol=0)
+        torch.testing.assert_close(block.modulate(features, torch.randn(1, 9, 52)), features, rtol=0, atol=0)
         assert block.spatial.qkv.weight is not block.temporal.qkv.weight
     history = torch.nn.functional.normalize(torch.randn(1, 8, 32, 2, 2, 2), dim=2)
-    actions = torch.zeros(1, 9, 2, 10)
-    actions[..., 0, :3] = -0.5
-    actions[..., 1, :3] = 0.5
-    maps = model._heatmaps(actions[..., :3])
-    assert maps[0, 0].argmax(dim=0).tolist() == [0, 7]
-    with torch.no_grad():
-        reference = model._features(history, actions)
-        alternate = actions.clone()
-        alternate[:, 8, :, :3] = 0
-        changed = model._features(history, alternate)
-        torch.testing.assert_close(reference[:, :8], changed[:, :8], rtol=0, atol=0)
-        assert not torch.equal(reference[:, -1], changed[:, -1])
+    actions = torch.zeros(1, 9, 2, 7)
+    actions[..., 1, -1] = 1
+    block_inputs = []
+    with torch.no_grad(), model.blocks[0].register_forward_pre_hook(
+        lambda _module, inputs: block_inputs.append(inputs)
+    ):
+        model._features(history, actions)
+    tokens, condition, *_ = block_inputs[0]
+    assert model.query.unique(dim=0).shape == (8, 256)
+    torch.testing.assert_close(tokens[:, -1], model.query.unsqueeze(0), rtol=0, atol=0)
+    gripper_one_hot = condition.unflatten(-1, (2, 26))[..., -2:]
+    torch.testing.assert_close(gripper_one_hot, torch.tensor([[1., 0.], [0., 1.]]).expand(1, 9, -1, -1))
     result = model(history, actions)
     torch.testing.assert_close(result.norm(dim=1), torch.ones_like(result[:, 0]))
     result[:, 0].mean().backward()
-    assert all(block.film.weight.grad.abs().sum() > 0 for block in model.blocks if block.film is not None)
+    assert all(block.film[-1].weight.grad.abs().sum() > 0 for block in model.blocks if block.film is not None)
+    assert (model.query.grad.abs().sum(dim=-1) > 0).all()
     with torch.no_grad():
         assert encoder.decode(result.detach()).occupancy[-1].shape == (1, 16, 16, 16)
+        model.blocks[0].film[-1].weight.normal_(std=0.01)
+        reference = model._features(history, actions)
+        alternate = actions.clone()
+        alternate[:, -1, :, 0] = 0.25
+        changed = model._features(history, alternate)
+        torch.testing.assert_close(reference[:, :8], changed[:, :8], rtol=0, atol=0)
+        assert not torch.equal(reference[:, -1], changed[:, -1])
 
 
 def test_cpu_bf16_autocast_returns_unit_fp32_latents():
@@ -72,11 +80,31 @@ def test_cpu_bf16_autocast_returns_unit_fp32_latents():
     model = WorldModel(settings, 8, (1, 2, 2))
     history = torch.randn(1, 8, 8, 1, 2, 2)
     with torch.autocast("cpu", dtype=torch.bfloat16):
-        output = model(history, torch.zeros(1, 9, 2, 10))
+        output = model(history, torch.zeros(1, 9, 2, 7))
     assert output.dtype == torch.float32
     torch.testing.assert_close(output.norm(dim=1), torch.ones_like(output[:, 0]))
     output[:, 0].mean().backward()
-    assert model.blocks[0].film.weight.grad.isfinite().all()
+    assert model.blocks[0].film[-1].weight.grad.isfinite().all()
+
+
+@pytest.mark.parametrize("version", [1, 2, 3])
+def test_load_rejects_prior_predictor_checkpoint(tmp_path, version):
+    checkpoint = tmp_path / f"world-model-v{version}.pt"
+    torch.save({"kind": "world3d_world_model", "version": version}, checkpoint)
+    with pytest.raises(ValueError, match="当前版本为 v4"):
+        load_model(checkpoint, "cpu")
+
+
+def test_rejects_prior_action_layout(tmp_path):
+    settings = {**load_config()["world3d_world_model"], "layers": 1}
+    model = WorldModel(settings, 8, (1, 1, 1))
+    with pytest.raises(ValueError, match=r"\[B,9,2,7\]"):
+        model(torch.zeros(1, 8, 8, 1, 1, 1), torch.zeros(1, 9, 2, 10))
+
+    manifest = tmp_path / "manifest-v1.json"
+    manifest.write_text('{"version": 1}', encoding="utf-8")
+    with pytest.raises(ValueError, match="需要 v2"):
+        load_manifest(manifest)
 
 
 def _command(frame):
@@ -93,8 +121,7 @@ def test_action_condition_uses_world_relative_rotation():
     current[:, 0] += .2
     current[0, 3:9] = 0, 1, 0, -1, 0, 0
     conditions = action_conditions(previous, current, bounds)
-    np.testing.assert_allclose(conditions[0], [-.6, -.4, -.2, .1, 0, 0, 0, 0, .5, 0], atol=1e-6)
-    np.testing.assert_allclose(conditions[1, 6:], [0, 0, 0, 1], atol=1e-6)
+    np.testing.assert_allclose(conditions, [[.1, 0, 0, 0, 0, .5, 0], [.1, 0, 0, 0, 0, 0, 1]], atol=1e-6)
 
 
 def test_noise_ramp_and_random_window_scales(monkeypatch):
@@ -130,7 +157,7 @@ def test_rollout_supervises_every_step_and_detaches_every_pair(horizon):
     model = Predictor()
     history = torch.zeros(1, 8, 1, 1, 1, 1)
     targets = torch.ones(1, horizon, 1, 1, 1, 1)
-    actions = torch.zeros(1, 8 + horizon, 2, 10)
+    actions = torch.zeros(1, 8 + horizon, 2, 7)
     actions[0, 8:, 0, 0] = torch.arange(1, horizon + 1)
     result = rollout(model, history, targets, actions, "fp32", 1)
     assert model.history_grad == [False, True] * (horizon // 2)
@@ -197,7 +224,7 @@ def test_prepare_cache_and_train_four_stages(tmp_path):
     path, manifest = load_manifest(prepared["manifest"])
     with LatentWindows(path.parent, manifest["episodes"][:1], 4, (8, 1, 1, 1)) as windows:
         frames, conditions = windows[len(windows) - 1]
-        assert frames.shape == (24, 8, 1, 1, 1) and conditions.shape == (24, 2, 10)
+        assert frames.shape == (24, 8, 1, 1, 1) and conditions.shape == (24, 2, 7)
         np.testing.assert_allclose(conditions[0], action_conditions(_command(2), _command(3),
                                                                      [[0, 0, 0], [1, 1, 1]]))
         np.testing.assert_allclose(conditions[-1], action_conditions(_command(25), _command(26),

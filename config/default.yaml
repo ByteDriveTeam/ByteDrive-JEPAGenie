@@ -437,7 +437,6 @@ world3d_encoder_decoder:
 # 3DWS 预测器。离线编码和训练分别指定 Encoder 权重与缓存 manifest。
 world3d_world_model:
   layers: 12  # 奇数层注入 FiLM
-  heatmap_sigma: 1.0  # latent 网格单元
   rope_base: 10000.0
   data: output/3dworldsimulator
   cache: output/cache/3dws-world-model
