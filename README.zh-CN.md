@@ -426,4 +426,4 @@ git diff --check
 
 ## 致谢
 
-本项目的 3DWS 世界模型基于哥伦比亚大学研究人员及其合作者在论文《[Hybrid Particle-Voxel Dynamics for Multimodal 3D World Simulation](https://arxiv.org/abs/2611.04492)》中提出的 [3D World Simulator](https://jwang771.github.io/3dworldsimulator/)。
+本项目的 3DWS 世界模型基于论文《[Hybrid Particle-Voxel Dynamics for Multimodal 3D World Simulation](https://arxiv.org/abs/2611.04492)》中提出的 [3D World Simulator](https://jwang771.github.io/3dworldsimulator/)。

@@ -450,4 +450,4 @@ This project is licensed under Apache License 2.0. [License](LICENSE)
 
 ## Acknowledgments
 
-This project's 3DWS world model builds on [3D World Simulator](https://jwang771.github.io/3dworldsimulator/), which researchers at Columbia University and their collaborators introduced in [*Hybrid Particle-Voxel Dynamics for Multimodal 3D World Simulation*](https://arxiv.org/abs/2611.04492).
+This project's 3DWS world model builds on [3D World Simulator](https://jwang771.github.io/3dworldsimulator/), introduced in [*Hybrid Particle-Voxel Dynamics for Multimodal 3D World Simulation*](https://arxiv.org/abs/2611.04492).
