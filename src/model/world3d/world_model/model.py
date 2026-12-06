@@ -77,7 +77,7 @@ class Block(nn.Module):
     def modulate(self, x, condition):
         if self.film is None:
             return x
-        scale, shift = self.film(condition).unsqueeze(2).chunk(2, -1)
+        scale, shift = self.film(condition)[:, None, None, :].chunk(2, -1)
         return (1 + scale) * x + shift
 
     def forward(self, x, condition, space_rotary, time_rotary):
@@ -90,7 +90,7 @@ class Block(nn.Module):
 
 
 class WorldModel(nn.Module):
-    """用八帧观测和九个双臂动作条件预测下一帧的逐体素单位向量。"""
+    """用八帧观测和当前双臂动作条件预测下一帧的逐体素单位向量。"""
 
     def __init__(self, settings, latent_channels, grid_size):
         super().__init__()
@@ -123,7 +123,7 @@ class WorldModel(nn.Module):
         return x
 
     def forward(self, history, actions):
-        """历史为 [B,8,C,X,Y,Z]，动作条件为 [B,9,2,7]，每臂依次为平移差、旋转差、夹爪。"""
+        """历史为 [B,8,C,X,Y,Z]，当前动作为 [B,2,7]，每臂依次为平移差、旋转差、夹爪。"""
         validate_inputs(history, actions, self.latent_channels, self.grid_size)
         query = self._features(history, actions)[:, -1]
         latents = unit_vectors(self.head(self.norm(query)).float())

@@ -35,7 +35,9 @@ def _distance(prediction, target):
 
 
 def rollout(model, history, targets, actions, precision, group_samples=None):
-    """每两步释放计算图，返回各步预测和持久性基线的批内损失和。"""
+    """逐步使用当前动作，每两步释放计算图，返回预测和持久性基线的逐步损失和。"""
+    if actions.shape[:2] != targets.shape[:2]:
+        raise ValueError("动作序列的批大小和步数须与预测目标一致")
     if group_samples is None:
         grad = torch.no_grad()
     else:
@@ -50,7 +52,7 @@ def rollout(model, history, targets, actions, precision, group_samples=None):
             losses = []
             for index in range(start, min(start + 2, horizon)):
                 with torch.autocast(device.type, dtype=torch.bfloat16, enabled=precision == "bf16"):
-                    prediction = model(history, actions[:, index:index + HISTORY_FRAMES + 1])
+                    prediction = model(history, actions[:, index])
                 target = targets[:, index]
                 loss = _distance(prediction, target).sum()
                 losses.append(loss)

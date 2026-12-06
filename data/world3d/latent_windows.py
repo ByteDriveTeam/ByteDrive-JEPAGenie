@@ -25,7 +25,7 @@ from data import ArrayArchiveReader
 from .point_clouds import RGB, XYZ
 
 
-CACHE_VERSION = 2
+CACHE_VERSION = 3
 CARTESIAN_ACTION = "robot/cartesian_action"
 
 
@@ -82,7 +82,7 @@ def _timeline(reader, entry):
                     raise ValueError(f"{entry['path']} 帧 {index}: 动作需要 [2,10]")
                 commands[row] = command
                 action_rows[row] = True
-    if len(indices) < HISTORY_FRAMES + 3:
+    if len(indices) <= HISTORY_FRAMES:
         return None
     interval = np.diff(times)
     consecutive = np.diff(indices) == 1
@@ -96,16 +96,19 @@ def _timeline(reader, entry):
     if not np.isfinite(times).all() or not np.isfinite(rate) or rate <= 0:
         raise ValueError(f"{entry['path']}: 帧时间或帧率无效")
     links = np.append(consecutive & np.isclose(interval, 1 / rate, rtol=1e-5, atol=1e-7), False)
-    observed = _run_lengths(point_rows, links)
-    commanded = _run_lengths(action_rows, links)
-    # 首个历史帧之前的两条命令仅用于首组条件及其差分。
-    horizon = np.minimum(observed[2:] - HISTORY_FRAMES, commanded[:-2] - HISTORY_FRAMES - 1)
-    starts = np.flatnonzero(horizon > 0) + 2
+    pairs = np.flatnonzero(links[:-1] & action_rows[:-1] & action_rows[1:])
+    valid_conditions = np.zeros_like(action_rows)
+    valid_conditions[pairs + 1] = True
+    # 末个历史帧的命令用于预测紧随其后的第一帧。
+    last_history = HISTORY_FRAMES - 1
+    observed = _run_lengths(point_rows, links)[:-last_history]
+    conditioned = _run_lengths(valid_conditions, links)[last_history:]
+    horizon = np.minimum(observed - HISTORY_FRAMES, conditioned)
+    starts = np.flatnonzero(horizon > 0)
     if not len(starts):
         return None
-    horizon = np.minimum(horizon[starts - 2], max(ROLLOUT_STEPS))
+    horizon = np.minimum(horizon[starts], max(ROLLOUT_STEPS))
     windows = np.column_stack((starts, horizon))
-    pairs = np.flatnonzero(links[:-1] & action_rows[:-1] & action_rows[1:])
     conditions = np.zeros((len(indices), 2, ACTION_CONDITION_DIM), dtype=np.float32)
     conditions[pairs + 1] = action_conditions(commands[pairs], commands[pairs + 1], entry["bounds"])
     coverage = np.zeros(len(indices) + 1, dtype=np.int64)
@@ -221,7 +224,7 @@ class LatentWindows(AbstractContextManager):
                         or handle["latents"].dtype != np.float32
                         or handle["conditions"].shape != (count, 2, ACTION_CONDITION_DIM)
                         or rows.ndim != 2 or rows.shape[1] != 2 or rows.dtype.kind not in "iu"
-                        or np.any(rows[:, 0] < 2) or np.any(rows[:, 1] < 1)
+                        or np.any(rows[:, 0] < 0) or np.any(rows[:, 1] < 1)
                         or np.any(rows[:, 1] > max(ROLLOUT_STEPS))
                         or np.any(rows[:, 0] + HISTORY_FRAMES + rows[:, 1] > count)):
                     raise ValueError(f"latent 缓存形状或窗口索引无效: {path}")
@@ -245,7 +248,8 @@ class LatentWindows(AbstractContextManager):
             self.archive = h5py.File(path, "r")
             self.current = number
         stop = start + HISTORY_FRAMES + self.horizon
-        return self.archive["latents"][start:stop], self.archive["conditions"][start - 1:stop - 1]
+        actions = self.archive["conditions"][start + HISTORY_FRAMES - 1:stop - 1]
+        return self.archive["latents"][start:stop], actions
 
     def __exit__(self, *_exc):
         if self.archive is not None:

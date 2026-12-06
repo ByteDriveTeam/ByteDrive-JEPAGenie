@@ -25,7 +25,7 @@ from src.training.world3d.encoder_decoder import load_model as load_encoder, sel
 from .rollout import calibrate_batch, epoch_precision, noisy_history, rollout
 
 
-VERSION = 4
+VERSION = 5
 KIND = "world3d_world_model"
 MODEL_SETTINGS = ("layers", "rope_base")
 
@@ -66,7 +66,7 @@ def prepare(settings):
             hits += reused
     if not entries:
         raise ValueError("未找到连续对齐的点云与有效双臂命令窗口。"
-                         "一步训练至少需要连续 11 个源帧，其中最后 9 帧含彩色点云。")
+                         "一步训练需要连续 9 帧彩色点云和第 7、8 帧的有效双臂命令。")
     manifest = publish_manifest(root, identity, entries)
     return {"manifest": str(manifest), "episodes": len(entries), "reused": hits, "skipped": skipped,
             "windows_by_stage": [sum(entry["windows"][i] for entry in entries)
