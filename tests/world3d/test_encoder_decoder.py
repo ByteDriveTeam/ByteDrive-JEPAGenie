@@ -13,11 +13,12 @@ from config import load_config
 from data import ArrayArchiveWriter
 from data.world3d import split_episodes
 from src.model.world3d.encoder_decoder import PointCloudAutoencoder
+from src.model.world3d.encoder_decoder import sparse
 from src.model.world3d.encoder_decoder.losses import (PointTargets, complete_assignment, coordinate_loss,
                                                       reconstruction_terms, texture_sample)
 from src.model.world3d.encoder_decoder.model import normalize_xyz, pixel_shuffle_3d
-from src.model.world3d.encoder_decoder.sparse import (PointBlock, SparseBlock, SparseDownsample, point_neighborhood,
-                                                     voxel_coordinates)
+from src.model.world3d.encoder_decoder.sparse import (PointBlock, SparseBlock, SparseDownsample, flat_index,
+                                                     point_neighborhood, voxel_coordinates)
 from src.training.world3d.encoder_decoder import load_model, train
 
 
@@ -61,6 +62,31 @@ def test_sparse_convolutions_and_shuffle_match_dense(kernel_size):
     assert shuffled.shape == (1, 1, 2, 2, 2) and shuffled.flatten().tolist() == list(range(8))
 
 
+@pytest.mark.parametrize("pair_budget", [19, 262144])
+def test_point_neighborhood_matches_brute_force(monkeypatch, pair_budget):
+    monkeypatch.setattr(sparse, "_POINT_PAIR_BUDGET", pair_budget)
+    shape = (8, 16, 8)
+    random = torch.Generator().manual_seed(42)
+    positions = torch.cat((
+        torch.tensor([[.25, 12.25, .25], [3.25, 15.25, 3.25], [4.25, 12.25, .25], [8., 16., 8.]]),
+        torch.full((25, 3), 1.25),
+        4 * torch.rand(35, 3, generator=random),
+    ))
+    coordinates = positions.long().minimum(torch.tensor(shape) - 1)
+    keys, inverse = flat_index(coordinates, shape).unique(return_inverse=True)
+    source, target = point_neighborhood(positions, keys, inverse, shape)
+    allowed = ((coordinates[:, None] - coordinates).abs() <= 3).all(-1)
+    distances = (positions[:, None] - positions).square().sum(-1)
+    distances.fill_diagonal_(-1)
+    expected = distances.masked_fill(~allowed, torch.inf).sort().values[:, :16]
+    for index, row in enumerate(expected):
+        neighbors = source[target == index]
+        assert len(neighbors) == len(neighbors.unique()) and index in neighbors
+        assert allowed[index, neighbors].all()
+        torch.testing.assert_close(distances[index, neighbors].sort().values, row[row.isfinite()])
+    assert set(source[target == 0].tolist()) == {0, 1}
+
+
 def test_point_layout_gap_and_full_decode():
     cfg = settings()
     cfg["grid_size"] = [16, 16, 16]
@@ -79,18 +105,21 @@ def test_point_layout_gap_and_full_decode():
     lo, hi = normalize_xyz(bounds, bounds)
     torch.testing.assert_close(lo, torch.full((3,), -1.))
     torch.testing.assert_close(hi, torch.ones(3))
-    xyz = torch.tensor([[-.96, -.93, -.94], [-.95, -.94, -.94]])
+    xyz = torch.tensor([[-.96, -.93, -.94], [-.80, -.94, -.94]])
     other = xyz.clone()
     other[1, 1] += .05
     rgb = torch.full((2, 3), 128, dtype=torch.uint8)
-    src, dest = point_neighborhood(xyz, torch.zeros(2, dtype=torch.long), 1)
-    assert set(zip(src.tolist(), dest.tolist())) == {(0, 0), (1, 0), (0, 1), (1, 1)}
-    last, fills = [], []
+    last, fills, edges = [], [], []
     first_hook = model.sparse[-1][-1].register_forward_hook(lambda _module, _args, result: last.append(result))
     second_hook = model.fill.register_forward_pre_hook(lambda _module, args: fills.append(args[0]))
+    point_hook = model.point_blocks[0].register_forward_pre_hook(lambda _module, args: edges.append(args[1:]))
     latent = model.encode_normalized([xyz, other, xyz[:0]], [rgb, rgb, rgb[:0]])
     first_hook.remove()
     second_hook.remove()
+    point_hook.remove()
+    src, dest, delta = edges[0]
+    assert set(zip(src.tolist(), dest.tolist())) == {(0, 0), (1, 0), (0, 1), (1, 1)}
+    torch.testing.assert_close(delta, 8 * (xyz[src] - xyz[dest]))
     assert latent.shape == (3, 32, 2, 2, 2)
     assert not torch.allclose(latent[0], latent[1])
     torch.testing.assert_close(fills[0][:, :128], last[0].mean(0).expand(len(fills[0]), -1))
@@ -113,9 +142,9 @@ def test_point_kernel_zero_output_and_learns(channels):
     torch.manual_seed(0)
     block = PointBlock(channels)
     features = torch.randn(2, channels)
-    local = torch.tensor([[-.2, .3, -.4], [.2, -.4, .5]])
-    source, target = point_neighborhood(local, torch.zeros(2, dtype=torch.long), 1)
-    delta = (local[source] - local[target]) / 2
+    positions = torch.tensor([[.9, .3, .4], [1.2, .4, .5]])
+    source, target = point_neighborhood(positions, torch.tensor([0, 64]), torch.arange(2), (8, 8, 8))
+    delta = positions[source] - positions[target]
     optimizer = torch.optim.AdamW(block.parameters(), lr=3e-4)
     assert not block.kernel(delta).any()
     block(features, source, target, delta).square().mean().backward()
@@ -207,7 +236,7 @@ def test_epoch_rotation_mid_epoch_resume_and_reload(tmp_path):
     uninterrupted = train({**cfg, "max_steps": 0, "output": str(tmp_path / "baseline")})
     left = torch.load(continued["checkpoint"], weights_only=True)
     right = torch.load(uninterrupted["checkpoint"], weights_only=True)
-    assert left["version"] == right["version"] == 5
+    assert left["version"] == right["version"] == 6
     assert left["settings"]["latent_channels"] == 16
     assert continued["step"] == uninterrupted["step"] == 12
     assert all(torch.equal(tensor, right["model"][name]) for name, tensor in left["model"].items())
@@ -219,8 +248,8 @@ def test_epoch_rotation_mid_epoch_resume_and_reload(tmp_path):
     model = load_model(continued["checkpoint"], "cpu")
     assert model.decode(torch.zeros(1, 16, 1, 1, 1)).gaussians.opacity.shape == (1, 8, 8, 8, 2)
     legacy = tmp_path / "legacy.pt"
-    torch.save({"kind": "world3d_encoder_decoder", "version": 4}, legacy)
-    with pytest.raises(ValueError, match="版本 4"):
+    torch.save({"kind": "world3d_encoder_decoder", "version": 5}, legacy)
+    with pytest.raises(ValueError, match="版本 5.*当前版本为 v6"):
         train(cfg, resume=legacy)
-    with pytest.raises(ValueError, match="版本 4"):
+    with pytest.raises(ValueError, match="版本 5.*当前版本为 v6"):
         load_model(legacy, "cpu")

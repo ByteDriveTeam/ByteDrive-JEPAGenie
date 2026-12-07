@@ -218,7 +218,7 @@ def test_prepare_cache_and_train_four_stages(tmp_path):
     autoencoder = {**config["world3d_encoder_decoder"], "grid_size": [8, 8, 8], "latent_channels": 8}
     checkpoint = tmp_path / "encoder.pt"
     encoder = PointCloudAutoencoder(autoencoder)
-    torch.save({"kind": "world3d_encoder_decoder", "version": 5, "settings": autoencoder,
+    torch.save({"kind": "world3d_encoder_decoder", "version": 6, "settings": autoencoder,
                 "model": encoder.state_dict()}, checkpoint)
     settings = {**config["world3d_world_model"], "device": "cpu", "layers": 1, "epochs": 1,
                 "batch_size": 2, "accumulation_steps": 1, "data": str(data),
@@ -257,7 +257,7 @@ def test_prepare_cache_and_train_four_stages(tmp_path):
     checkpoint = tmp_path / "different-encoder.pt"
     with torch.no_grad():
         encoder.latent.bias.add_(.1)
-    torch.save({"kind": "world3d_encoder_decoder", "version": 5, "settings": autoencoder,
+    torch.save({"kind": "world3d_encoder_decoder", "version": 6, "settings": autoencoder,
                 "model": encoder.state_dict()}, checkpoint)
     different = prepare({**settings, "encoder_checkpoint": str(checkpoint)})
     assert different["manifest"] != prepared["manifest"] and different["reused"] == 0

@@ -140,11 +140,12 @@ class PointCloudAutoencoder(nn.Module):
         coordinates = voxel_coordinates(xyz, size)
         keys, inverse = flat_index(coordinates, size).unique(sorted=True, return_inverse=True)
         if len(xyz):
-            local = (xyz + 1) * xyz.new_tensor(size) - 2 * coordinates - 1
+            positions = (xyz + 1) * (xyz.new_tensor(size) / 2)
+            local = 2 * (positions - coordinates) - 1
             rgb = (rgb.float() / 255 - self.rgb_mean) / self.rgb_std
             features = self.point_input(torch.cat((rgb, xyz, local, self._position(xyz)), dim=-1))
-            source, target = point_neighborhood(local.detach(), inverse, len(keys))
-            delta = (local[source] - local[target]) / 2
+            source, target = point_neighborhood(positions, keys, inverse, size)
+            delta = positions[source] - positions[target]
             for index, block in enumerate(self.point_blocks, start=1):
                 features = block(features, source, target, delta)
                 if index == 2:

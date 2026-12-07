@@ -22,7 +22,7 @@ from src.model.world3d.encoder_decoder.losses import (PointTargets, augmented_vi
 from src.model.world3d.encoder_decoder.model import normalize_xyz
 
 
-VERSION = 5
+VERSION = 6
 
 
 def select_device(name):
