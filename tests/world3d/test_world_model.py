@@ -36,7 +36,7 @@ def cpu_threads():
         torch.set_num_threads(threads)
 
 
-def test_current_action_film_shared_across_frames_and_decoder_contract():
+def test_initial_fusion_shared_action_film_and_decoder_contract():
     config = load_config()
     encoder = PointCloudAutoencoder({**config["world3d_encoder_decoder"], "grid_size": [16, 16, 16]})
     model = WorldModel(config["world3d_world_model"], 32, encoder.sizes[-1])
@@ -44,6 +44,7 @@ def test_current_action_film_shared_across_frames_and_decoder_contract():
     assert [i + 1 for i, block in enumerate(model.blocks) if block.film is not None] == [1, 3, 5, 7, 9, 11]
     features = torch.randn(1, 9, 8, 256)
     for block in model.blocks:
+        torch.testing.assert_close(block.gate(features).sigmoid(), torch.full_like(features, 0.5), rtol=0, atol=0)
         torch.testing.assert_close(block.modulate(features, torch.randn(1, 52)), features, rtol=0, atol=0)
         assert block.spatial.qkv.weight is not block.temporal.qkv.weight
     history = torch.nn.functional.normalize(torch.randn(1, 8, 32, 2, 2, 2), dim=2)
@@ -62,6 +63,7 @@ def test_current_action_film_shared_across_frames_and_decoder_contract():
     result = model(history, actions)
     torch.testing.assert_close(result.norm(dim=1), torch.ones_like(result[:, 0]))
     result[:, 0].mean().backward()
+    assert all(block.gate.weight.grad.abs().sum() > 0 for block in model.blocks)
     assert all(block.film[-1].weight.grad.abs().sum() > 0 for block in model.blocks if block.film is not None)
     assert (model.query.grad.abs().sum(dim=-1) > 0).all()
     with torch.no_grad():
@@ -91,11 +93,11 @@ def test_cpu_bf16_autocast_returns_unit_fp32_latents():
     assert model.blocks[0].film[-1].weight.grad.isfinite().all()
 
 
-@pytest.mark.parametrize("version", [1, 2, 3, 4])
+@pytest.mark.parametrize("version", [1, 2, 3, 4, 5])
 def test_load_rejects_prior_predictor_checkpoint(tmp_path, version):
     checkpoint = tmp_path / f"world-model-v{version}.pt"
     torch.save({"kind": "world3d_world_model", "version": version}, checkpoint)
-    with pytest.raises(ValueError, match="当前版本为 v5"):
+    with pytest.raises(ValueError, match="当前版本为 v6"):
         load_model(checkpoint, "cpu")
 
 

@@ -66,6 +66,8 @@ class Block(nn.Module):
         self.attention_norm = nn.LayerNorm(DIM)
         self.temporal, self.spatial = AxisAttention(), AxisAttention()
         self.gate = nn.Linear(DIM, DIM)
+        nn.init.zeros_(self.gate.weight)
+        nn.init.zeros_(self.gate.bias)
         self.ffn_norm = nn.LayerNorm(DIM)
         self.ffn = FeedForward(DIM)
         self.film = (nn.Sequential(nn.Linear(2 * (6 * 4 + 2), 64), nn.SiLU(), nn.Linear(64, 2 * DIM))

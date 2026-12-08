@@ -437,7 +437,7 @@ world3d_encoder_decoder:
 # 3DWS 预测器。离线编码和训练分别指定 Encoder 权重与缓存 manifest。
 world3d_world_model:
   layers: 12  # 奇数层注入 FiLM
-  rope_base: 10000.0
+  rope_base: 100.0  # 空间 3D RoPE 和时间 1D RoPE 共用
   data: output/3dworldsimulator
   cache: output/cache/3dws-world-model
   encoder_checkpoint: ""
