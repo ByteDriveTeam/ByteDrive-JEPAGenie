@@ -140,13 +140,13 @@
 
 ## 3DWS 动作条件预测器
 
-- `config/checks/world3d_world_model.py` — 定义预测窗口长度并校验模型、训练和精度配置。
-- `data/world3d/latent_windows.py` — 对齐双臂命令和点云帧，发布逐回合 latent 缓存并按阶段读取窗口。
+- `config/checks/world3d_world_model.py` — 定义阶段预测步数，校验可调的末阶段步数及模型训练配置。
+- `data/world3d/latent_windows.py` — 对齐双臂命令和点云帧，发布逐回合 latent 缓存并恢复连续有效窗口长度。
 - `src/model/world3d/world_model/__init__.py` — 导出双臂动作条件预测器。
 - `src/model/world3d/world_model/checks/__init__.py` — 校验历史 latent 和双臂条件的输入形状。
-- `src/model/world3d/world_model/model.py` — 实现双臂动作条件、间隔 FiLM、等权初始化的时空注意力门控和单位范数预测头。
+- `src/model/world3d/world_model/model.py` — 实现动作 FiLM、时空注意力、偶数层两级记忆和单位范数预测头。
 - `src/training/precision.py` — 共享 FP32 算术作用域及保持有效批量的显存选批逻辑。
 - `src/training/world3d/world_model/__init__.py` — 导出离线编码、训练和推理加载接口。
 - `src/training/world3d/world_model/engine.py` — 管理离线编码、手动训练阶段、验证、阶段迁移和断点保存。
-- `src/training/world3d/world_model/rollout.py` — 实现噪声日程、两步截断反传、精度切换及显存探测。
-- `tests/world3d/test_world_model.py` — 验证预测契约、融合门控、FiLM、噪声日程、截断梯度、缓存和 CPU 四阶段续训。
+- `src/training/world3d/world_model/rollout.py` — 实现教师强制、自回归、噪声日程、两步记忆反传及显存探测。
+- `tests/world3d/test_world_model.py` — 验证动作条件、并行记忆和因果性、两步截断、长窗口及 CPU 四阶段续训。

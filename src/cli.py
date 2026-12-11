@@ -10,7 +10,7 @@ import argparse
 import json
 import sys
 from config import load_config,project_path
-from config.checks.world3d_world_model import ROLLOUT_STEPS
+from config.checks.world3d_world_model import STAGE_COUNT
 
 
 def _indices(text):
@@ -63,7 +63,7 @@ def main(argv=None):
         for name in ('config', 'device', *fields):
             child.add_argument(f'--{name}')
         if command == 'train-3dws-world-model':
-            child.add_argument('--stage', type=int, choices=range(1, len(ROLLOUT_STEPS) + 1), required=True)
+            child.add_argument('--stage', type=int, choices=range(1, STAGE_COUNT + 1), required=True)
             child.add_argument('--max-steps', type=int)
             checkpoint = child.add_mutually_exclusive_group()
             checkpoint.add_argument('--resume', help='同一阶段的检查点路径或 latest')

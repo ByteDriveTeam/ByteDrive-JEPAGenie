@@ -6,11 +6,21 @@ import re
 
 HISTORY_FRAMES = 8
 ACTION_CONDITION_DIM = 7
-ROLLOUT_STEPS = (1, 1, 8, 16)
+TEACHER_FORCING_STAGES = 2
+FIXED_ROLLOUT_STEPS = (8, 8, 8)
+STAGE_COUNT = len(FIXED_ROLLOUT_STEPS) + 1
+
+
+def rollout_steps(settings):
+    final = settings["stage4_rollout_steps"]
+    if type(final) is not int or final < 1:
+        raise ValueError("world3d_world_model.stage4_rollout_steps: 必须为正整数")
+    return (*FIXED_ROLLOUT_STEPS, final)
 
 
 def validate_world_model(settings):
     prefix = "world3d_world_model"
+    rollout_steps(settings)
     for key in ("layers", "encoding_batch_size", "batch_size", "accumulation_steps",
                 "epochs", "checkpoint_every", "max_steps", "seed"):
         minimum = 0 if key in ("max_steps", "seed") else 1
@@ -30,7 +40,7 @@ def validate_world_model(settings):
     if not 0 < settings["memory_fraction"] < 1 or type(settings["adaptive_batch"]) is not bool:
         raise ValueError(f"{prefix}: 显存预算比例须在 (0,1)，自动批量开关须为布尔值")
     tails = settings["fp32_epochs"]
-    if (not isinstance(tails, list) or len(tails) != len(ROLLOUT_STEPS)
+    if (not isinstance(tails, list) or len(tails) != STAGE_COUNT
             or any(type(tail) is not int or tail < 0 for tail in tails)):
         raise ValueError(f"{prefix}.fp32_epochs: 需要四个非负整数")
     for key in ("data", "cache", "output", "device", "manifest", "encoder_checkpoint"):

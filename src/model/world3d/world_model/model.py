@@ -1,4 +1,4 @@
-"""并行处理时间与空间特征的双臂动作条件预测器。
+"""并行处理时空特征并继承逐体素记忆的双臂动作条件预测器。
 
 模块: src/model/world3d/world_model/model.py
 依赖: torch, config, src.model.meanflow.layers, src.model.world3d.encoder_decoder
@@ -39,6 +39,54 @@ def _fourier(values, bands):
     return torch.cat((phase.sin(), phase.cos()), dim=-1).flatten(-2)
 
 
+def _memory_scan(logits, values, initial=None):
+    forget, write = logits.float().unflatten(-1, (2, DIM)).softmax(dim=-2).unbind(-2)
+    added = write * values.float()
+    offset = 1
+    while offset < values.shape[1]:
+        later = forget[:, offset:]
+        # 后缀仿射变换作用于前缀状态，时间顺序由组合方向决定。
+        added = torch.cat((added[:, :offset], later * added[:, :-offset] + added[:, offset:]), dim=1)
+        forget = torch.cat((forget[:, :offset], later * forget[:, :-offset]), dim=1)
+        offset *= 2
+    return added if initial is None else added + forget * initial[:, None]
+
+
+class TemporalMemory(nn.Module):
+    """扫描窗口内的历史，再跨预测步扫描各窗口的末态。"""
+
+    def __init__(self):
+        super().__init__()
+        self.low_gate = nn.Linear(DIM, 2 * DIM)
+        self.high_gate = nn.Linear(DIM, 2 * DIM)
+        self.high_film = nn.Sequential(nn.Linear(2 * DIM, DIM), nn.SiLU(), nn.Linear(DIM, 2 * DIM))
+        self.token_film = nn.Sequential(nn.Linear(2 * DIM, DIM), nn.SiLU(), nn.Linear(DIM, 2 * DIM))
+        for film in (self.high_film, self.token_film):
+            nn.init.normal_(film[-1].weight, std=0.001)
+            nn.init.zeros_(film[-1].bias)
+
+    @staticmethod
+    def _modulate(film, source, target):
+        scale, shift = film(torch.cat((source.to(target.dtype), target), dim=-1)).chunk(2, -1)
+        return (1 + scale) * target + shift
+
+    def forward(self, tokens, batch_steps, initial):
+        history = tokens[:, :-1]
+        low = _memory_scan(self.low_gate(history), history).unflatten(0, batch_steps)
+        summaries = low[:, :, -1]
+        high = _memory_scan(self.high_gate(summaries.to(tokens.dtype)), summaries, initial)
+        low = low.to(tokens.dtype)
+        if initial is None:
+            if batch_steps[1] > 1:
+                read = self._modulate(self.high_film, high[:, :-1, None].expand_as(low[:, 1:]), low[:, 1:])
+                low = torch.cat((low[:, :1], read), dim=1)
+        else:
+            previous = torch.cat((initial[:, None], high[:, :-1]), dim=1)
+            low = self._modulate(self.high_film, previous[:, :, None].expand_as(low), low)
+        read = torch.cat((low, low[:, :, -1:]), dim=2).flatten(0, 1)
+        return self._modulate(self.token_film, read, tokens), high[:, -1]
+
+
 class AxisAttention(nn.Module):
     """沿倒数第二轴执行注意力，所有前导轴作为独立序列。"""
 
@@ -59,7 +107,7 @@ class AxisAttention(nn.Module):
 
 
 class Block(nn.Module):
-    """从同一层输入计算两路注意力与逐通道混合权重。"""
+    """逐通道融合两路注意力，偶数层在 FFN 前调制记忆。"""
 
     def __init__(self, inject_action):
         super().__init__()
@@ -70,6 +118,7 @@ class Block(nn.Module):
         nn.init.zeros_(self.gate.bias)
         self.ffn_norm = nn.LayerNorm(DIM)
         self.ffn = FeedForward(DIM)
+        self.memory = None if inject_action else TemporalMemory()
         self.film = (nn.Sequential(nn.Linear(2 * (6 * 4 + 2), 64), nn.SiLU(), nn.Linear(64, 2 * DIM))
                      if inject_action else None)
         if self.film is not None:
@@ -82,13 +131,15 @@ class Block(nn.Module):
         scale, shift = self.film(condition)[:, None, None, :].chunk(2, -1)
         return (1 + scale) * x + shift
 
-    def forward(self, x, condition, space_rotary, time_rotary):
+    def forward(self, x, condition, space_rotary, time_rotary, batch_steps, memory):
         features = self.modulate(self.attention_norm(x), condition)
         temporal = self.temporal(features.transpose(1, 2), time_rotary, causal=True).transpose(1, 2)
         spatial = self.spatial(features, space_rotary, causal=False)
         weight = self.gate(x).sigmoid()
         mixed = x + temporal * weight + spatial * (1 - weight)
-        return mixed + self.ffn(self.ffn_norm(mixed))
+        if self.memory is not None:
+            mixed, memory = self.memory(mixed, batch_steps, memory)
+        return mixed + self.ffn(self.ffn_norm(mixed)), memory
 
 
 class WorldModel(nn.Module):
@@ -112,7 +163,7 @@ class WorldModel(nn.Module):
             self.register_buffer(f"{axis}_cos", phase.cos(), persistent=False)
             self.register_buffer(f"{axis}_sin", phase.sin(), persistent=False)
 
-    def _features(self, history, actions):
+    def _features(self, history, actions, batch_steps, memory):
         historical = self.input(history.flatten(3).transpose(2, 3))
         query = self.query.to(historical.dtype).expand(historical.shape[0], 1, -1, -1)
         x = torch.cat((historical, query), dim=1)
@@ -120,13 +171,45 @@ class WorldModel(nn.Module):
         gripper = actions[..., -1].float()
         gripper_one_hot = torch.stack((1 - gripper, gripper), dim=-1)
         condition = torch.cat((offset, gripper_one_hot), dim=-1).flatten(-2)
+        states, next_states = iter(memory), []
         for block in self.blocks:
-            x = block(x, condition, (self.space_cos, self.space_sin), (self.time_cos, self.time_sin))
-        return x
+            state = next(states) if block.memory is not None else None
+            x, state = block(x, condition, (self.space_cos, self.space_sin), (self.time_cos, self.time_sin),
+                             batch_steps, state)
+            if block.memory is not None:
+                next_states.append(state)
+        return x, tuple(next_states)
+
+    def _predict(self, history, actions, batch_steps, memory):
+        layers = len(self.blocks) // 2
+        state_shape = (batch_steps[0], self.query.shape[0], DIM)
+        if memory is None:
+            memory = (None,) * layers
+        elif (not isinstance(memory, tuple) or len(memory) != layers
+              or any(not isinstance(state, torch.Tensor) or state.shape != state_shape
+                     or state.dtype != torch.float32 or state.device != history.device for state in memory)):
+            raise ValueError(f"memory 需要 {layers} 个与 history 同设备的 FP32 状态，形状为 {state_shape}")
+        features, next_memory = self._features(history, actions, batch_steps, memory)
+        query = features[:, -1]
+        latents = unit_vectors(self.head(self.norm(query)).float())
+        predictions = latents.transpose(1, 2).reshape(*batch_steps, self.latent_channels, *self.grid_size)
+        return predictions, next_memory
+
+    def forward_windows(self, history, actions, memory=None):
+        """并行预测同一序列中已知历史的多个窗口，返回逐步预测与末步状态。"""
+        if history.ndim != 7 or actions.ndim != 4 or history.shape[:2] != actions.shape[:2] or not history.shape[1]:
+            raise ValueError("history 和 actions 需要相同的批大小和非空预测步轴")
+        flat_history, flat_actions = history.flatten(0, 1), actions.flatten(0, 1)
+        validate_inputs(flat_history, flat_actions, self.latent_channels, self.grid_size)
+        return self._predict(flat_history, flat_actions, history.shape[:2], memory)
+
+    def forward_step(self, history, actions, memory=None):
+        """预测下一帧并返回各偶数层可传给下一预测步的 FP32 状态。"""
+        validate_inputs(history, actions, self.latent_channels, self.grid_size)
+        predictions, next_memory = self._predict(history, actions, (history.shape[0], 1), memory)
+        return predictions[:, 0], next_memory
 
     def forward(self, history, actions):
         """历史为 [B,8,C,X,Y,Z]，当前动作为 [B,2,7]，每臂依次为平移差、旋转差、夹爪。"""
-        validate_inputs(history, actions, self.latent_channels, self.grid_size)
-        query = self._features(history, actions)[:, -1]
-        latents = unit_vectors(self.head(self.norm(query)).float())
-        return latents.transpose(1, 2).reshape(history.shape[0], self.latent_channels, *self.grid_size)
+        prediction, _ = self.forward_step(history, actions)
+        return prediction

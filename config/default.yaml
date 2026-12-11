@@ -436,8 +436,9 @@ world3d_encoder_decoder:
 
 # 3DWS 预测器。离线编码和训练分别指定 Encoder 权重与缓存 manifest。
 world3d_world_model:
-  layers: 12  # 奇数层注入 FiLM
+  layers: 12  # 奇数层注入动作 FiLM，偶数层在 FFN 前注入两级记忆
   rope_base: 100.0  # 空间 3D RoPE 和时间 1D RoPE 共用
+  stage4_rollout_steps: 16  # 第 4 阶段自回归步数，第 1–3 阶段各为 8 步
   data: output/3dworldsimulator
   cache: output/cache/3dws-world-model
   encoder_checkpoint: ""

@@ -33,3 +33,4 @@ config/local.yaml
 Thumbs.db
 *.zip
 datasets_output/
+.remotion/

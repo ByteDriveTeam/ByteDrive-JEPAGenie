@@ -16,10 +16,11 @@ torch = pytest.importorskip("torch")
 pytest.importorskip("scipy")
 
 from config import load_config
-from data import ArrayArchiveWriter
-from data.world3d.latent_windows import LatentWindows, action_conditions, load_manifest
+from data import ArrayArchiveReader, ArrayArchiveWriter
+from data.world3d.latent_windows import LatentWindows, _timeline, _window_lengths, action_conditions, load_manifest
 from src.model.world3d.encoder_decoder import PointCloudAutoencoder
 from src.model.world3d.world_model import WorldModel
+from src.model.world3d.world_model.model import DIM, _memory_scan
 from src.training.precision import select_batch
 from src.training.world3d.world_model import load_model, prepare, train
 from src.training.world3d.world_model.engine import _lock_output
@@ -42,6 +43,9 @@ def test_initial_fusion_shared_action_film_and_decoder_contract():
     model = WorldModel(config["world3d_world_model"], 32, encoder.sizes[-1])
     assert len(model.blocks) == 12
     assert [i + 1 for i, block in enumerate(model.blocks) if block.film is not None] == [1, 3, 5, 7, 9, 11]
+    assert [i + 1 for i, block in enumerate(model.blocks) if block.memory is not None] == [2, 4, 6, 8, 10, 12]
+    added = sum(p.numel() for block in model.blocks if block.memory is not None for p in block.memory.parameters())
+    assert added == 4_733_952
     features = torch.randn(1, 9, 8, 256)
     for block in model.blocks:
         torch.testing.assert_close(block.gate(features).sigmoid(), torch.full_like(features, 0.5), rtol=0, atol=0)
@@ -54,7 +58,7 @@ def test_initial_fusion_shared_action_film_and_decoder_contract():
     with torch.no_grad(), model.blocks[0].register_forward_pre_hook(
         lambda _module, inputs: block_inputs.append(inputs)
     ):
-        model._features(history, actions)
+        model(history, actions)
     tokens, condition, *_ = block_inputs[0]
     assert model.query.unique(dim=0).shape == (8, 256)
     torch.testing.assert_close(tokens[:, -1], model.query.unsqueeze(0), rtol=0, atol=0)
@@ -74,30 +78,104 @@ def test_initial_fusion_shared_action_film_and_decoder_contract():
         assert modulation.shape == (1, 512)
         scale, shift = modulation[0].chunk(2)
         torch.testing.assert_close(block.modulate(features, condition), (1 + scale) * features + shift)
-        reference = model._features(history, actions)
+        reference, _ = model._features(history, actions, (1, 1), (None,) * 6)
         alternate = actions.clone()
         alternate[..., 0] = 0.25
-        changed = model._features(history, alternate)
+        changed, _ = model._features(history, alternate, (1, 1), (None,) * 6)
         assert (reference != changed).flatten(2).any(dim=-1).all()
 
 
 def test_cpu_bf16_autocast_returns_unit_fp32_latents():
-    settings = {**load_config()["world3d_world_model"], "layers": 1}
+    settings = {**load_config()["world3d_world_model"], "layers": 2}
     model = WorldModel(settings, 8, (1, 2, 2))
     history = torch.randn(1, 8, 8, 1, 2, 2)
     with torch.autocast("cpu", dtype=torch.bfloat16):
-        output = model(history, torch.zeros(1, 2, 7))
+        _, state = model.forward_step(history, torch.zeros(1, 2, 7))
+        output, state = model.forward_step(history, torch.zeros(1, 2, 7), state)
     assert output.dtype == torch.float32
+    assert state[0].dtype == torch.float32 and state[0].isfinite().all()
     torch.testing.assert_close(output.norm(dim=1), torch.ones_like(output[:, 0]))
     output[:, 0].mean().backward()
     assert model.blocks[0].film[-1].weight.grad.isfinite().all()
+    assert model.blocks[1].memory.high_gate.weight.grad.isfinite().all()
 
 
-@pytest.mark.parametrize("version", [1, 2, 3, 4, 5])
+def test_parallel_scan_matches_sequential_states_and_gradients():
+    logits = torch.randn(2, 8, 3, 2 * DIM, requires_grad=True)
+    values = torch.randn(2, 8, 3, DIM, requires_grad=True)
+    initial = torch.randn(2, 3, DIM, requires_grad=True)
+    actual = _memory_scan(logits, values, initial)
+    forget, write = logits.unflatten(-1, (2, DIM)).softmax(-2).unbind(-2)
+    current, reference = initial, []
+    for f, g, x in zip(forget.unbind(1), write.unbind(1), values.unbind(1), strict=True):
+        current = f * current + g * x
+        reference.append(current)
+    expected = torch.stack(reference, dim=1)
+    torch.testing.assert_close(actual, expected)
+    variables = (logits, values, initial)
+    actual_grad = torch.autograd.grad(actual.square().mean(), variables)
+    expected_grad = torch.autograd.grad(expected.square().mean(), variables)
+    for computed, correct in zip(actual_grad, expected_grad, strict=True):
+        torch.testing.assert_close(computed, correct)
+
+
+def test_query_reads_eight_frames_and_does_not_write_memory():
+    settings = {**load_config()["world3d_world_model"], "layers": 4}
+    model = WorldModel(settings, 8, (1, 1, 1)).eval()
+    memory_block = model.blocks[1].memory
+    attention = model.blocks[0].temporal
+    history = torch.randn(2, 8, 8, 1, 1, 1)
+    actions = torch.zeros(2, 2, 7)
+    with torch.no_grad():
+        attention.qkv.weight.zero_()
+        attention.qkv.weight[2 * DIM:].copy_(torch.eye(DIM))
+        attention.output.weight.copy_(torch.eye(DIM))
+        tokens = torch.zeros(1, 1, 9, DIM)
+        tokens[0, 0, :8, :8] = torch.eye(8)
+        attended = attention(tokens, (model.time_cos, model.time_sin), causal=True)
+        torch.testing.assert_close(attended[0, 0, -1, :8], torch.full((8,), 1 / 9))
+        torch.testing.assert_close(attended[0, 0, 0], tokens[0, 0, 0])
+
+        _, original = model.forward_step(history, actions)
+        model.query.add_(torch.randn_like(model.query))
+        _, changed = model.forward_step(history, actions)
+        for first, second in zip(original, changed, strict=True):
+            torch.testing.assert_close(first, second)
+
+        mixed = torch.randn(1, 9, 1, DIM)
+        gated, _ = memory_block(mixed, (1, 1), None)
+        assert (gated[:, -1] - mixed[:, -1]).abs().sum() > 0
+        changed_history = mixed.clone()
+        changed_history[:, 6:8] += 1
+        later, _ = memory_block(changed_history, (1, 1), None)
+        torch.testing.assert_close(gated[:, :6], later[:, :6])
+
+
+def test_parallel_teacher_windows_match_sequential_predictions_and_gradients():
+    settings = {**load_config()["world3d_world_model"], "layers": 4}
+    model = WorldModel(settings, 8, (1, 1, 1))
+    frames = torch.randn(2, 9, 8, 1, 1, 1)
+    windows = torch.stack((frames[:, :8], frames[:, 1:]), dim=1)
+    actions = torch.randn(2, 2, 2, 7)
+    pairs, final = model.forward_windows(windows, actions)
+    first, memory = model.forward_step(windows[:, 0], actions[:, 0])
+    second, expected_final = model.forward_step(windows[:, 1], actions[:, 1], memory)
+    torch.testing.assert_close(pairs, torch.stack((first, second), dim=1))
+    for computed, expected in zip(final, expected_final, strict=True):
+        torch.testing.assert_close(computed, expected)
+    weights = tuple(block.memory.high_gate.weight for block in model.blocks if block.memory is not None)
+    parallel = torch.autograd.grad(pairs[:, 1, 0].sum(), weights)
+    sequential = torch.autograd.grad(second[:, 0].sum(), weights)
+    for computed, expected in zip(parallel, sequential, strict=True):
+        assert computed.abs().sum() > 0
+        torch.testing.assert_close(computed, expected)
+
+
+@pytest.mark.parametrize("version", [1, 2, 3, 4, 5, 6])
 def test_load_rejects_prior_predictor_checkpoint(tmp_path, version):
     checkpoint = tmp_path / f"world-model-v{version}.pt"
     torch.save({"kind": "world3d_world_model", "version": version}, checkpoint)
-    with pytest.raises(ValueError, match="当前版本为 v6"):
+    with pytest.raises(ValueError, match="当前版本为 v7"):
         load_model(checkpoint, "cpu")
 
 
@@ -106,6 +184,8 @@ def test_rejects_prior_action_layout(tmp_path):
     model = WorldModel(settings, 8, (1, 1, 1))
     with pytest.raises(ValueError, match=r"\[B,2,7\]"):
         model(torch.zeros(1, 8, 8, 1, 1, 1), torch.zeros(1, 9, 2, 7))
+    with pytest.raises(ValueError, match="FP32 状态"):
+        model.forward_step(torch.zeros(1, 8, 8, 1, 1, 1), torch.zeros(1, 2, 7), (torch.zeros(1),))
 
     manifest = tmp_path / "manifest-v2.json"
     manifest.write_text('{"version": 2}', encoding="utf-8")
@@ -146,19 +226,21 @@ def test_noise_ramp_and_random_window_scales(monkeypatch):
         torch.testing.assert_close(changed.norm(dim=2), torch.ones_like(changed[:, :, 0]))
 
 
-@pytest.mark.parametrize("horizon", [8, 16])
+@pytest.mark.parametrize("horizon", [8, 16, 17])
 def test_rollout_supervises_every_step_and_detaches_every_pair(horizon):
     class Predictor(torch.nn.Module):
         def __init__(self):
             super().__init__()
             self.weight = torch.nn.Parameter(torch.tensor(.1))
             self.history_grad = []
+            self.memory_grad = []
 
-        def forward(self, history, actions):
+        def forward_step(self, history, actions, memory):
             previous = history[:, -1]
             self.history_grad.append(previous.requires_grad)
+            self.memory_grad.append(None if memory is None else memory[0].requires_grad)
             updated = previous + self.weight * actions[:, 0, 0].view(-1, 1, 1, 1, 1)
-            return updated
+            return updated, (updated,)
 
     model = Predictor()
     history = torch.zeros(1, 8, 1, 1, 1, 1)
@@ -168,11 +250,43 @@ def test_rollout_supervises_every_step_and_detaches_every_pair(horizon):
     with pytest.raises(ValueError, match="动作序列的批大小和步数"):
         rollout(model, history, targets, torch.zeros(1, 8 + horizon, 2, 7), "fp32", 1)
     result = rollout(model, history, targets, actions, "fp32", 1)
-    assert model.history_grad == [False, True] * (horizon // 2)
+    expected_grad = [index % 2 == 1 for index in range(horizon)]
+    assert model.history_grad == expected_grad
+    assert model.memory_grad == [None, *expected_grad[1:]]
     coefficient = torch.arange(1, horizon + 1, dtype=torch.float32)
     torch.testing.assert_close(result[0], 1 - .1 * coefficient.cumsum(0))
     torch.testing.assert_close(result[1], torch.ones(horizon))
-    torch.testing.assert_close(model.weight.grad, -(coefficient.sum() + coefficient[::2].sum()) / horizon)
+    torch.testing.assert_close(model.weight.grad, -(coefficient.sum() + coefficient[:-1:2].sum()) / horizon)
+
+
+def test_teacher_forcing_uses_clean_targets_and_truncates_only_memory():
+    class Predictor(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.weight = torch.nn.Parameter(torch.tensor(.1))
+            self.inputs, self.memory_grad = [], []
+
+        def forward_windows(self, history, actions, memory):
+            self.inputs.extend(history.unbind(1))
+            self.memory_grad.append(None if memory is None else memory[0].requires_grad)
+            state = self.weight * actions[:, :, 0, 0].reshape(1, -1, 1, 1, 1, 1).cumsum(dim=1)
+            if memory is not None:
+                state = state + memory[0][:, None]
+            return state, (state[:, -1],)
+
+    model = Predictor()
+    history = torch.arange(8, dtype=torch.float32).reshape(1, 8, 1, 1, 1, 1)
+    targets = torch.ones(1, 4, 1, 1, 1, 1)
+    actions = torch.zeros(1, 4, 2, 7)
+    actions[0, :, 0, 0] = torch.arange(1, 5)
+    totals = rollout(model, history, targets, actions, "fp32", 1, teacher_forcing=True, augment=lambda x: x + 10)
+    frames = torch.cat((history, targets), dim=1)
+    for index, actual in enumerate(model.inputs):
+        torch.testing.assert_close(actual, frames[:, index:index + 8] + 10)
+    assert model.memory_grad == [None, False]
+    torch.testing.assert_close(totals[0], 1 - .1 * torch.tensor([1., 3., 6., 10.]))
+    torch.testing.assert_close(totals[1], torch.tensor([-6., 0., 0., 0.]))
+    torch.testing.assert_close(model.weight.grad, torch.tensor(-14. / 4))
 
 
 def test_precision_tail_and_batch_choice():
@@ -186,6 +300,12 @@ def test_precision_tail_and_batch_choice():
         select_batch(8, 8, lambda _size: False)
 
 
+@pytest.mark.parametrize("steps", [0, -1, True, 17.0])
+def test_config_rejects_invalid_stage4_horizon(steps):
+    with pytest.raises(ValueError, match="stage4_rollout_steps"):
+        load_config(overrides={"world3d_world_model": {"stage4_rollout_steps": steps}})
+
+
 def test_output_lock_is_released(tmp_path):
     with _lock_output(tmp_path):
         with pytest.raises(RuntimeError, match="另一个训练进程"):
@@ -195,20 +315,46 @@ def test_output_lock_is_released(tmp_path):
         assert (tmp_path / ".train.lock").exists()
 
 
-def _archive(path, settings, seed, sparse=False):
+def test_v3_window_lengths_keep_discontinuous_segments_separate():
+    starts = np.r_[np.arange(20), np.arange(25, 30)]
+    expected = np.r_[np.arange(20, 0, -1), np.arange(5, 0, -1)]
+    rows = np.column_stack((starts, np.minimum(expected, 16)))
+    np.testing.assert_array_equal(_window_lengths(rows, 38, "test.h5"), expected)
+    rows[19, 1] = 2
+    with pytest.raises(ValueError, match="窗口长度无效"):
+        _window_lengths(rows, 38, "test.h5")
+
+
+def _archive(path, settings, seed, sparse=False, gap=None):
     description = {"task": {"workspace": [[0, 0, 0], [1, 1, 1]]}}
     attributes = {"pipeline": "world3d", "task": "cloth", "seed": seed, "bundle_id": f"{seed:064x}"}
     xyz = np.array([[.1, .1, .1], [.13, .14, .15], [.52, .52, .52]], np.float32)
     with ArrayArchiveWriter(path, settings, description, attributes) as writer:
         for frame in range(28):
             terminal = frame == 27
-            action_valid = 6 <= frame < 27
+            action_valid = 6 <= frame < 27 and (gap, frame) != ("action", 14)
             arrays = {"robot/cartesian_action": _command(frame)} if action_valid else {}
-            if not sparse or frame % 2 == 0:
+            if (not sparse or frame % 2 == 0) and (gap, frame) != ("cloud", 14):
                 arrays.update({"point_cloud/xyz": xyz + frame / 1000,
                                "point_cloud/color": np.full_like(xyz, 40 + frame * 3, dtype=np.uint8)})
-            writer.write(frame, arrays, {}, {"time": frame / 10, "terminal": terminal,
+            time = (frame + int(gap == "clock" and frame >= 14)) / 10
+            writer.write(frame, arrays, {}, {"time": time, "terminal": terminal,
                                              "event": {"action_valid": action_valid}})
+
+
+@pytest.mark.parametrize(("gap", "first_steps", "second_start", "second_steps"),
+                         [("cloud", 6, 15, 5), ("action", 7, 9, 11), ("clock", 6, 14, 6)])
+def test_archive_windows_stop_at_source_gaps(tmp_path, gap, first_steps, second_start, second_steps):
+    path = tmp_path / "gap.h5"
+    _archive(path, load_config()["storage"]["numeric_export"], seed=0, gap=gap)
+    with ArrayArchiveReader(path) as reader:
+        frames = [i for i in reader.indices if not (gap == "cloud" and i == 14)]
+        entry = {"frames": frames, "bounds": [[0, 0, 0], [1, 1, 1]], "path": path}
+        indices, _, rows, _ = _timeline(reader, entry)
+    expected_starts = np.r_[np.arange(first_steps), second_start + np.arange(second_steps)]
+    expected_lengths = np.r_[np.arange(first_steps, 0, -1), np.arange(second_steps, 0, -1)]
+    np.testing.assert_array_equal(rows[:, 0], expected_starts)
+    np.testing.assert_array_equal(_window_lengths(rows, len(indices), path), expected_lengths)
 
 
 def test_prepare_cache_and_train_four_stages(tmp_path):
@@ -222,14 +368,15 @@ def test_prepare_cache_and_train_four_stages(tmp_path):
     encoder = PointCloudAutoencoder(autoencoder)
     torch.save({"kind": "world3d_encoder_decoder", "version": 6, "settings": autoencoder,
                 "model": encoder.state_dict()}, checkpoint)
-    settings = {**config["world3d_world_model"], "device": "cpu", "layers": 1, "epochs": 1,
+    settings = {**config["world3d_world_model"], "device": "cpu", "layers": 2, "epochs": 1,
                 "batch_size": 2, "accumulation_steps": 1, "data": str(data),
                 "encoder_checkpoint": str(checkpoint), "cache": str(tmp_path / "cache")}
     prepared = prepare(settings)
     assert prepared["episodes"] == 2 and prepared["reused"] == 0 and len(prepared["skipped"]) == 1
-    assert prepared["windows_by_stage"] == [40, 40, 26, 10]
-    reused = prepare(settings)
+    assert prepared["windows_by_stage"] == [26, 26, 26, 10]
+    reused = prepare({**settings, "stage4_rollout_steps": 17})
     assert reused["reused"] == 2 and reused["manifest"] == prepared["manifest"]
+    assert reused["windows_by_stage"] == [26, 26, 26, 8]
     path, manifest = load_manifest(prepared["manifest"])
     with LatentWindows(path.parent, manifest["episodes"][:1], 4, (8, 1, 1, 1)) as windows:
         bounds = [[0, 0, 0], [1, 1, 1]]
@@ -238,9 +385,14 @@ def test_prepare_cache_and_train_four_stages(tmp_path):
         assert frames.shape == (24, 8, 1, 1, 1) and conditions.shape == (16, 2, 7)
         np.testing.assert_allclose(conditions[0], action_conditions(_command(10), _command(11), bounds))
         np.testing.assert_allclose(conditions[-1], action_conditions(_command(25), _command(26), bounds))
+    with LatentWindows(path.parent, manifest["episodes"][:1], 4, (8, 1, 1, 1),
+                       settings={**settings, "stage4_rollout_steps": 17}) as windows:
+        frames, actions = windows[len(windows) - 1]
+        assert len(windows) == 4 and frames.shape[0] == 25 and actions.shape[0] == 17
+        np.testing.assert_allclose(actions[-1], action_conditions(_command(25), _command(26), bounds))
     settings.update(manifest=prepared["manifest"], output=str(tmp_path / "stage1"), max_steps=1)
     first = train(settings, 1)
-    assert first["validation_windows"] == 20
+    assert first["validation_windows"] == 13 and len(first["validation"]["per_step"]) == 8
     second = {**settings, "output": str(tmp_path / "stage2"), "max_steps": 2}
     train(second, 2, init_from=first["checkpoint"])
     continued = train({**second, "max_steps": 4}, 2, resume="latest")
@@ -253,6 +405,13 @@ def test_prepare_cache_and_train_four_stages(tmp_path):
     third = train({**settings, "output": str(tmp_path / "stage3")}, 3, init_from=continued["checkpoint"])
     fourth = train({**settings, "output": str(tmp_path / "stage4")}, 4, init_from=third["checkpoint"])
     assert len(third["validation"]["per_step"]) == 8 and len(fourth["validation"]["per_step"]) == 16
+    long = {**settings, "output": str(tmp_path / "stage4-long"), "stage4_rollout_steps": 17}
+    longer = train(long, 4, init_from=third["checkpoint"])
+    assert len(longer["validation"]["per_step"]) == 17
+    with pytest.raises(ValueError, match="续训.*步数"):
+        train({**long, "stage4_rollout_steps": 16, "max_steps": 2}, 4, resume="latest")
+    with pytest.raises(ValueError, match="21 步窗口"):
+        train({**long, "stage4_rollout_steps": 21}, 4, init_from=third["checkpoint"])
     assert load_model(fourth["checkpoint"], "cpu").encoder_sha256 == manifest["encoder"]["sha256"]
     assert Path(fourth["checkpoint"]).with_name("metrics.jsonl").is_file()
 

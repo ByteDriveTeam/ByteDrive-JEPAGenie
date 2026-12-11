@@ -18,14 +18,15 @@ import h5py
 import numpy as np
 from scipy.spatial.transform import Rotation
 
-from config import project_path
-from config.checks.world3d_world_model import ACTION_CONDITION_DIM, HISTORY_FRAMES, ROLLOUT_STEPS
+from config import load_config, project_path
+from config.checks.world3d_world_model import ACTION_CONDITION_DIM, HISTORY_FRAMES, STAGE_COUNT, rollout_steps
 from data import ArrayArchiveReader
 
 from .point_clouds import RGB, XYZ
 
 
 CACHE_VERSION = 3
+V3_WINDOW_COUNTS_AT = (1, 1, 8, 16)
 CARTESIAN_ACTION = "robot/cartesian_action"
 
 
@@ -107,7 +108,7 @@ def _timeline(reader, entry):
     starts = np.flatnonzero(horizon > 0)
     if not len(starts):
         return None
-    horizon = np.minimum(horizon[starts], max(ROLLOUT_STEPS))
+    horizon = np.minimum(horizon[starts], V3_WINDOW_COUNTS_AT[-1])
     windows = np.column_stack((starts, horizon))
     conditions = np.zeros((len(indices), 2, ACTION_CONDITION_DIM), dtype=np.float32)
     conditions[pairs + 1] = action_conditions(commands[pairs], commands[pairs + 1], entry["bounds"])
@@ -117,17 +118,35 @@ def _timeline(reader, entry):
     return indices, conditions, windows, np.flatnonzero(coverage.cumsum()[:-1])
 
 
+def _window_lengths(rows, count, path):
+    if rows.ndim != 2 or rows.shape[1] != 2 or rows.dtype.kind not in "iu" or not len(rows):
+        raise ValueError(f"latent 缓存窗口索引无效: {path}")
+    starts = rows[:, 0].astype(np.int64)
+    if starts[0] < 0 or starts[-1] >= count or np.any(starts[1:] <= starts[:-1]):
+        raise ValueError(f"latent 缓存窗口起点无效: {path}")
+    # v3 保留每个有效起点，连续起点的数量给出裁剪前的完整预测长度。
+    positions = np.arange(len(starts))
+    breaks = np.append(np.diff(starts) != 1, True)
+    ends = np.minimum.accumulate(np.where(breaks, positions, len(starts))[::-1])[::-1]
+    lengths = ends - positions + 1
+    if (np.any(lengths > count - HISTORY_FRAMES - starts)
+            or not np.array_equal(rows[:, 1], np.minimum(lengths, V3_WINDOW_COUNTS_AT[-1]))):
+        raise ValueError(f"latent 缓存窗口长度无效: {path}")
+    return lengths
+
+
 def _shard_entry(file, root, identity, specification):
     with h5py.File(file, "r") as handle:
         if handle.attrs.get("identity") != identity:
             raise ValueError(f"latent 缓存身份不匹配: {file}")
-        windows = handle["windows"][:]
-    return {"file": file.relative_to(root).as_posix(), "identity": specification["group"],
-            "shard": identity, "windows": [int((windows[:, 1] >= n).sum()) for n in ROLLOUT_STEPS]}
+        lengths = _window_lengths(handle["windows"][:], len(handle["frame_index"]), file)
+    entry = {"file": file.relative_to(root).as_posix(), "identity": specification["group"],
+             "shard": identity, "windows": [int((lengths >= n).sum()) for n in V3_WINDOW_COUNTS_AT]}
+    return entry, lengths
 
 
 def cache_episode(root, entry, encoder, batch_size, encode):
-    """按回合原子发布只读缓存，返回可用于 manifest 的索引。"""
+    """按回合原子发布只读缓存，返回 manifest 条目、完整窗口长度及缓存命中状态。"""
     with ArrayArchiveReader(entry["path"]) as reader:
         specification = {"encoder": encoder, "group": entry["identity"],
                          "source": {key: entry[key] for key in ("path", "size", "mtime_ns", "bounds")},
@@ -137,10 +156,10 @@ def cache_episode(root, entry, encoder, batch_size, encode):
         directory = parent / identity
         file = directory / "latent.h5"
         if file.is_file():
-            return _shard_entry(file, root, identity, specification), True
+            return (*_shard_entry(file, root, identity, specification), True)
         timeline = _timeline(reader, entry)
         if timeline is None:
-            return None, False
+            return None, None, False
         indices, conditions, windows, rows = timeline
         parent.mkdir(parents=True, exist_ok=True)
         with TemporaryDirectory(prefix=".encoding-", dir=parent) as temporary:
@@ -172,8 +191,8 @@ def cache_episode(root, entry, encoder, batch_size, encode):
             except OSError:
                 if not file.is_file():
                     raise
-                return _shard_entry(file, root, identity, specification), True
-    return _shard_entry(file, root, identity, specification), False
+                return (*_shard_entry(file, root, identity, specification), True)
+    return (*_shard_entry(file, root, identity, specification), False)
 
 
 def publish_manifest(root, encoder, episodes):
@@ -205,16 +224,19 @@ def load_manifest(path):
 
 
 class LatentWindows(AbstractContextManager):
-    """按阶段读窗口，只保留一个打开的回合文件。"""
+    """按所需预测步数读取窗口，只保留一个打开的回合文件。"""
 
-    def __init__(self, root, episodes, stage, shape):
-        self.horizon = ROLLOUT_STEPS[stage - 1]
+    def __init__(self, root, episodes, stage, shape, *, settings=None):
+        if type(stage) is not int or not 1 <= stage <= STAGE_COUNT:
+            raise ValueError("需要阶段 1–4")
+        if settings is None:
+            settings = load_config()["world3d_world_model"]
+        horizon = rollout_steps(settings)[stage - 1]
+        self.horizon = horizon
         self.episodes = []
         self.archive = None
         self.current = None
         for episode in episodes:
-            if not episode["windows"][stage - 1]:
-                continue
             path = root / episode["file"]
             with h5py.File(path, "r") as handle:
                 rows = handle["windows"][:]
@@ -222,16 +244,14 @@ class LatentWindows(AbstractContextManager):
                 if (handle.attrs.get("identity") != episode["shard"]
                         or handle["latents"].shape != (count, *shape)
                         or handle["latents"].dtype != np.float32
-                        or handle["conditions"].shape != (count, 2, ACTION_CONDITION_DIM)
-                        or rows.ndim != 2 or rows.shape[1] != 2 or rows.dtype.kind not in "iu"
-                        or np.any(rows[:, 0] < 0) or np.any(rows[:, 1] < 1)
-                        or np.any(rows[:, 1] > max(ROLLOUT_STEPS))
-                        or np.any(rows[:, 0] + HISTORY_FRAMES + rows[:, 1] > count)):
-                    raise ValueError(f"latent 缓存形状或窗口索引无效: {path}")
-                starts = rows[rows[:, 1] >= self.horizon, 0]
-                if len(starts) != episode["windows"][stage - 1]:
+                        or handle["conditions"].shape != (count, 2, ACTION_CONDITION_DIM)):
+                    raise ValueError(f"latent 缓存形状无效: {path}")
+                lengths = _window_lengths(rows, count, path)
+                if [int((lengths >= n).sum()) for n in V3_WINDOW_COUNTS_AT] != episode["windows"]:
                     raise ValueError(f"latent 缓存窗口数与 manifest 不符: {path}")
-                self.episodes.append((path, starts))
+                starts = rows[lengths >= horizon, 0].astype(np.int64)
+                if len(starts):
+                    self.episodes.append((path, starts))
         self.ends = list(accumulate(len(starts) for _, starts in self.episodes))
 
     def __len__(self):
