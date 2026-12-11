@@ -2,11 +2,11 @@
 
 索引包含全部功能文件和交付文档；运行数据、缓存及虚拟环境不纳入索引。
 
-两个 README 共用 `Doc/media/` 的 [3DWS 宣传片](media/3dws-promo.mp4)、[封面](media/3dws-promo-cover.jpg)、[叠布多模态预览](media/3dws-cloth-multimodal.png)、[体素占用示例](media/3dws-cloth-voxel-occupancy.png)和 [Push T 多模态预览](media/push-t-multimodal.png)。
+中英文主题文档共用 `Doc/media/` 的 [3DWS 宣传片](media/3dws-promo.mp4)、[封面](media/3dws-promo-cover.jpg)、[叠布多模态预览](media/3dws-cloth-multimodal.png)、[体素占用示例](media/3dws-cloth-voxel-occupancy.png)和 [Push T 多模态预览](media/push-t-multimodal.png)。
 
 - `.gitignore` — 排除环境、缓存、模型权重和运行输出。
-- `README.md` — 提供英文的采集、模型训练、配置、重建及外部接入说明。
-- `README.zh-CN.md` — 提供采集、模型训练、配置、重建及外部接入的中文说明。
+- `README.md` — 提供英文文档索引与研究致谢。
+- `README.zh-CN.md` — 提供简体中文文档索引与研究致谢。
 - `pyproject.toml` — 声明项目打包、可选训练依赖、命令入口与测试发现配置。
 - `requirements.txt` — 声明运行依赖范围。
 - `requirements-dev.txt` — 声明开发测试依赖。
@@ -94,9 +94,9 @@
 - `tools/check_index.py` — 检查文件索引的完整性、失效项与重复项。
 - `Doc/开发规范.md` — 规定项目开发、数据契约、测试和交付要求。
 - `Doc/Index.md` — 完整登记全部功能文件与交付文档的职责。
-- `Doc/架构与数据契约.md` — 定义物理时刻、字段、坐标、力模型和公开接口。
-- `Doc/验收记录.md` — 记录实际验证证据、产物位置和已知限制。
-- `Doc/重建与导出性能.md` — 记录硬件路径、真实数据剖析、数据一致性与前后性能对比。
+- `Doc/架构与数据契约.md` — 索引系统架构、物理时刻、数据契约与公开接口。
+- `Doc/验收记录.md` — 按功能索引实际验证证据、产物位置和已知限制。
+- `Doc/重建与导出性能.md` — 索引采集、重建与导出的性能对照和复测方法。
 - `requirements-train.txt` — 声明 PyTorch 和 3DWS 线性分配所需的 SciPy 训练依赖。
 - `config/checks/__init__.py` — 导出模型与训练配置静态约束。
 - `config/checks/meanflow/__init__.py` — 标识 MeanFlow 专属配置校验包。
@@ -120,7 +120,7 @@
 - `tests/meanflow/test_learning_pipeline.py` — 验证投影守恒、统计隔离、窗口边界/尾块丢弃、裁剪监控、续训和采样。
 - `tests/meanflow/test_ddp_learning.py` — 使用FileStore检查CPU双进程DDP、JVP、空验证分片及跨冻结阶段累积/续训。
 - `tests/meanflow/test_training_phases.py` — 验证退火边界、CUDA模拟显存选批、有效批量、冻结参数及跨阶段精确续训。
-- `Doc/模型与训练.md` — 说明模型、损失、标准化、运行接口及验证边界。
+- `Doc/模型与训练.md` — 索引模型结构、损失、标准化、训练接口与验证边界。
 
 ## 3DWS 点云自编码器
 
@@ -150,3 +150,66 @@
 - `src/training/world3d/world_model/engine.py` — 管理离线编码、手动训练阶段、验证、阶段迁移和断点保存。
 - `src/training/world3d/world_model/rollout.py` — 实现教师强制、自回归、噪声日程、两步记忆反传及显存探测。
 - `tests/world3d/test_world_model.py` — 验证动作条件、并行记忆和因果性、两步截断、长窗口及 CPU 四阶段续训。
+
+## README 主题文档
+
+- `Doc/overview.md` — 英文指南，介绍两条项目管线并链接演示与项目许可。
+- `Doc/overview.zh-CN.md` — 简体中文指南，介绍两条项目管线并链接演示与项目许可。
+- `Doc/data/world3d.md` — 英文指南，说明双臂任务、相机和点云配置、策略配额与叠布预设。
+- `Doc/data/world3d.zh-CN.md` — 简体中文指南，说明双臂任务、相机和点云配置、策略配额与叠布预设。
+- `Doc/data/push-t.md` — 英文指南，说明独立 Push T 的采集、目标切换、场景随机化与模态设置。
+- `Doc/data/push-t.zh-CN.md` — 简体中文指南，说明独立 Push T 的采集、目标切换、场景随机化与模态设置。
+- `Doc/data/archives.md` — 英文指南，说明回合格式、写入模式、压缩精度与数值读取。
+- `Doc/data/archives.zh-CN.md` — 简体中文指南，说明回合格式、写入模式、压缩精度与数值读取。
+- `Doc/models/push-t-meanflow.md` — 英文指南，说明 MeanFlow 的数据要求、训练窗口、训练与验证入口。
+- `Doc/models/push-t-meanflow.zh-CN.md` — 简体中文指南，说明 MeanFlow 的数据要求、训练窗口、训练与验证入口。
+- `Doc/models/3dws-autoencoder.md` — 英文指南，说明 3DWS 自编码器的点云输入、latent 接口与训练入口。
+- `Doc/models/3dws-autoencoder.zh-CN.md` — 简体中文指南，说明 3DWS 自编码器的点云输入、latent 接口与训练入口。
+- `Doc/models/3dws-predictor.md` — 英文指南，说明 3DWS 预测器的逐帧数据要求、记忆接口与四阶段训练入口。
+- `Doc/models/3dws-predictor.zh-CN.md` — 简体中文指南，说明 3DWS 预测器的逐帧数据要求、记忆接口与四阶段训练入口。
+- `Doc/usage/setup.md` — 英文指南，说明项目环境、可选训练依赖与验证命令。
+- `Doc/usage/setup.zh-CN.md` — 简体中文指南，说明项目环境、可选训练依赖与验证命令。
+- `Doc/usage/reconstruction.md` — 英文指南，说明回合检查、模态补齐、派生缓存与复用。
+- `Doc/usage/reconstruction.zh-CN.md` — 简体中文指南，说明回合检查、模态补齐、派生缓存与复用。
+- `Doc/usage/export.md` — 英文指南，说明数值包、组合和独立视频及批量导出。
+- `Doc/usage/export.zh-CN.md` — 简体中文指南，说明数值包、组合和独立视频及批量导出。
+- `Doc/usage/rendering.md` — 英文指南，说明 Godot、OpenGL 与 Blender 的采集和离线重渲染配置。
+- `Doc/usage/rendering.zh-CN.md` — 简体中文指南，说明 Godot、OpenGL 与 Blender 的采集和离线重渲染配置。
+- `Doc/usage/python-integration.md` — 英文指南，说明外部场景、控制器和记录会话接口。
+- `Doc/usage/python-integration.zh-CN.md` — 简体中文指南，说明外部场景、控制器和记录会话接口。
+
+## 架构与数据契约技术文档
+
+- `Doc/architecture/pipeline.md` — 说明两条采集管线、配置职责、物理快照与时间语义。
+- `Doc/architecture/push-t-coverage.md` — 定义 Push T 的场景采样、目标事件、控制策略与时序记录。
+- `Doc/architecture/world3d-collection.md` — 定义双臂任务、工作区、策略组、终止状态、抓持与初态随机化。
+- `Doc/architecture/world3d-modalities.md` — 说明 3DWS 相机标定、点云采样和双臂及指端字段契约。
+- `Doc/architecture/world3d-latents.md` — 定义预测时序、动作差分、窗口索引和 v3 latent 缓存身份。
+- `Doc/architecture/episode-format.md` — 定义回合 HDF5 版本、字段布局、写入流程、并发与历史兼容。
+- `Doc/architecture/push-t-sensors.md` — 定义独立 Push T 的相机模态、标签、深度、力场与输出单位。
+- `Doc/architecture/python-api.md` — 列出项目公共 Python 接口、导出配置优先级和派生缓存契约。
+- `Doc/architecture/export-format.md` — 定义紧凑编码、基准、光流、视频与导出清单格式。
+
+## 模型参考技术文档
+
+- `Doc/models/meanflow-architecture.md` — 说明 MeanFlow v3 的骨干、局部编码、遮蔽、采样和训练损失。
+- `Doc/models/meanflow-training.md` — 说明训练窗口、离线标准化、精度退火、检查点与验证命令。
+- `Doc/models/3dws-autoencoder-reference.md` — 记录 v6 自编码器的点卷积、层级占用、Gaussian 解码及训练契约。
+- `Doc/models/3dws-predictor-reference.md` — 记录 v7 预测器的注意力、动作 FiLM、两级记忆及分阶段训练。
+
+## 性能报告技术文档
+
+- `Doc/performance/push-t.md` — 记录 Push T 采集、进程并行、冷重建及数值写入的历史对照。
+- `Doc/performance/replay.md` — 记录 Push T 冷重建、缓存命中、预览视频的历史计时与复测入口。
+- `Doc/performance/world3d.md` — 记录多视角 3DWS 采集、Blender/OpenGL 对照及跨管线剖析。
+
+## 验收记录技术文档
+
+- `Doc/validation/rendering.md` — 保存 Godot 后端、帧传输与 MuJoCo 跨版本重放的验收证据。
+- `Doc/validation/world3d-collection.md` — 保存双臂场景、点云、指腹力、故障恢复和探索轨迹验收记录。
+- `Doc/validation/meanflow.md` — 保存 MeanFlow 版本、窗口变更、精度退火和 CPU/DDP 训练验收记录。
+- `Doc/validation/push-t-pipeline.md` — 保存 Push T 场景、控制、物理记录、重建及归档的历史验收证据。
+- `Doc/validation/push-t-export.md` — 保存 Push T 光流、标签色表、批量目录导出和视频布局验收记录。
+- `Doc/validation/collection-performance.md` — 保存 Push T 和 3DWS 采集热点、候选对照与最终改动验收。
+- `Doc/validation/3dws-autoencoder.md` — 保存自编码器各版本的 CPU 回归和结构计算量对照。
+- `Doc/validation/3dws-predictor.md` — 保存预测器分阶段训练、融合门控和两级记忆的验收证据。
