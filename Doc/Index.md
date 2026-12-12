@@ -140,17 +140,17 @@
 
 ## 3DWS 动作条件预测器
 
-- `config/checks/world3d_world_model.py` — 定义阶段预测步数，校验反传跨度、流长度及模型训练配置。
+- `config/checks/world3d_world_model.py` — 定义阶段预测步数，校验预测器架构和流式训练配置。
 - `data/world3d/latent_windows.py` — 对齐双臂命令和点云帧，发布逐回合 v4 latent 缓存并读取连续段内的训练块。
 - `src/model/world3d/world_model/__init__.py` — 导出双臂动作条件预测器。
 - `src/model/world3d/world_model/checks/__init__.py` — 校验历史 latent 和双臂条件的输入形状。
-- `src/model/world3d/world_model/model.py` — 实现 Fourier 动作编码、时空注意力、单门两级记忆、FiLM、激活重算和末端 RMSNorm 预测头。
+- `src/model/world3d/world_model/model.py` — 实现全时空因果注意力、联合时空 RoPE、Fourier 动作编码、两级记忆和 RMSNorm 预测头。
 - `src/training/precision.py` — 共享 FP32 算术作用域及保持有效批量的显存选批逻辑。
 - `src/training/world3d/world_model/__init__.py` — 导出离线编码、训练和推理加载接口。
 - `src/training/world3d/world_model/engine.py` — 管理离线编码、四阶段训练、流式续训、常规及长程验证。
 - `src/training/world3d/world_model/rollout.py` — 实现教师强制、自回归、按体素 RMS 加噪、分段反传及显存探测。
 - `src/training/world3d/world_model/stream.py` — 将连续轨迹切块，调度活跃流、微批和跨更新的模型状态。
-- `tests/world3d/test_world_model.py` — 验证动作条件、记忆旁路、反传跨度、激活检查点、流式开环、v4 缓存及 CPU 四阶段续训。
+- `tests/world3d/test_world_model.py` — 验证时空掩码、RoPE 与内容头、记忆、激活检查点、v4 缓存和 CPU 四阶段续训。
 
 ## README 主题文档
 
@@ -196,7 +196,7 @@
 - `Doc/models/meanflow-architecture.md` — 说明 MeanFlow v3 的骨干、局部编码、遮蔽、采样和训练损失。
 - `Doc/models/meanflow-training.md` — 说明训练窗口、离线标准化、精度退火、检查点与验证命令。
 - `Doc/models/3dws-autoencoder-reference.md` — 记录 v9 自编码器的点特征聚合、latent RMSNorm、米制 Gaussian 邻域监督及训练契约。
-- `Doc/models/3dws-predictor-reference.md` — 记录 v11 预测器的 Fourier 动作编码、FiLM、两级记忆、RMSNorm 和短程流式训练。
+- `Doc/models/3dws-predictor-reference.md` — 记录预测器的全时空注意力、架构配置、两级记忆和流式训练契约。
 
 ## 性能报告技术文档
 
@@ -213,4 +213,4 @@
 - `Doc/validation/push-t-export.md` — 保存 Push T 光流、标签色表、批量目录导出和视频布局验收记录。
 - `Doc/validation/collection-performance.md` — 保存 Push T 和 3DWS 采集热点、候选对照与最终改动验收。
 - `Doc/validation/3dws-autoencoder.md` — 保存自编码器各版本的 CPU 回归和结构计算量对照。
-- `Doc/validation/3dws-predictor.md` — 保存预测器分阶段训练、融合门控和两级记忆的验收证据。
+- `Doc/validation/3dws-predictor.md` — 保存预测器注意力改动、两级记忆和分阶段训练的验收证据。

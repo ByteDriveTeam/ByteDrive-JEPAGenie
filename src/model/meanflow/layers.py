@@ -110,10 +110,11 @@ class Attention(nn.Module):
 class FeedForward(nn.Module):
     """逐位置的 SwiGLU 前馈层，可投影到指定输出通道。"""
 
-    def __init__(self, dim, output_dim=None):
+    def __init__(self, dim, output_dim=None, *, hidden_dim=None):
         super().__init__()
-        self.up = nn.Linear(dim, 4 * dim, bias=False)
-        self.down = nn.Linear(2 * dim, dim if output_dim is None else output_dim, bias=False)
+        hidden_dim = 2 * dim if hidden_dim is None else hidden_dim
+        self.up = nn.Linear(dim, 2 * hidden_dim, bias=False)
+        self.down = nn.Linear(hidden_dim, dim if output_dim is None else output_dim, bias=False)
 
     def forward(self, x):
         gate, value = self.up(x).chunk(2, -1)

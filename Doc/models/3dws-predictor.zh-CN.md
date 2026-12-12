@@ -6,13 +6,15 @@
 
 预测器读取连续八帧 latent，以及用相邻双臂命令构造的一组 `[B,2,7]` 动作条件，在冻结 Encoder 的网格上预测下一帧 latent。每臂输入六维归一化位姿差和当前积分区间的夹爪二值目标。准备数据要求连续等间隔的点云帧和同一源时间轴上的有效动作。深度点云应设 `world3d.point_cloud.depth_every: 1`，也可使用 `geometry`，两者都需保留 `robot/` 数组。
 
-v11 预测器使用 π、4π、16π 三档 Fourier 频带编码位姿差，并在偶数层使用两级时序记忆。两级各用单路 Sigmoid 门，记忆 FiLM 保持 256 维隐藏层。窗口首帧跳过低级调制，每条流的首窗跳过高级调制，两级状态均由首个实际输入初始化。预测头投影后做逐体素 RMSNorm，默认输出 64 通道。`forward_step` 返回预测和可传给下一步的记忆，新流起始时传入 `None`。已知历史的多个窗口可用 `forward_windows` 处理。
+v12 预测器每层执行一次全时空注意力，每帧可读取本帧和过去帧的全部体素。默认 7 个头使用时间与 XYZ 联合 RoPE，另 1 个头直接做内容匹配。可用 `--config` 覆盖 `world3d_world_model` 下的 `dim`、`heads`、`ffn_mult`、`film_hidden` 和 `no_rope_heads`。
+
+预测器使用 π、4π、16π 三档 Fourier 频带编码位姿差，并在偶数层使用两级时序记忆，两级状态均由首个实际输入初始化。窗口首帧跳过低级调制，每条流的首窗跳过高级调制。预测头投影后做逐体素 RMSNorm，默认输出 64 通道。`forward_step` 返回预测和可传给下一步的记忆，新流起始时传入 `None`。已知历史的多个窗口可用 `forward_windows` 处理。
 
 [帧时间与动作对齐](../architecture/world3d-latents.md#动作与观测时间轴)
 
 ## 缓存与四阶段训练
 
-v11 预测器从第 1 阶段开始训练，可直接使用已有 v4 latent manifest，也可用原始回合与 v9 自编码器检查点运行 `prepare-3dws-world-model` 生成。第 1、2 阶段用教师强制，第 2 阶段加入输入噪声。第 3、4 阶段在块间继承高级记忆和最近八帧预测，连续自回归。四阶段使用同一个 manifest，阶段间用 `--init-from` 继承上阶段权重，同阶段用 `--resume latest` 恢复训练及活跃流。
+v12 预测器从第 1 阶段开始训练，可直接使用匹配的 v4 latent manifest，也可用原始回合与 v9 自编码器检查点运行 `prepare-3dws-world-model` 生成。第 1、2 阶段用教师强制，第 2 阶段加入输入噪声。第 3、4 阶段在块间继承高级记忆和最近八帧预测，连续自回归。四阶段使用同一个 manifest 和相同的架构配置，阶段间用 `--init-from` 继承上阶段权重，同阶段用 `--resume latest` 恢复训练及活跃流。
 
 将缓存准备命令返回的 manifest 路径传给 `train-3dws-world-model --stage 1`。每次优化器更新为每条活跃流处理一个块，第 1–3 阶段每块 8 步，第 4 阶段默认每块 16 步。默认每条流连续四块，分别覆盖最多 32 或 64 个预测步。默认每 8 个预测步截断反传，并启用激活检查点。自回归阶段结束时报告留出数据第 100、200、300 步的误差和有效样本数。[`world3d_world_model`](../../config/default.yaml)
 
@@ -28,4 +30,4 @@ $manifest = (.\.venv\Scripts\python.exe -B -m src.cli prepare-3dws-world-model -
 .\.venv\Scripts\python.exe -B -m src.cli train-3dws-world-model --stage 4 --manifest $manifest --init-from output/training/3dws/stage3/last.pt --output output/training/3dws/stage4
 ```
 
-[训练细节与记忆接口](3dws-predictor-reference.md) · [训练自编码器](3dws-autoencoder.zh-CN.md) · [CPU 验收记录](../validation/3dws-predictor.md#v10-fourier-动作编码)
+[训练细节与记忆接口](3dws-predictor-reference.md) · [训练自编码器](3dws-autoencoder.zh-CN.md) · [CPU 验收记录](../validation/3dws-predictor.md#v12-全时空注意力)

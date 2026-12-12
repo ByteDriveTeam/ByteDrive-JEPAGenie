@@ -18,9 +18,6 @@ from src.model.world3d.encoder_decoder import normalize_latent
 from .checks import validate_inputs
 
 
-DIM = 256
-HEADS = 8
-HEAD_DIM = DIM // HEADS
 POSE_FOURIER_MULTIPLIERS = (1.0, 4.0, 16.0)
 CONDITION_FEATURE_DIM = 2 * ((ACTION_CONDITION_DIM - 1) * len(POSE_FOURIER_MULTIPLIERS) * 2 + 2)
 
@@ -34,7 +31,7 @@ def _rotate(values, cosine, sine):
     width = cosine.shape[-1] * 2
     real, imag = values[..., :width].unflatten(-1, (-1, 2)).unbind(-1)
     rotated = torch.stack((real * cosine - imag * sine, real * sine + imag * cosine), -1).flatten(-2)
-    return torch.cat((rotated, values[..., width:]), -1) if width < HEAD_DIM else rotated
+    return torch.cat((rotated, values[..., width:]), -1) if width < values.shape[-1] else rotated
 
 
 def _fourier(values, bands):
@@ -65,15 +62,15 @@ def _memory_scan(logits, values, initial=None):
 class MemoryFiLM(nn.Module):
     """分别归一化两路条件，生成原始目标的缩放和平移。"""
 
-    def __init__(self):
+    def __init__(self, dim):
         super().__init__()
-        self.source_norm = nn.LayerNorm(DIM)
-        self.target_norm = nn.LayerNorm(DIM)
-        self.source_projection = nn.Linear(DIM, DIM, bias=False)
-        self.target_projection = nn.Linear(DIM, DIM)
-        self.output = nn.Linear(DIM, 2 * DIM)
+        self.source_norm = nn.LayerNorm(dim)
+        self.target_norm = nn.LayerNorm(dim)
+        self.source_projection = nn.Linear(dim, dim, bias=False)
+        self.target_projection = nn.Linear(dim, dim)
+        self.output = nn.Linear(dim, 2 * dim)
         # 两个投影分别对应拼接线性层的两半权重，沿用原来的初始化尺度。
-        bound = (2 * DIM) ** -0.5
+        bound = (2 * dim) ** -0.5
         for parameter in (self.source_projection.weight, self.target_projection.weight, self.target_projection.bias):
             nn.init.uniform_(parameter, -bound, bound)
         nn.init.normal_(self.output.weight, std=0.001)
@@ -91,14 +88,14 @@ class MemoryFiLM(nn.Module):
 class TemporalMemory(nn.Module):
     """扫描窗口内的历史，再跨预测步扫描各窗口的末态。"""
 
-    def __init__(self):
+    def __init__(self, dim):
         super().__init__()
-        self.low_gate_norm = nn.LayerNorm(DIM)
-        self.low_gate = nn.Linear(DIM, DIM)
-        self.high_gate_norm = nn.LayerNorm(DIM)
-        self.high_gate = nn.Linear(DIM, DIM)
-        self.high_film = MemoryFiLM()
-        self.token_film = MemoryFiLM()
+        self.low_gate_norm = nn.LayerNorm(dim)
+        self.low_gate = nn.Linear(dim, dim)
+        self.high_gate_norm = nn.LayerNorm(dim)
+        self.high_gate = nn.Linear(dim, dim)
+        self.high_film = MemoryFiLM(dim)
+        self.token_film = MemoryFiLM(dim)
 
     def forward(self, tokens, batch_steps, initial):
         history = tokens[:, :-1]
@@ -118,39 +115,45 @@ class TemporalMemory(nn.Module):
         return torch.cat((tokens[:, :1], read), dim=1), high[:, -1]
 
 
-class AxisAttention(nn.Module):
-    """沿倒数第二轴执行注意力，所有前导轴作为独立序列。"""
+class SpaceTimeAttention(nn.Module):
+    """让每帧读取本帧与过去各帧的全部体素。"""
 
-    def __init__(self):
+    def __init__(self, dim, heads, no_rope_heads):
         super().__init__()
-        self.qkv = nn.Linear(DIM, 3 * DIM, bias=False)
-        self.output = nn.Linear(DIM, DIM, bias=False)
+        self.heads = heads
+        self.head_dim = dim // heads
+        self.rope_heads = heads - no_rope_heads
+        self.qkv = nn.Linear(dim, 3 * dim, bias=False)
+        self.output = nn.Linear(dim, dim, bias=False)
 
-    def forward(self, x, rotary, *, causal):
-        groups = x.shape[:-2]
-        length = x.shape[-2]
-        q, k, v = self.qkv(x).reshape(-1, length, 3, HEADS, HEAD_DIM).unbind(2)
+    def forward(self, x, rotary, mask):
+        tokens = x.flatten(1, 2)
+        q, k, v = self.qkv(tokens).unflatten(-1, (3, self.heads, self.head_dim)).unbind(2)
+        q, k, v = q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)
         cosine, sine = (value.to(q.dtype) for value in rotary)
-        q = _rotate(q.transpose(1, 2), cosine, sine)
-        k = _rotate(k.transpose(1, 2), cosine, sine)
-        result = F.scaled_dot_product_attention(q, k, v.transpose(1, 2), is_causal=causal)
-        return self.output(result.transpose(1, 2).reshape(*groups, length, DIM))
+        query = _rotate(q[:, :self.rope_heads], cosine, sine)
+        key = _rotate(k[:, :self.rope_heads], cosine, sine)
+        if self.rope_heads < self.heads:
+            query = torch.cat((query, q[:, self.rope_heads:]), dim=1)
+            key = torch.cat((key, k[:, self.rope_heads:]), dim=1)
+        result = F.scaled_dot_product_attention(query, key, v, attn_mask=mask)
+        return self.output(result.transpose(1, 2).reshape_as(x))
 
 
 class Block(nn.Module):
-    """逐通道融合两路注意力，偶数层在 FFN 前调制记忆。"""
+    """执行全时空注意力，偶数层在 FFN 前调制记忆。"""
 
-    def __init__(self, inject_action):
+    def __init__(self, settings, ffn_hidden, inject_action):
         super().__init__()
-        self.attention_norm = nn.LayerNorm(DIM)
-        self.temporal, self.spatial = AxisAttention(), AxisAttention()
-        self.gate = nn.Linear(DIM, DIM)
-        nn.init.zeros_(self.gate.weight)
-        nn.init.zeros_(self.gate.bias)
-        self.ffn_norm = nn.LayerNorm(DIM)
-        self.ffn = FeedForward(DIM)
-        self.memory = None if inject_action else TemporalMemory()
-        self.film = (nn.Sequential(nn.Linear(CONDITION_FEATURE_DIM, 64), nn.SiLU(), nn.Linear(64, 2 * DIM))
+        dim = settings["dim"]
+        film_hidden = settings["film_hidden"]
+        self.attention_norm = nn.LayerNorm(dim)
+        self.attention = SpaceTimeAttention(dim, settings["heads"], settings["no_rope_heads"])
+        self.ffn_norm = nn.LayerNorm(dim)
+        self.ffn = FeedForward(dim, hidden_dim=ffn_hidden)
+        self.memory = None if inject_action else TemporalMemory(dim)
+        self.film = (nn.Sequential(nn.Linear(CONDITION_FEATURE_DIM, film_hidden), nn.SiLU(),
+                                   nn.Linear(film_hidden, 2 * dim))
                      if inject_action else None)
         if self.film is not None:
             nn.init.zeros_(self.film[-1].weight)
@@ -162,15 +165,12 @@ class Block(nn.Module):
         scale, shift = self.film(condition)[:, None, None, :].chunk(2, -1)
         return (1 + scale) * x + shift
 
-    def forward(self, x, condition, space_rotary, time_rotary, batch_steps, memory):
+    def forward(self, x, condition, rotary, mask, batch_steps, memory):
         features = self.modulate(self.attention_norm(x), condition)
-        temporal = self.temporal(features.transpose(1, 2), time_rotary, causal=True).transpose(1, 2)
-        spatial = self.spatial(features, space_rotary, causal=False)
-        weight = self.gate(x).sigmoid()
-        mixed = x + temporal * weight + spatial * (1 - weight)
+        x = x + self.attention(features, rotary, mask)
         if self.memory is not None:
-            mixed, memory = self.memory(mixed, batch_steps, memory)
-        return mixed + self.ffn(self.ffn_norm(mixed)), memory
+            x, memory = self.memory(x, batch_steps, memory)
+        return x + self.ffn(self.ffn_norm(x)), memory
 
 
 class WorldModel(nn.Module):
@@ -181,20 +181,27 @@ class WorldModel(nn.Module):
         self.latent_channels = latent_channels
         self.grid_size = tuple(grid_size)
         self.activation_checkpointing = activation_checkpointing
-        self.input = nn.Linear(latent_channels, DIM)
-        self.blocks = nn.ModuleList(Block(index % 2 == 0) for index in range(settings["layers"]))
-        self.norm = nn.LayerNorm(DIM)
-        self.head = FeedForward(DIM, latent_channels)
-        xyz = torch.cartesian_prod(*(torch.arange(side) for side in self.grid_size))
-        self.query = nn.Parameter(torch.empty(len(xyz), DIM))
+        self.dim = settings["dim"]
+        ffn_hidden = int(self.dim * settings["ffn_mult"])
+        self.input = nn.Linear(latent_channels, self.dim)
+        self.blocks = nn.ModuleList(Block(settings, ffn_hidden, index % 2 == 0)
+                                    for index in range(settings["layers"]))
+        self.norm = nn.LayerNorm(self.dim)
+        self.head = FeedForward(self.dim, latent_channels, hidden_dim=ffn_hidden)
+        time = torch.arange(HISTORY_FRAMES + 1)
+        coordinates = torch.cartesian_prod(time, *(torch.arange(side) for side in self.grid_size))
+        voxel_count = len(coordinates) // len(time)
+        self.query = nn.Parameter(torch.empty(voxel_count, self.dim))
         nn.init.normal_(self.query, std=0.02)
         bands = torch.pi * torch.tensor(POSE_FOURIER_MULTIPLIERS, dtype=torch.float32)
         self.register_buffer("bands", bands, persistent=False)
-        for axis, coordinates, pairs in (("space", xyz, HEAD_DIM // 6),
-                                         ("time", torch.arange(HISTORY_FRAMES + 1)[:, None], HEAD_DIM // 2)):
-            phase = _phase(coordinates, pairs, settings["rope_base"])
-            self.register_buffer(f"{axis}_cos", phase.cos(), persistent=False)
-            self.register_buffer(f"{axis}_sin", phase.sin(), persistent=False)
+        pairs_per_axis = (self.dim // settings["heads"]) // 8
+        phase = _phase(coordinates, pairs_per_axis, settings["rope_base"])
+        self.register_buffer("rotary_cos", phase.cos(), persistent=False)
+        self.register_buffer("rotary_sin", phase.sin(), persistent=False)
+        frames = coordinates[:, 0]
+        # 帧内双向可见，历史与两级记忆只依赖当前及过去的帧。
+        self.register_buffer("attention_mask", frames[:, None] >= frames[None, :], persistent=False)
 
     def _features(self, history, actions, batch_steps, memory):
         historical = self.input(history.flatten(3).transpose(2, 3))
@@ -206,10 +213,10 @@ class WorldModel(nn.Module):
         condition = torch.cat((offset, gripper_one_hot), dim=-1).flatten(-2)
         states, next_states = iter(memory), []
         recompute = self.activation_checkpointing and self.training and torch.is_grad_enabled()
-        space_rotary, time_rotary = (self.space_cos, self.space_sin), (self.time_cos, self.time_sin)
+        rotary = self.rotary_cos, self.rotary_sin
         for block in self.blocks:
             state = next(states) if block.memory is not None else None
-            args = (x, condition, space_rotary, time_rotary, batch_steps, state)
+            args = (x, condition, rotary, self.attention_mask, batch_steps, state)
             if recompute:
                 x, state = checkpoint(block, *args, use_reentrant=False)
             else:
@@ -220,7 +227,7 @@ class WorldModel(nn.Module):
 
     def _predict(self, history, actions, batch_steps, memory):
         layers = len(self.blocks) // 2
-        state_shape = (batch_steps[0], self.query.shape[0], DIM)
+        state_shape = (batch_steps[0], self.query.shape[0], self.dim)
         if memory is None:
             memory = (None,) * layers
         elif (not isinstance(memory, tuple) or len(memory) != layers

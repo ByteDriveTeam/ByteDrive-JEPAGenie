@@ -27,9 +27,9 @@ from .rollout import calibrate_batch, epoch_precision, noisy_history
 from .stream import StreamSchedule, stream_group
 
 
-VERSION = 11
+VERSION = 12
 KIND = "world3d_world_model"
-MODEL_SETTINGS = ("layers", "rope_base")
+MODEL_SETTINGS = ("layers", "rope_base", "dim", "heads", "ffn_mult", "film_hidden", "no_rope_heads")
 LONG_VALIDATION_STEPS = (100, 200, 300)
 LONG_VALIDATION_EPISODES = 8
 

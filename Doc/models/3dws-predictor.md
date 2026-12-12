@@ -6,13 +6,15 @@
 
 The predictor reads eight consecutive latent frames and one `[B,2,7]` action condition built from adjacent bimanual commands. Each arm contributes six normalized pose increments and the binary gripper target for the current integration interval. It predicts the next latent on the frozen encoder's grid. Preparing training data requires continuous, evenly spaced point-cloud frames and valid actions on the same source timeline. Set `world3d.point_cloud.depth_every: 1` with depth-derived clouds, or use `geometry` and retain `robot/` arrays.
 
-The v11 predictor encodes pose increments at Fourier frequencies π, 4π, and 16π. In even-numbered layers, each memory level uses a single sigmoid gate, and each memory FiLM keeps a 256-channel hidden layer. The first history frame bypasses low-level modulation, and the first window of a stream bypasses high-level modulation. Both states are initialized from their first input. The prediction head applies per-voxel RMSNorm to the projected latent, with 64 channels by default. `forward_step` returns the prediction and memory for the next step. Pass `None` at the start of a stream. `forward_windows` processes multiple known-history windows.
+The v12 predictor uses one joint space-time attention per layer. Every frame reads all voxels in its own and earlier frames. By default, seven heads apply joint time and XYZ RoPE, and one head matches content directly. Override `dim`, `heads`, `ffn_mult`, `film_hidden`, and `no_rope_heads` under `world3d_world_model` through `--config`.
+
+The predictor encodes pose increments at Fourier frequencies π, 4π, and 16π. Even-numbered layers use two levels of temporal memory initialized from their first inputs. The first history frame bypasses low-level modulation, and the first window of a stream bypasses high-level modulation. The prediction head applies per-voxel RMSNorm to the projected latent, with 64 channels by default. `forward_step` returns the prediction and memory for the next step. Pass `None` at the start of a stream. `forward_windows` processes multiple known-history windows.
 
 [Frame timing and action alignment (Chinese)](../architecture/world3d-latents.md#动作与观测时间轴)
 
 ## Cache and four-stage training
 
-Train the v11 predictor from stage 1 with an existing v4 latent manifest, or generate one with `prepare-3dws-world-model`, the raw archive directory, and a v9 autoencoder checkpoint. Stages 1 and 2 use teacher forcing, with input noise added in stage 2. Stages 3 and 4 carry both memory and their latest eight predictions between blocks. Use the same manifest across stages, `--init-from` for the previous stage, and `--resume latest` within a stage to restore active streams.
+Train the v12 predictor from stage 1 with a matching v4 latent manifest, or generate one with `prepare-3dws-world-model`, the raw archive directory, and a v9 autoencoder checkpoint. Stages 1 and 2 use teacher forcing, with input noise added in stage 2. Stages 3 and 4 carry both memory and their latest eight predictions between blocks. Use the same manifest and architecture settings across stages, `--init-from` for the previous stage, and `--resume latest` within a stage to restore active streams.
 
 Run `train-3dws-world-model --stage 1` with the manifest path returned by preparation. Each optimizer update processes one block per active stream, with 8 steps in stages 1–3 and 16 by default in stage 4. The default four-block stream covers up to 32 or 64 prediction steps, respectively. Backpropagation truncates every 8 prediction steps by default, with activation checkpointing enabled. Completed autoregressive stages report held-out errors and sample counts at steps 100, 200, and 300. [`world3d_world_model`](../../config/default.yaml)
 
@@ -28,4 +30,4 @@ $manifest = (.\.venv\Scripts\python.exe -B -m src.cli prepare-3dws-world-model -
 .\.venv\Scripts\python.exe -B -m src.cli train-3dws-world-model --stage 4 --manifest $manifest --init-from output/training/3dws/stage3/last.pt --output output/training/3dws/stage4
 ```
 
-[Training details and memory interface (Chinese)](3dws-predictor-reference.md) · [Train the autoencoder](3dws-autoencoder.md) · [CPU validation record (Chinese)](../validation/3dws-predictor.md#v10-fourier-动作编码)
+[Training details and memory interface (Chinese)](3dws-predictor-reference.md) · [Train the autoencoder](3dws-autoencoder.md) · [CPU validation record (Chinese)](../validation/3dws-predictor.md#v12-全时空注意力)

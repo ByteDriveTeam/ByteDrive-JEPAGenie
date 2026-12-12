@@ -21,11 +21,19 @@ def rollout_steps(settings):
 def validate_world_model(settings):
     prefix = "world3d_world_model"
     rollout_steps(settings)
-    for key in ("layers", "encoding_batch_size", "batch_size", "accumulation_steps",
-                "epochs", "checkpoint_every", "max_steps", "seed", "tbptt_steps", "stream_chunks"):
-        minimum = 0 if key in ("max_steps", "seed") else 1
+    for key in ("dim", "heads", "film_hidden", "no_rope_heads", "layers", "encoding_batch_size", "batch_size",
+                "accumulation_steps", "epochs", "checkpoint_every", "max_steps", "seed", "tbptt_steps", "stream_chunks"):
+        minimum = 0 if key in ("no_rope_heads", "max_steps", "seed") else 1
         if type(settings[key]) is not int or settings[key] < minimum:
             raise ValueError(f"{prefix}.{key}: 必须为不小于 {minimum} 的整数")
+    if settings["dim"] % settings["heads"] or settings["dim"] // settings["heads"] < 8:
+        raise ValueError(f"{prefix}.dim: 必须能被 heads 整除，且每头至少 8 维")
+    if settings["no_rope_heads"] >= settings["heads"]:
+        raise ValueError(f"{prefix}.no_rope_heads: 必须小于 heads")
+    multiplier = settings["ffn_mult"]
+    if (type(multiplier) not in (int, float) or not math.isfinite(multiplier)
+            or not math.isfinite(settings["dim"] * multiplier) or settings["dim"] * multiplier < 1):
+        raise ValueError(f"{prefix}.ffn_mult: 必须为有限正数，且 dim * ffn_mult 至少为 1")
     if type(settings["activation_checkpointing"]) is not bool:
         raise ValueError(f"{prefix}.activation_checkpointing: 必须为布尔值")
     for key in ("rope_base", "learning_rate", "weight_decay", "clip_grad",
