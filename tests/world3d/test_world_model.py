@@ -45,7 +45,7 @@ def test_initial_fusion_shared_action_film_and_decoder_contract():
     assert [i + 1 for i, block in enumerate(model.blocks) if block.film is not None] == [1, 3, 5, 7, 9, 11]
     assert [i + 1 for i, block in enumerate(model.blocks) if block.memory is not None] == [2, 4, 6, 8, 10, 12]
     added = sum(p.numel() for block in model.blocks if block.memory is not None for p in block.memory.parameters())
-    assert added == 4_733_952
+    assert added == 4_752_384
     features = torch.randn(1, 9, 8, 256)
     for block in model.blocks:
         torch.testing.assert_close(block.gate(features).sigmoid(), torch.full_like(features, 0.5), rtol=0, atol=0)
@@ -98,6 +98,33 @@ def test_cpu_bf16_autocast_returns_unit_fp32_latents():
     output[:, 0].mean().backward()
     assert model.blocks[0].film[-1].weight.grad.isfinite().all()
     assert model.blocks[1].memory.high_gate.weight.grad.isfinite().all()
+    norms = [module for module in model.blocks[1].memory.modules() if isinstance(module, torch.nn.LayerNorm)]
+    assert len(norms) == 6
+    assert all(norm.normalized_shape == (DIM,) for norm in norms)
+    parameters = [param for norm in norms for param in norm.parameters()]
+    assert len({param.data_ptr() for param in parameters}) == 12
+    assert all(param.grad is not None and param.grad.isfinite().all() for param in parameters)
+
+
+def test_memory_film_normalizes_inputs_separately_and_preserves_modulation():
+    settings = {**load_config()["world3d_world_model"], "layers": 2}
+    memory = WorldModel(settings, 8, (1, 1, 1)).blocks[1].memory
+    source = torch.linspace(-20, 0, DIM)
+    target = torch.linspace(40, 50, DIM)
+    for film in (memory.high_film, memory.token_film):
+        features = []
+        with torch.no_grad(), film.layers.register_forward_pre_hook(
+            lambda _module, inputs: features.append(inputs[0])
+        ):
+            film.source_norm.bias.fill_(2)
+            film.target_norm.bias.fill_(-3)
+            film.layers[-1].weight.zero_()
+            film.layers[-1].bias.zero_()
+            torch.testing.assert_close(film(source, target), target, atol=0, rtol=0)
+            film.layers[-1].bias[:DIM].fill_(0.25)
+            film.layers[-1].bias[DIM:].fill_(-0.5)
+            torch.testing.assert_close(film(source, target), 1.25 * target - 0.5, atol=0, rtol=0)
+        torch.testing.assert_close(features[0].reshape(2, DIM).mean(1), torch.tensor([2., -3.]))
 
 
 def test_parallel_scan_matches_sequential_states_and_gradients():
@@ -171,11 +198,11 @@ def test_parallel_teacher_windows_match_sequential_predictions_and_gradients():
         torch.testing.assert_close(computed, expected)
 
 
-@pytest.mark.parametrize("version", [1, 2, 3, 4, 5, 6])
+@pytest.mark.parametrize("version", [1, 2, 3, 4, 5, 6, 7])
 def test_load_rejects_prior_predictor_checkpoint(tmp_path, version):
     checkpoint = tmp_path / f"world-model-v{version}.pt"
     torch.save({"kind": "world3d_world_model", "version": version}, checkpoint)
-    with pytest.raises(ValueError, match="当前版本为 v7"):
+    with pytest.raises(ValueError, match="当前版本为 v8"):
         load_model(checkpoint, "cpu")
 
 
@@ -366,7 +393,7 @@ def test_prepare_cache_and_train_four_stages(tmp_path):
     autoencoder = {**config["world3d_encoder_decoder"], "grid_size": [8, 8, 8], "latent_channels": 8}
     checkpoint = tmp_path / "encoder.pt"
     encoder = PointCloudAutoencoder(autoencoder)
-    torch.save({"kind": "world3d_encoder_decoder", "version": 6, "settings": autoencoder,
+    torch.save({"kind": "world3d_encoder_decoder", "version": 7, "settings": autoencoder,
                 "model": encoder.state_dict()}, checkpoint)
     settings = {**config["world3d_world_model"], "device": "cpu", "layers": 2, "epochs": 1,
                 "batch_size": 2, "accumulation_steps": 1, "data": str(data),
@@ -418,7 +445,7 @@ def test_prepare_cache_and_train_four_stages(tmp_path):
     checkpoint = tmp_path / "different-encoder.pt"
     with torch.no_grad():
         encoder.latent.bias.add_(.1)
-    torch.save({"kind": "world3d_encoder_decoder", "version": 6, "settings": autoencoder,
+    torch.save({"kind": "world3d_encoder_decoder", "version": 7, "settings": autoencoder,
                 "model": encoder.state_dict()}, checkpoint)
     different = prepare({**settings, "encoder_checkpoint": str(checkpoint)})
     assert different["manifest"] != prepared["manifest"] and different["reused"] == 0

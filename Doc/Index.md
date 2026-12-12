@@ -132,11 +132,11 @@
 - `src/model/world3d/encoder_decoder/checks/__init__.py` — 校验点云输入与紧凑 latent 的模型接口。
 - `src/model/world3d/encoder_decoder/sparse.py` — 实现体素内点卷积、稀疏深度卷积和稀疏降采样。
 - `src/model/world3d/encoder_decoder/model.py` — 实现非空 GAP 条件填充、稠密 latent 和带局部纹理的全网格 Gaussian 解码。
-- `src/model/world3d/encoder_decoder/losses.py` — 计算四级占用、双向线性分配、纹理颜色、覆盖和增强一致性监督。
+- `src/model/world3d/encoder_decoder/losses.py` — 计算四级占用、Gaussian 邻域重建与背景监督、增强一致性。
 - `src/training/world3d/__init__.py` — 标识 3DWS 训练组件包。
 - `src/training/world3d/encoder_decoder/__init__.py` — 导出点云自编码器训练、设备选择和检查点加载接口。
 - `src/training/world3d/encoder_decoder/engine.py` — 管理训练、验证、五份 epoch 检查点轮换和断点恢复。
-- `tests/world3d/test_encoder_decoder.py` — 验证稀疏数值、坐标与纹理契约、完整监督和确定性 CPU 续训。
+- `tests/world3d/test_encoder_decoder.py` — 验证稀疏数值、Gaussian 邻域监督与占用标签、确定性 CPU 续训。
 
 ## 3DWS 动作条件预测器
 
@@ -144,12 +144,12 @@
 - `data/world3d/latent_windows.py` — 对齐双臂命令和点云帧，发布逐回合 latent 缓存并恢复连续有效窗口长度。
 - `src/model/world3d/world_model/__init__.py` — 导出双臂动作条件预测器。
 - `src/model/world3d/world_model/checks/__init__.py` — 校验历史 latent 和双臂条件的输入形状。
-- `src/model/world3d/world_model/model.py` — 实现动作 FiLM、时空注意力、偶数层两级记忆和单位范数预测头。
+- `src/model/world3d/world_model/model.py` — 实现动作 FiLM、时空注意力、带输入归一化的两级记忆和单位范数预测头。
 - `src/training/precision.py` — 共享 FP32 算术作用域及保持有效批量的显存选批逻辑。
 - `src/training/world3d/world_model/__init__.py` — 导出离线编码、训练和推理加载接口。
 - `src/training/world3d/world_model/engine.py` — 管理离线编码、手动训练阶段、验证、阶段迁移和断点保存。
 - `src/training/world3d/world_model/rollout.py` — 实现教师强制、自回归、噪声日程、两步记忆反传及显存探测。
-- `tests/world3d/test_world_model.py` — 验证动作条件、并行记忆和因果性、两步截断、长窗口及 CPU 四阶段续训。
+- `tests/world3d/test_world_model.py` — 验证动作条件、记忆归一化与并行扫描、两步截断、长窗口及 CPU 四阶段续训。
 
 ## README 主题文档
 
@@ -194,8 +194,8 @@
 
 - `Doc/models/meanflow-architecture.md` — 说明 MeanFlow v3 的骨干、局部编码、遮蔽、采样和训练损失。
 - `Doc/models/meanflow-training.md` — 说明训练窗口、离线标准化、精度退火、检查点与验证命令。
-- `Doc/models/3dws-autoencoder-reference.md` — 记录 v6 自编码器的点卷积、层级占用、Gaussian 解码及训练契约。
-- `Doc/models/3dws-predictor-reference.md` — 记录 v7 预测器的注意力、动作 FiLM、两级记忆及分阶段训练。
+- `Doc/models/3dws-autoencoder-reference.md` — 记录 v7 自编码器的点卷积、层级占用、Gaussian 邻域监督及训练契约。
+- `Doc/models/3dws-predictor-reference.md` — 记录 v8 预测器的注意力、动作 FiLM、两级记忆归一化及分阶段训练。
 
 ## 性能报告技术文档
 

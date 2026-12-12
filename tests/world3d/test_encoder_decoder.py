@@ -1,5 +1,6 @@
 """验证 3DWS 模型空间契约、纹理、数组训练和断点恢复。"""
 
+from dataclasses import replace
 import json
 from pathlib import Path
 
@@ -169,10 +170,44 @@ def test_assignment_texture_and_empty_supervision():
     outputs = model.decode(torch.zeros(1, 32, 1, 1, 1))
     terms, _ = reconstruction_terms(outputs, [target], cfg)
     assert terms["background"] > 0 and terms["occupancy"] > 0
-    assert terms["coordinates"] == terms["color"] == 0
-    xyz = torch.tensor([[-.9, -.9, .9], [-.9, -.6, -.9]])
-    isolated = PointTargets(xyz, torch.zeros((2, 3), dtype=torch.uint8), model.sizes)
-    assert (isolated.neighbors >= 0).sum(1).tolist() == [1, 1]
+    assert all(terms[name] == 0 for name in ("coordinates", "color", "uniformity", "continuity"))
+    assert target.background.all()
+
+
+def test_neighboring_empty_anchors_receive_only_reconstruction_supervision():
+    pytest.importorskip("scipy")
+    cfg = settings()
+    model = PointCloudAutoencoder(cfg)
+    xyz = torch.full((1, 3), -.875)
+    target = PointTargets(xyz, torch.zeros(1, 3, dtype=torch.uint8), model.sizes)
+    corner, adjacent, distant = (0, 0, 0, 0), (0, 1, 1, 1), (0, 2, 2, 2)
+    assert target.occupied[-1].sum() == 1
+    assert target.occupied[-1][corner[1:]]
+    assert not target.occupied[-1][adjacent[1:]]
+    assert target.gaussian_keys.tolist() == [0, 1, 8, 9, 64, 65, 72, 73]
+    assert target.gaussian_neighbors[target.gaussian_neighbors >= 0].tolist() == list(range(8))
+    assert target.background.sum() == 8**3 - 8
+
+    with torch.no_grad():
+        outputs = model.decode(torch.zeros(1, 32, 1, 1, 1))
+        center = outputs.gaussians.center.clone()
+        center[adjacent] = xyz + .03
+    fields = replace(outputs.gaussians,
+                     center=center.requires_grad_(),
+                     opacity=torch.full_like(outputs.gaussians.opacity, .02, requires_grad=True),
+                     texture=torch.full_like(outputs.gaussians.texture, .4, requires_grad=True))
+    occupancy = tuple(torch.zeros_like(logits, requires_grad=True) for logits in outputs.occupancy)
+    terms, _ = reconstruction_terms(replace(outputs, gaussians=fields, occupancy=occupancy), [target], cfg)
+
+    (occupancy_grad,) = torch.autograd.grad(terms["occupancy"], occupancy[-1])
+    assert occupancy_grad[corner] < 0 < occupancy_grad[adjacent]
+    (center_grad,) = torch.autograd.grad(terms["coordinates"], fields.center)
+    assert center_grad[adjacent].abs().sum() > 0 and center_grad[distant].count_nonzero() == 0
+    (texture_grad,) = torch.autograd.grad(terms["color"], fields.texture)
+    assert texture_grad[adjacent].abs().sum() > 0 and texture_grad[distant].count_nonzero() == 0
+    opacity_grad, texture_grad = torch.autograd.grad(terms["background"], (fields.opacity, fields.texture))
+    assert opacity_grad[adjacent].count_nonzero() == texture_grad[adjacent].count_nonzero() == 0
+    assert (opacity_grad[distant] > 0).all() and (texture_grad[distant] < 0).all()
 
 
 @torch.no_grad()
@@ -184,9 +219,14 @@ def test_gaussian_centers_can_match_across_neighboring_voxels():
     model.splat_head.bias.view(2, 23)[:, :3].copy_(torch.stack((offset, -offset)))
     gaussian = model.decode(torch.zeros(1, 32, 1, 1, 1)).gaussians
     xyz = torch.tensor([[-.125, -.125, -.125], [.125, .125, .125]])
-    centers = torch.stack((gaussian.center[0, 3, 3, 3, 0], gaussian.center[0, 4, 4, 4, 1]))[:, None]
-    torch.testing.assert_close(centers[:, 0], xyz.flip(0), atol=1e-6, rtol=0)
     target = PointTargets(xyz, torch.zeros((2, 3), dtype=torch.uint8), model.sizes)
+    nearest_point = (torch.from_numpy(target.cpu_point_neighbors) == 0).any(dim=1).logical_not().long()
+    centers = xyz[nearest_point, None]
+    anchors = flat_index(torch.tensor([[3, 3, 3], [4, 4, 4]]), model.sizes[0])
+    anchor_ids = torch.searchsorted(target.gaussian_keys, anchors)
+    swapped = torch.stack((gaussian.center[0, 3, 3, 3, 0], gaussian.center[0, 4, 4, 4, 1]))
+    torch.testing.assert_close(swapped, xyz.flip(0), atol=1e-6, rtol=0)
+    centers[anchor_ids, 0] = swapped
     torch.testing.assert_close(coordinate_loss(centers, target), torch.zeros(()))
     assert (gaussian.center.abs() <= 1).all()
     near_edge = torch.full((3,), 1 - (1 - 2 / 3) / 8)
@@ -236,7 +276,7 @@ def test_epoch_rotation_mid_epoch_resume_and_reload(tmp_path):
     uninterrupted = train({**cfg, "max_steps": 0, "output": str(tmp_path / "baseline")})
     left = torch.load(continued["checkpoint"], weights_only=True)
     right = torch.load(uninterrupted["checkpoint"], weights_only=True)
-    assert left["version"] == right["version"] == 6
+    assert left["version"] == right["version"] == 7
     assert left["settings"]["latent_channels"] == 16
     assert continued["step"] == uninterrupted["step"] == 12
     assert all(torch.equal(tensor, right["model"][name]) for name, tensor in left["model"].items())
@@ -248,8 +288,8 @@ def test_epoch_rotation_mid_epoch_resume_and_reload(tmp_path):
     model = load_model(continued["checkpoint"], "cpu")
     assert model.decode(torch.zeros(1, 16, 1, 1, 1)).gaussians.opacity.shape == (1, 8, 8, 8, 2)
     legacy = tmp_path / "legacy.pt"
-    torch.save({"kind": "world3d_encoder_decoder", "version": 5}, legacy)
-    with pytest.raises(ValueError, match="版本 5.*当前版本为 v6"):
+    torch.save({"kind": "world3d_encoder_decoder", "version": 6}, legacy)
+    with pytest.raises(ValueError, match="版本 6.*当前版本为 v7"):
         train(cfg, resume=legacy)
-    with pytest.raises(ValueError, match="版本 5.*当前版本为 v6"):
+    with pytest.raises(ValueError, match="版本 6.*当前版本为 v7"):
         load_model(legacy, "cpu")

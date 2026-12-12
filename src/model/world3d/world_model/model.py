@@ -52,39 +52,51 @@ def _memory_scan(logits, values, initial=None):
     return added if initial is None else added + forget * initial[:, None]
 
 
+class MemoryFiLM(nn.Module):
+    """分别归一化两路条件，生成原始目标的缩放和平移。"""
+
+    def __init__(self):
+        super().__init__()
+        self.source_norm = nn.LayerNorm(DIM)
+        self.target_norm = nn.LayerNorm(DIM)
+        self.layers = nn.Sequential(nn.Linear(2 * DIM, DIM), nn.SiLU(), nn.Linear(DIM, 2 * DIM))
+        nn.init.normal_(self.layers[-1].weight, std=0.001)
+        nn.init.zeros_(self.layers[-1].bias)
+
+    def forward(self, source, target):
+        source_features = self.source_norm(source.to(target.dtype)).expand_as(target)
+        features = torch.cat((source_features, self.target_norm(target)), dim=-1)
+        scale, shift = self.layers(features).chunk(2, -1)
+        return (1 + scale) * target + shift
+
+
 class TemporalMemory(nn.Module):
     """扫描窗口内的历史，再跨预测步扫描各窗口的末态。"""
 
     def __init__(self):
         super().__init__()
+        self.low_gate_norm = nn.LayerNorm(DIM)
         self.low_gate = nn.Linear(DIM, 2 * DIM)
+        self.high_gate_norm = nn.LayerNorm(DIM)
         self.high_gate = nn.Linear(DIM, 2 * DIM)
-        self.high_film = nn.Sequential(nn.Linear(2 * DIM, DIM), nn.SiLU(), nn.Linear(DIM, 2 * DIM))
-        self.token_film = nn.Sequential(nn.Linear(2 * DIM, DIM), nn.SiLU(), nn.Linear(DIM, 2 * DIM))
-        for film in (self.high_film, self.token_film):
-            nn.init.normal_(film[-1].weight, std=0.001)
-            nn.init.zeros_(film[-1].bias)
-
-    @staticmethod
-    def _modulate(film, source, target):
-        scale, shift = film(torch.cat((source.to(target.dtype), target), dim=-1)).chunk(2, -1)
-        return (1 + scale) * target + shift
+        self.high_film = MemoryFiLM()
+        self.token_film = MemoryFiLM()
 
     def forward(self, tokens, batch_steps, initial):
         history = tokens[:, :-1]
-        low = _memory_scan(self.low_gate(history), history).unflatten(0, batch_steps)
+        low = _memory_scan(self.low_gate(self.low_gate_norm(history)), history).unflatten(0, batch_steps)
         summaries = low[:, :, -1]
-        high = _memory_scan(self.high_gate(summaries.to(tokens.dtype)), summaries, initial)
+        high = _memory_scan(self.high_gate(self.high_gate_norm(summaries.to(tokens.dtype))), summaries, initial)
         low = low.to(tokens.dtype)
         if initial is None:
             if batch_steps[1] > 1:
-                read = self._modulate(self.high_film, high[:, :-1, None].expand_as(low[:, 1:]), low[:, 1:])
+                read = self.high_film(high[:, :-1, None], low[:, 1:])
                 low = torch.cat((low[:, :1], read), dim=1)
         else:
             previous = torch.cat((initial[:, None], high[:, :-1]), dim=1)
-            low = self._modulate(self.high_film, previous[:, :, None].expand_as(low), low)
+            low = self.high_film(previous[:, :, None], low)
         read = torch.cat((low, low[:, :, -1:]), dim=2).flatten(0, 1)
-        return self._modulate(self.token_film, read, tokens), high[:, -1]
+        return self.token_film(read, tokens), high[:, -1]
 
 
 class AxisAttention(nn.Module):

@@ -20,37 +20,50 @@ from .sparse import flat_index, grid_coordinates, voxel_coordinates
 
 
 class PointTargets:
-    """从干净点云生成所有分辨率的占用及最高分辨率的有效邻域。"""
+    """从干净点云生成逐体素占用和有点邻域的 Gaussian 监督。"""
 
     def __init__(self, xyz, rgb, sizes):
         self.xyz, self.input_rgb = xyz, rgb
         self.rgb = rgb.float() / 255
         size = sizes[0]
         coords = voxel_coordinates(xyz, size)
-        self.keys, self.inverse = flat_index(coords, size).unique(sorted=True, return_inverse=True)
+        point_keys, self.inverse = flat_index(coords, size).unique(sorted=True, return_inverse=True)
         self.occupied = []
         for level, shape in reversed(list(enumerate(sizes))):
             keys = flat_index(coords // 2**level, shape)
             label = torch.zeros(math.prod(shape), dtype=torch.bool, device=xyz.device)
             label[keys] = True
             self.occupied.append(label.reshape(shape))
-        positions = grid_coordinates(self.keys, size)
-        candidates = positions[:, None] + coords.new_tensor(tuple(product((-1, 0, 1), repeat=3)))
+        offsets = coords.new_tensor(tuple(product((-1, 0, 1), repeat=3)))
+        candidates = grid_coordinates(point_keys, size)[:, None] + offsets
         shape = coords.new_tensor(size)
-        lookup = coords.new_full((math.prod(size),), -1)
-        lookup[self.keys] = torch.arange(len(self.keys), device=coords.device)
         inside = ((candidates >= 0) & (candidates < shape)).all(-1)
-        self.neighbors = lookup[flat_index(candidates.clamp_min(0).minimum(shape-1), size)].masked_fill(~inside, -1)
+        point_cells, directions = inside.nonzero(as_tuple=True)
+        candidate_keys = flat_index(candidates[point_cells, directions], size)
+        self.gaussian_keys, gaussian_cells = candidate_keys.unique(sorted=True, return_inverse=True)
+        self.gaussian_neighbors = coords.new_full(inside.shape, -1)
+        self.gaussian_neighbors[point_cells, directions] = gaussian_cells
+        point_neighbors = coords.new_full((len(self.gaussian_keys), len(offsets)), -1)
+        # 偏移按字典序枚举，逆向偏移对应倒序索引。
+        point_neighbors[gaussian_cells, len(offsets) - 1 - directions] = point_cells
+        background = torch.ones(math.prod(size), dtype=torch.bool, device=xyz.device)
+        background[self.gaussian_keys] = False
+        self.background = background.reshape(size)
+
         # 匹配索引共用同一份目标，避免每个增强视图重复传输。
         self.cpu_xyz = xyz.detach().cpu().numpy()
-        self.cpu_neighbors = self.neighbors.cpu().numpy()
+        self.cpu_point_neighbors = point_neighbors.cpu().numpy()
+        self.cpu_gaussian_neighbors = self.gaussian_neighbors.cpu().numpy()
         inverse = self.inverse.cpu().numpy()
-        self.point_order = np.argsort(inverse, kind="stable")
-        self.groups = np.split(self.point_order, np.cumsum(np.bincount(inverse))[:-1]) if len(xyz) else []
+        point_order = np.argsort(inverse, kind="stable")
+        self.groups = np.split(point_order, np.cumsum(np.bincount(inverse))[:-1]) if len(xyz) else []
 
 
 def complete_assignment(cost):
     """每轮对剩余源做线性分配，目标不足时在下一轮复用。"""
+    if cost.shape[1] == 1:
+        return np.argsort(cost[:, 0], kind="stable"), np.zeros(len(cost), dtype=np.intp)
+
     from scipy.optimize import linear_sum_assignment
 
     pending = np.arange(len(cost))
@@ -66,21 +79,23 @@ def complete_assignment(cost):
 
 
 def coordinate_loss(centers, target):
-    """以每个占用体素为源，允许在 3³ 邻域内双向匹配。"""
+    """在有点的 3³ 邻域内，将全部有效 Gaussian 和真实点双向匹配。"""
     cpu = centers.detach().cpu().numpy()
     slots = centers.shape[1]
     flat = centers.flatten(0, 1)
     slot_ids = np.arange(slots)
     gaussian_sources, point_destinations, point_sources, gaussian_destinations = [], [], [], []
-    for voxel, neighbors in enumerate(target.cpu_neighbors):
+    for voxel, neighbors in enumerate(target.cpu_point_neighbors):
         neighbors = neighbors[neighbors >= 0]
         points = np.concatenate([target.groups[i] for i in neighbors])
         cost = np.square(cpu[voxel, :, None] - target.cpu_xyz[points][None]).sum(-1)
         source, dest = complete_assignment(cost)
-        gaussian_sources.append(voxel*slots + source)
+        gaussian_sources.append(voxel * slots + source)
         point_destinations.append(points[dest])
-        splats = (neighbors[:, None]*slots + slot_ids).ravel()
-        source_points = target.groups[voxel]
+
+    for source_points, neighbors in zip(target.groups, target.cpu_gaussian_neighbors, strict=True):
+        neighbors = neighbors[neighbors >= 0]
+        splats = (neighbors[:, None] * slots + slot_ids).ravel()
         cost = np.square(target.cpu_xyz[source_points, None] - cpu[neighbors].reshape(-1, 3)[None]).sum(-1)
         source, dest = complete_assignment(cost)
         point_sources.append(source_points[source])
@@ -138,23 +153,23 @@ def reconstruction_terms(decoded, targets, settings, profile=None):
                 key = f"occupancy_{level}_{name}"
                 metrics[key] = metrics.get(key, 0) + value.detach()
         totals["occupancy"] += torch.stack(occupancies).mean()
-        label = target.occupied[-1]
+        background = target.background
         opacity_error = (fields.opacity[item] - settings["background_opacity"]).square().mean(-1)
         texture_error = (fields.texture[item] - 1).square().mean((-1, -2, -3, -4))
-        totals["background"] += ((opacity_error + texture_error) * ~label).sum() / (~label).sum().clamp_min(1)
+        totals["background"] += ((opacity_error + texture_error) * background).sum() / background.sum().clamp_min(1)
         zero = fields.center[item, 0, 0, 0, 0, 0] * 0
         if not len(target.xyz):
             for key in ("coordinates", "color", "uniformity", "continuity"):
                 totals[key] += zero
             continue
-        active = tuple(value[item].flatten(0, 2)[target.keys] for value in
+        active = tuple(value[item].flatten(0, 2)[target.gaussian_keys] for value in
                        (fields.center, fields.scale, fields.rotation, fields.opacity, fields.texture))
         center, scale, quaternion, opacity, texture = active
         start = perf_counter()
         totals["coordinates"] += coordinate_loss(center, target)
         if profile is not None:
             profile["matching"] = profile.get("matching", 0.0) + perf_counter() - start
-        edge = 2 / max(label.shape)
+        edge = 2 / max(background.shape)
         delta = center[:, :, None] - center[:, None, :]
         distance = (delta.square().sum(-1) + 1e-12).sqrt() / edge
         diagonal = torch.eye(distance.shape[-1], device=distance.device, dtype=torch.bool)
@@ -165,7 +180,7 @@ def reconstruction_terms(decoded, targets, settings, profile=None):
         for start in range(0, len(target.xyz), settings["color_chunk"]):
             end = start + settings["color_chunk"]
             arguments = (center, scale, axes, opacity, texture, target.xyz[start:end], target.rgb[start:end],
-                         target.neighbors[target.inverse[start:end]], settings["minimum_mass"])
+                         target.gaussian_neighbors[target.inverse[start:end]], settings["minimum_mass"])
             if torch.is_grad_enabled():
                 color, continuity = checkpoint(point_color, *arguments, use_reentrant=False)
             else:
