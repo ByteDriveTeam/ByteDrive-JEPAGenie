@@ -6,7 +6,7 @@
 
 预测器读取连续八帧 latent，以及用相邻双臂命令构造的一组 `[B,2,7]` 动作条件，在冻结 Encoder 的网格上预测下一帧 latent。每臂输入六维归一化位姿差和当前积分区间的夹爪二值目标。准备数据要求连续等间隔的点云帧和同一源时间轴上的有效动作。深度点云应设 `world3d.point_cloud.depth_every: 1`，也可使用 `geometry`，两者都需保留 `robot/` 数组。
 
-v12 预测器每层执行一次全时空注意力，每帧可读取本帧和过去帧的全部体素。默认 7 个头使用时间与 XYZ 联合 RoPE，另 1 个头直接做内容匹配。可用 `--config` 覆盖 `world3d_world_model` 下的 `dim`、`heads`、`ffn_mult`、`film_hidden` 和 `no_rope_heads`。
+v12 预测器默认使用 384 维特征和 12 个 32 维注意力头，其中 10 个头使用时间与 XYZ 联合 RoPE，2 个头直接做内容匹配。每帧可读取本帧和过去帧的全部体素。可用 `--config` 覆盖 `world3d_world_model` 下的 `dim`、`heads`、`ffn_mult`、`film_hidden` 和 `no_rope_heads`。
 
 预测器使用 π、4π、16π 三档 Fourier 频带编码位姿差，并在偶数层使用两级时序记忆，两级状态均由首个实际输入初始化。窗口首帧跳过低级调制，每条流的首窗跳过高级调制。预测头投影后做逐体素 RMSNorm，默认输出 64 通道。`forward_step` 返回预测和可传给下一步的记忆，新流起始时传入 `None`。已知历史的多个窗口可用 `forward_windows` 处理。
 
@@ -30,4 +30,4 @@ $manifest = (.\.venv\Scripts\python.exe -B -m src.cli prepare-3dws-world-model -
 .\.venv\Scripts\python.exe -B -m src.cli train-3dws-world-model --stage 4 --manifest $manifest --init-from output/training/3dws/stage3/last.pt --output output/training/3dws/stage4
 ```
 
-[训练细节与记忆接口](3dws-predictor-reference.md) · [训练自编码器](3dws-autoencoder.zh-CN.md) · [CPU 验收记录](../validation/3dws-predictor.md#v12-全时空注意力)
+[训练细节与记忆接口](3dws-predictor-reference.md) · [训练自编码器](3dws-autoencoder.zh-CN.md) · [CPU 验收记录](../validation/3dws-predictor.md#v12-384-维预测器)

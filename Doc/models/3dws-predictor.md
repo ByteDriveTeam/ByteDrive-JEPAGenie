@@ -6,7 +6,7 @@
 
 The predictor reads eight consecutive latent frames and one `[B,2,7]` action condition built from adjacent bimanual commands. Each arm contributes six normalized pose increments and the binary gripper target for the current integration interval. It predicts the next latent on the frozen encoder's grid. Preparing training data requires continuous, evenly spaced point-cloud frames and valid actions on the same source timeline. Set `world3d.point_cloud.depth_every: 1` with depth-derived clouds, or use `geometry` and retain `robot/` arrays.
 
-The v12 predictor uses one joint space-time attention per layer. Every frame reads all voxels in its own and earlier frames. By default, seven heads apply joint time and XYZ RoPE, and one head matches content directly. Override `dim`, `heads`, `ffn_mult`, `film_hidden`, and `no_rope_heads` under `world3d_world_model` through `--config`.
+The v12 predictor defaults to 384 features and 12 attention heads of 32 channels each. Ten heads apply joint time and XYZ RoPE, and two match content directly. Every frame reads all voxels in its own and earlier frames. Override `dim`, `heads`, `ffn_mult`, `film_hidden`, and `no_rope_heads` under `world3d_world_model` through `--config`.
 
 The predictor encodes pose increments at Fourier frequencies π, 4π, and 16π. Even-numbered layers use two levels of temporal memory initialized from their first inputs. The first history frame bypasses low-level modulation, and the first window of a stream bypasses high-level modulation. The prediction head applies per-voxel RMSNorm to the projected latent, with 64 channels by default. `forward_step` returns the prediction and memory for the next step. Pass `None` at the start of a stream. `forward_windows` processes multiple known-history windows.
 
@@ -30,4 +30,4 @@ $manifest = (.\.venv\Scripts\python.exe -B -m src.cli prepare-3dws-world-model -
 .\.venv\Scripts\python.exe -B -m src.cli train-3dws-world-model --stage 4 --manifest $manifest --init-from output/training/3dws/stage3/last.pt --output output/training/3dws/stage4
 ```
 
-[Training details and memory interface (Chinese)](3dws-predictor-reference.md) · [Train the autoencoder](3dws-autoencoder.md) · [CPU validation record (Chinese)](../validation/3dws-predictor.md#v12-全时空注意力)
+[Training details and memory interface (Chinese)](3dws-predictor-reference.md) · [Train the autoencoder](3dws-autoencoder.md) · [CPU validation record (Chinese)](../validation/3dws-predictor.md#v12-384-维预测器)

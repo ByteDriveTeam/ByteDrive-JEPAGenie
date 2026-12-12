@@ -6,11 +6,11 @@
 
 `WorldModel(history, actions)` 使用 `[B,8,C,X,Y,Z]` 的历史 latent 和 `[B,2,7]` 的当前动作预测 `[B,C,X,Y,Z]`。每臂条件依次是归一化平移差、归一化旋转差和当前积分区间的夹爪二值目标。通道数和网格取自冻结 Encoder。
 
-八帧历史 latent 经线性投影后，与第九个时刻的可学习查询拼接。每个体素的独立查询宽度为 `dim`，默认有 108 个 256 维查询，供所有样本和预测步骤共用。每层把窗口按 `(T,X,Y,Z)` 展平，使用一组 QKV 和一次 SDPA。每帧可读取本帧和所有过去帧的全部体素，因此查询可以读取 972 个 token，历史只能读取各自的因果前缀。
+八帧历史 latent 经线性投影后，与第九个时刻的可学习查询拼接。每个体素的独立查询宽度为 `dim`，默认有 108 个 384 维查询，供所有样本和预测步骤共用。每层把窗口按 `(T,X,Y,Z)` 展平，使用一组 QKV 和一次 SDPA。每帧可读取本帧和所有过去帧的全部体素，因此查询可以读取 972 个 token，历史只能读取各自的因果前缀。
 
-默认前 7 个注意力头对 Q、K 应用联合时空 RoPE。每头的 T、X、Y、Z 依次各分配 `(dim // heads) // 8` 个旋转对，余下通道原样传递。默认每轴 4 对，基数为 100。最后 `no_rope_heads` 个头直接在 Q、K 上做内容匹配，默认 1 个，所有头共用帧级因果掩码。
+默认前 10 个注意力头对 Q、K 应用联合时空 RoPE。每头的 T、X、Y、Z 依次各分配 `(dim // heads) // 8` 个旋转对，余下通道原样传递。默认每头 32 维，每轴 4 对，基数为 100。最后 `no_rope_heads` 个头直接在 Q、K 上做内容匹配，默认 2 个，所有头共用帧级因果掩码。
 
-使用 `world3d_world_model` 配置节和训练命令的 `--config` 覆盖实验参数。默认 12 层、`dim: 256`、`heads: 8`、`ffn_mult: 2` 和 `film_hidden: 64`。注意力与 FFN 使用 Pre-Norm。主干 FFN 和预测头的 SwiGLU 各分支宽度为 `int(dim * ffn_mult)`。每个注意力头至少 8 维，且至少保留一个 RoPE 头。
+使用 `world3d_world_model` 配置节和训练命令的 `--config` 覆盖实验参数。默认 12 层、`dim: 384`、`heads: 12`、`ffn_mult: 2` 和 `film_hidden: 96`。注意力与 FFN 使用 Pre-Norm。主干 FFN 和预测头的 SwiGLU 各分支宽度为 `int(dim * ffn_mult)`，默认 768。每个注意力头至少 8 维，且至少保留一个 RoPE 头。
 
 默认第 1、3、5、7、9、11 层在注意力前应用动作 FiLM。六个位姿分量各使用 π、4π、16π 三档 Fourier 频带的正弦与余弦，每臂共 36 维。归一化位移为 0.031 时，最高频带的相位约为 1.56 rad。每臂再拼接两维夹爪目标编码，闭合为 `[1,0]`，张开为 `[0,1]`，双臂合计 76 维。FiLM 通过 `Linear(76, film_hidden) → SiLU → Linear(film_hidden, 2 * dim)` 生成缩放和平移，再广播到整个窗口。末层权重和偏置从零初始化，初始调制为恒等变换。时空查询经 SwiGLU 预测头回到 Encoder 通道数，默认 64，再逐体素使用与 Encoder 相同的 FP32 无仿射 RMSNorm。结果可直接交给对应的 Decoder 或回填历史。
 
@@ -20,11 +20,11 @@
 
 高级状态先通过 FiLM 调制低级读出，后者再通过 FiLM 调制第 2–8 个历史位置和查询。每个记忆 FiLM 分别对源和目标使用独立的 `LayerNorm(dim)` 和 `dim` 维投影，求和后经过 SiLU 和 `2 * dim` 维输出投影，以 `(1 + scale) * target + shift` 调制原始目标。两路投影求和等价于将归一化结果拼接后做一次线性投影。高级状态每窗投影一次，末个低级状态的源投影供最后一帧和查询共用。
 
-`model.forward_step(history, actions, memory=None)` 返回预测和按偶数层顺序排列的 FP32 状态元组，每项形状为 `[B,体素数,dim]`。传回该元组可连续预测，开始新轨迹时使用 `None`。`forward_windows` 接受在批大小之后另带预测步轴的历史和动作，在层内并行处理已知历史的多个窗口，并返回末步状态。
+`model.forward_step(history, actions, memory=None)` 返回预测和按偶数层顺序排列的 FP32 状态元组，每项形状为 `[B,体素数,dim]`，默认有六项 384 维状态。传回该元组可连续预测，开始新轨迹时使用 `None`。`forward_windows` 接受在批大小之后另带预测步轴的历史和动作，在层内并行处理已知历史的多个窗口，并返回末步状态。
 
 ## 四阶段训练、检查点与续训
 
-v12 预测器从第 1 阶段开始训练，四个阶段可以复用同一份 v4 latent 缓存。使用 v9 自编码器检查点运行 `prepare-3dws-world-model` 可从原始点云归档生成该缓存。推理、阶段迁移和续训都要求 v12 预测器检查点。推理按检查点保存的架构参数构建模型，阶段迁移和续训要求与检查点的架构参数一致。
+默认 384 维预测器从第 1 阶段开始训练，四个阶段可以复用同一份 v4 latent 缓存。使用 v9 自编码器检查点运行 `prepare-3dws-world-model` 可从原始点云归档生成该缓存。推理、阶段迁移和续训都要求 v12 预测器检查点。推理按检查点保存的架构参数构建模型，阶段迁移和续训要求与检查点的架构参数一致。
 
 [离线编码与四阶段训练命令](3dws-predictor.zh-CN.md#缓存与四阶段训练)
 
@@ -38,4 +38,4 @@ v12 预测器从第 1 阶段开始训练，四个阶段可以复用同一份 v4 
 
 `last.pt` 在优化器步边界原子更新，`metrics.jsonl` 保存完整 epoch 和当前部分 epoch 的指标。`src.training.world3d.world_model.load_model` 提供推理加载，返回模型的 `encoder_sha256` 对应其训练用 Encoder。逐帧对齐、动作布局及缓存身份见 [动作对齐与 latent 缓存契约](../architecture/world3d-latents.md)。
 
-[当前预测器 CPU 验收](../validation/3dws-predictor.md#v12-全时空注意力)
+[当前预测器 CPU 验收](../validation/3dws-predictor.md#v12-384-维预测器)

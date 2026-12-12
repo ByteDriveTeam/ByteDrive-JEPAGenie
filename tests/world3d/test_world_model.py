@@ -46,13 +46,21 @@ def test_shared_action_film_and_decoder_contract():
     assert [i + 1 for i, block in enumerate(model.blocks) if block.film is not None] == [1, 3, 5, 7, 9, 11]
     assert [i + 1 for i, block in enumerate(model.blocks) if block.memory is not None] == [2, 4, 6, 8, 10, 12]
     added = sum(p.numel() for block in model.blocks if block.memory is not None for p in block.memory.parameters())
-    assert added == 3_962_880
+    assert added == 8_893_440
     default = WorldModel(config["world3d_world_model"], 64, (6, 6, 3))
-    assert sum(parameter.numel() for parameter in default.parameters()) == 12_408_448
-    assert default.blocks[0].attention.rope_heads == 7
+    assert sum(parameter.numel() for parameter in default.parameters()) == 27_804_096
+    attention = default.blocks[0].attention
+    assert (attention.heads, attention.head_dim, attention.rope_heads) == (12, 32, 10)
+    assert default.rotary_cos.shape == (972, 16)
     assert default.attention_mask.shape == (972, 972)
     assert default.attention_mask.sum().item() == 524_880
-    features = torch.randn(1, 9, 8, 256)
+    assert model.blocks[0].ffn.down.weight.shape == (384, 768)
+    assert model.head.down.weight.shape == (64, 768)
+    assert model.blocks[0].film[0].weight.shape == (96, 76)
+    for film in (model.blocks[1].memory.high_film, model.blocks[1].memory.token_film):
+        assert film.source_projection.weight.shape == (384, 384)
+        assert film.output.weight.shape == (768, 384)
+    features = torch.randn(1, 9, 8, 384)
     history = torch.randn(1, 8, 64, 2, 2, 2)
     history = history / history.square().mean(dim=2, keepdim=True).sqrt()
     actions = torch.zeros(1, 2, 7)
@@ -65,7 +73,7 @@ def test_shared_action_film_and_decoder_contract():
     ):
         model(history, actions)
     tokens, condition, *_ = block_inputs[0]
-    assert model.query.unique(dim=0).shape == (8, 256)
+    assert model.query.unique(dim=0).shape == (8, 384)
     torch.testing.assert_close(tokens[:, -1], model.query.unsqueeze(0), rtol=0, atol=0)
     assert condition.shape == (1, 76)
     arms = condition.unflatten(-1, (2, 38))
@@ -76,8 +84,10 @@ def test_shared_action_film_and_decoder_contract():
     torch.testing.assert_close(arms[..., -2:], torch.tensor([[[1., 0.], [0., 1.]]]))
     for block in model.blocks:
         torch.testing.assert_close(block.modulate(features, condition), features, rtol=0, atol=0)
-    result = model(history, actions)
+    result, memory = model.forward_step(history, actions)
     assert result.shape == (1, 64, 2, 2, 2)
+    assert len(memory) == 6
+    assert all(state.shape == (1, 8, 384) and state.dtype == torch.float32 for state in memory)
     torch.testing.assert_close(result.square().mean(dim=1), torch.ones_like(result[:, 0]),
                                atol=5e-3, rtol=0)
     result[:, 0].mean().backward()
@@ -90,7 +100,7 @@ def test_shared_action_film_and_decoder_contract():
         block = model.blocks[0]
         block.film[-1].weight.normal_(std=0.01)
         modulation = block.film(condition)
-        assert modulation.shape == (1, 512)
+        assert modulation.shape == (1, 768)
         scale, shift = modulation[0].chunk(2)
         torch.testing.assert_close(block.modulate(features, condition), (1 + scale) * features + shift)
         reference, _ = model._features(history, actions, (1, 1), (None,) * 6)
@@ -531,9 +541,9 @@ def test_config_rejects_invalid_stream_settings(key, value):
 
 
 @pytest.mark.parametrize(("key", "value"), [
-    ("dim", 255), ("dim", 56), ("heads", 0), ("heads", True), ("film_hidden", 0),
+    ("dim", 383), ("dim", 84), ("heads", 0), ("heads", True), ("film_hidden", 0),
     ("ffn_mult", True), ("ffn_mult", 0.001), ("ffn_mult", float("inf")), ("ffn_mult", float("nan")),
-    ("no_rope_heads", -1), ("no_rope_heads", 8),
+    ("no_rope_heads", -1), ("no_rope_heads", 12),
 ])
 def test_config_rejects_invalid_predictor_architecture(key, value):
     with pytest.raises(ValueError, match=key):

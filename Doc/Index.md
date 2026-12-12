@@ -150,7 +150,7 @@
 - `src/training/world3d/world_model/engine.py` — 管理离线编码、四阶段训练、流式续训、常规及长程验证。
 - `src/training/world3d/world_model/rollout.py` — 实现教师强制、自回归、按体素 RMS 加噪、分段反传及显存探测。
 - `src/training/world3d/world_model/stream.py` — 将连续轨迹切块，调度活跃流、微批和跨更新的模型状态。
-- `tests/world3d/test_world_model.py` — 验证时空掩码、RoPE 与内容头、记忆、激活检查点、v4 缓存和 CPU 四阶段续训。
+- `tests/world3d/test_world_model.py` — 验证预测器默认维度、时空掩码、RoPE 与内容头、记忆、激活检查点、v4 缓存和 CPU 四阶段续训。
 
 ## README 主题文档
 
@@ -213,4 +213,4 @@
 - `Doc/validation/push-t-export.md` — 保存 Push T 光流、标签色表、批量目录导出和视频布局验收记录。
 - `Doc/validation/collection-performance.md` — 保存 Push T 和 3DWS 采集热点、候选对照与最终改动验收。
 - `Doc/validation/3dws-autoencoder.md` — 保存自编码器各版本的 CPU 回归和结构计算量对照。
-- `Doc/validation/3dws-predictor.md` — 保存预测器注意力改动、两级记忆和分阶段训练的验收证据。
+- `Doc/validation/3dws-predictor.md` — 保存预测器宽度、时空注意力、两级记忆和分阶段训练的验收证据。
