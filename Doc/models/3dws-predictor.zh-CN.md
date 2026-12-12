@@ -6,15 +6,15 @@
 
 预测器读取连续八帧 latent，以及用相邻双臂命令构造的一组 `[B,2,7]` 动作条件，在冻结 Encoder 的网格上预测下一帧 latent。每臂输入六维归一化位姿差和当前积分区间的夹爪二值目标。准备数据要求连续等间隔的点云帧和同一源时间轴上的有效动作。深度点云应设 `world3d.point_cloud.depth_every: 1`，也可使用 `geometry`，两者都需保留 `robot/` 数组。
 
-v10 预测器使用 π、4π、16π 三档 Fourier 频带编码位姿差，并在偶数层使用两级时序记忆。两级门控各有输入 LayerNorm，每个记忆 FiLM 分别归一化两路输入。预测头投影后做逐体素 RMSNorm，默认输出 64 通道。`forward_step` 返回预测和可传给下一步的记忆，独立轨迹起始时传入 `None`。已知历史的多个窗口可用 `forward_windows` 处理。
+v11 预测器使用 π、4π、16π 三档 Fourier 频带编码位姿差，并在偶数层使用两级时序记忆。两级各用单路 Sigmoid 门，记忆 FiLM 保持 256 维隐藏层。窗口首帧跳过低级调制，每条流的首窗跳过高级调制，两级状态均由首个实际输入初始化。预测头投影后做逐体素 RMSNorm，默认输出 64 通道。`forward_step` 返回预测和可传给下一步的记忆，新流起始时传入 `None`。已知历史的多个窗口可用 `forward_windows` 处理。
 
 [帧时间与动作对齐](../architecture/world3d-latents.md#动作与观测时间轴)
 
 ## 缓存与四阶段训练
 
-v10 预测器从第 1 阶段开始训练，可直接使用已有 v4 latent manifest，也可用原始回合与 v9 自编码器检查点运行 `prepare-3dws-world-model` 生成。第 1、2 阶段用教师强制，第 2 阶段加入输入噪声。第 3、4 阶段执行自回归。四阶段使用同一个 manifest，阶段间用 `--init-from` 继承上阶段权重，同阶段用 `--resume latest` 续训。
+v11 预测器从第 1 阶段开始训练，可直接使用已有 v4 latent manifest，也可用原始回合与 v9 自编码器检查点运行 `prepare-3dws-world-model` 生成。第 1、2 阶段用教师强制，第 2 阶段加入输入噪声。第 3、4 阶段在块间继承高级记忆和最近八帧预测，连续自回归。四阶段使用同一个 manifest，阶段间用 `--init-from` 继承上阶段权重，同阶段用 `--resume latest` 恢复训练及活跃流。
 
-将缓存准备命令返回的 manifest 路径传给 `train-3dws-world-model --stage 1`。第 1–3 阶段默认为 8 步，第 4 阶段默认为 16 步，可通过 `world3d_world_model.stage4_rollout_steps` 调整第 4 阶段。[`world3d_world_model`](../../config/default.yaml)
+将缓存准备命令返回的 manifest 路径传给 `train-3dws-world-model --stage 1`。每次优化器更新为每条活跃流处理一个块，第 1–3 阶段每块 8 步，第 4 阶段默认每块 16 步。默认每条流连续四块，分别覆盖最多 32 或 64 个预测步。默认每 8 个预测步截断反传，并启用激活检查点。自回归阶段结束时报告留出数据第 100、200、300 步的误差和有效样本数。[`world3d_world_model`](../../config/default.yaml)
 
 以下示例读取四小时叠布预设产出的回合。使用其他采集结果时，将 `$data` 改为相应的原始回合目录。
 

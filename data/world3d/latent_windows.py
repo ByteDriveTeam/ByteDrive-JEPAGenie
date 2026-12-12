@@ -234,6 +234,7 @@ class LatentWindows(AbstractContextManager):
         horizon = rollout_steps(settings)[stage - 1]
         self.horizon = horizon
         self.episodes = []
+        self.runs = []
         self.archive = None
         self.current = None
         for episode in episodes:
@@ -251,6 +252,9 @@ class LatentWindows(AbstractContextManager):
                     raise ValueError(f"latent 缓存窗口数与 manifest 不符: {path}")
                 starts = rows[lengths >= horizon, 0].astype(np.int64)
                 if len(starts):
+                    for position in np.flatnonzero(np.r_[True, np.diff(rows[:, 0]) != 1]):
+                        if lengths[position] >= horizon:
+                            self.runs.append((len(self.episodes), int(rows[position, 0]), int(lengths[position])))
                     self.episodes.append((path, starts))
         self.ends = list(accumulate(len(starts) for _, starts in self.episodes))
 
@@ -261,15 +265,22 @@ class LatentWindows(AbstractContextManager):
         if not 0 <= index < len(self):
             raise IndexError(index)
         number = bisect_right(self.ends, index)
-        path, starts = self.episodes[number]
+        _, starts = self.episodes[number]
         start = starts[index - (self.ends[number - 1] if number else 0)]
+        return self.read_chunk(number, start, self.horizon)
+
+    def read_chunk(self, number, start, steps, *, include_history=True):
+        """按回合和有效段内位置读取目标、动作及所需的真实历史。"""
         if self.current != number:
             self.__exit__()
+            path, _ = self.episodes[number]
             self.archive = h5py.File(path, "r")
             self.current = number
-        stop = start + HISTORY_FRAMES + self.horizon
-        actions = self.archive["conditions"][start + HISTORY_FRAMES - 1:stop - 1]
-        return self.archive["latents"][start:stop], actions
+        first_target = start + HISTORY_FRAMES
+        stop = first_target + steps
+        actions = self.archive["conditions"][first_target - 1:stop - 1]
+        first_frame = start if include_history else first_target
+        return self.archive["latents"][first_frame:stop], actions
 
     def __exit__(self, *_exc):
         if self.archive is not None:

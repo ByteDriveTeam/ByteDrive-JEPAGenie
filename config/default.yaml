@@ -440,6 +440,9 @@ world3d_world_model:
   layers: 12  # 奇数层注入动作 FiLM，偶数层在 FFN 前注入两级记忆
   rope_base: 100.0  # 空间 3D RoPE 和时间 1D RoPE 共用
   stage4_rollout_steps: 16  # 第 4 阶段自回归步数，第 1–3 阶段各为 8 步
+  tbptt_steps: 8  # 每块内连续反传的预测步数
+  stream_chunks: 4  # 每条流最多连续处理的块数，每次优化器更新处理一块
+  activation_checkpointing: true  # 反向时重算预测器各层，降低激活显存
   data: output/3dworldsimulator
   cache: output/cache/3dws-world-model
   encoder_checkpoint: ""

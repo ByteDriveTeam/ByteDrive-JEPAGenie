@@ -140,16 +140,17 @@
 
 ## 3DWS 动作条件预测器
 
-- `config/checks/world3d_world_model.py` — 定义阶段预测步数，校验可调的末阶段步数及模型训练配置。
-- `data/world3d/latent_windows.py` — 对齐双臂命令和点云帧，发布逐回合 v4 latent 缓存并恢复连续有效窗口长度。
+- `config/checks/world3d_world_model.py` — 定义阶段预测步数，校验反传跨度、流长度及模型训练配置。
+- `data/world3d/latent_windows.py` — 对齐双臂命令和点云帧，发布逐回合 v4 latent 缓存并读取连续段内的训练块。
 - `src/model/world3d/world_model/__init__.py` — 导出双臂动作条件预测器。
 - `src/model/world3d/world_model/checks/__init__.py` — 校验历史 latent 和双臂条件的输入形状。
-- `src/model/world3d/world_model/model.py` — 实现三档 Fourier 动作编码、FiLM、时空注意力、两级记忆和末端 RMSNorm 预测头。
+- `src/model/world3d/world_model/model.py` — 实现 Fourier 动作编码、时空注意力、单门两级记忆、FiLM、激活重算和末端 RMSNorm 预测头。
 - `src/training/precision.py` — 共享 FP32 算术作用域及保持有效批量的显存选批逻辑。
 - `src/training/world3d/world_model/__init__.py` — 导出离线编码、训练和推理加载接口。
-- `src/training/world3d/world_model/engine.py` — 管理离线编码、手动训练阶段、验证、阶段迁移和断点保存。
-- `src/training/world3d/world_model/rollout.py` — 实现教师强制、自回归、按体素 RMS 加噪、半均方误差、两步反传及显存探测。
-- `tests/world3d/test_world_model.py` — 验证动作条件、末端 RMSNorm、记忆与两步截断、v4 缓存及 CPU 四阶段续训。
+- `src/training/world3d/world_model/engine.py` — 管理离线编码、四阶段训练、流式续训、常规及长程验证。
+- `src/training/world3d/world_model/rollout.py` — 实现教师强制、自回归、按体素 RMS 加噪、分段反传及显存探测。
+- `src/training/world3d/world_model/stream.py` — 将连续轨迹切块，调度活跃流、微批和跨更新的模型状态。
+- `tests/world3d/test_world_model.py` — 验证动作条件、记忆旁路、反传跨度、激活检查点、流式开环、v4 缓存及 CPU 四阶段续训。
 
 ## README 主题文档
 
@@ -195,7 +196,7 @@
 - `Doc/models/meanflow-architecture.md` — 说明 MeanFlow v3 的骨干、局部编码、遮蔽、采样和训练损失。
 - `Doc/models/meanflow-training.md` — 说明训练窗口、离线标准化、精度退火、检查点与验证命令。
 - `Doc/models/3dws-autoencoder-reference.md` — 记录 v9 自编码器的点特征聚合、latent RMSNorm、米制 Gaussian 邻域监督及训练契约。
-- `Doc/models/3dws-predictor-reference.md` — 记录 v10 预测器的 Fourier 动作编码、FiLM、两级记忆、末端 RMSNorm 及分阶段训练。
+- `Doc/models/3dws-predictor-reference.md` — 记录 v11 预测器的 Fourier 动作编码、FiLM、两级记忆、RMSNorm 和短程流式训练。
 
 ## 性能报告技术文档
 

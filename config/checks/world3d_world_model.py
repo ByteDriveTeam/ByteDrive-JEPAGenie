@@ -22,10 +22,12 @@ def validate_world_model(settings):
     prefix = "world3d_world_model"
     rollout_steps(settings)
     for key in ("layers", "encoding_batch_size", "batch_size", "accumulation_steps",
-                "epochs", "checkpoint_every", "max_steps", "seed"):
+                "epochs", "checkpoint_every", "max_steps", "seed", "tbptt_steps", "stream_chunks"):
         minimum = 0 if key in ("max_steps", "seed") else 1
         if type(settings[key]) is not int or settings[key] < minimum:
             raise ValueError(f"{prefix}.{key}: 必须为不小于 {minimum} 的整数")
+    if type(settings["activation_checkpointing"]) is not bool:
+        raise ValueError(f"{prefix}.activation_checkpointing: 必须为布尔值")
     for key in ("rope_base", "learning_rate", "weight_decay", "clip_grad",
                 "validation_fraction", "noise_max", "noise_ramp_fraction", "memory_fraction"):
         value = settings[key]

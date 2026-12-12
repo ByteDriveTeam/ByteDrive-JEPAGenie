@@ -1,4 +1,4 @@
-"""实现教师强制与自回归、两步截断反传及 FP32 显存探测。
+"""实现教师强制与自回归、分段反传及 FP32 显存探测。
 
 模块: src/training/world3d/world_model/rollout.py
 依赖: torch, config, src.training.precision
@@ -33,24 +33,24 @@ def _distance(prediction, target):
     return (prediction.float() - target.float()).square().flatten(1).mean(dim=1) * 0.5
 
 
-def rollout(model, history, targets, actions, precision, group_samples=None, *, teacher_forcing=False, augment=None):
-    """逐步使用当前动作，每两步释放计算图，返回预测和持久性基线的逐步损失和。"""
+def rollout(model, history, targets, actions, precision, group_targets=None, *, tbptt_steps,
+            teacher_forcing=False, augment=None, memory=None, baseline=None):
+    """按块预测并返回逐步损失和、末步高级状态及历史。"""
     if actions.shape[:2] != targets.shape[:2] or not targets.shape[1]:
         raise ValueError("动作序列的批大小和步数须与预测目标一致")
-    if group_samples is None:
+    if group_targets is None:
         grad = torch.no_grad()
     else:
         grad = nullcontext()
     device = history.device
     horizon = targets.shape[1]
-    last_observation = history[:, -1].detach()
+    last_observation = history[:, -1].detach() if baseline is None else baseline
     frames = torch.cat((history, targets), dim=1) if teacher_forcing else None
-    memory = None
     prediction_totals, baseline_totals = [], []
     compute = fp32_math(device) if precision == "fp32" else nullcontext()
     with grad, compute:
-        for start in range(0, horizon, 2):
-            stop = min(start + 2, horizon)
+        for start in range(0, horizon, tbptt_steps):
+            stop = min(start + tbptt_steps, horizon)
             with torch.autocast(device.type, dtype=torch.bfloat16, enabled=precision == "bf16"):
                 if teacher_forcing:
                     windows = [frames[:, index:index + HISTORY_FRAMES] for index in range(start, stop)]
@@ -71,12 +71,13 @@ def rollout(model, history, targets, actions, precision, group_samples=None, *, 
                 prediction_totals.append(loss.detach())
                 observed = frames[:, index + HISTORY_FRAMES - 1] if teacher_forcing else last_observation
                 baseline_totals.append(_distance(observed, target).sum())
-            if group_samples is not None:
-                (sum(losses) / (horizon * group_samples)).backward()
+            if group_targets is not None:
+                (sum(losses) / group_targets).backward()
                 memory = tuple(state.detach() for state in memory)
                 if not teacher_forcing:
                     history = history.detach()
-    return torch.stack((torch.stack(prediction_totals), torch.stack(baseline_totals)))
+    totals = torch.stack((torch.stack(prediction_totals), torch.stack(baseline_totals)))
+    return totals, memory, history
 
 
 def epoch_precision(settings, stage, epoch, device):
@@ -87,8 +88,8 @@ def epoch_precision(settings, stage, epoch, device):
     return settings["precision"]
 
 
-def calibrate_batch(model, optimizer, sample, settings, stage, device, maximum, augment=None):
-    """用当前阶段的两步反传链探测 FP32 显存，恢复 RNG 并释放梯度。"""
+def calibrate_batch(model, optimizer, sample, settings, stage, device, active_lanes, augment=None):
+    """用带继承状态的当前阶段反传链探测 FP32 显存。"""
     effective = settings["batch_size"] * settings["accumulation_steps"]
     cpu_rng = torch.get_rng_state()
     device_rng = torch.cuda.get_rng_state(device)
@@ -96,15 +97,23 @@ def calibrate_batch(model, optimizer, sample, settings, stage, device, maximum, 
     budget = (free + torch.cuda.memory_reserved(device)) * settings["memory_fraction"]
     parameters = list(model.parameters())
     reserve = sum(p.numel() * p.element_size() * (1 + 2 * (not optimizer.state.get(p))) for p in parameters)
+    layers = sum(block.memory is not None for block in model.blocks)
+    teacher_forcing = stage <= TEACHER_FORCING_STAGES
+    # 其他流的状态在微批前向期间仍驻留，另计入预算。
+    state_elements = layers * model.query.numel()
+    if not teacher_forcing:
+        state_elements += (HISTORY_FRAMES + 1) * sample[0][0].size
+    reserve += active_lanes * state_elements * model.query.element_size()
 
     def fits(size):
         try:
             torch.cuda.reset_peak_memory_stats(device)
             frames, actions = (torch.as_tensor(values, device=device).unsqueeze(0).repeat(
                 size, *([1] * values.ndim)) for values in sample)
-            totals = rollout(model, frames[:, :HISTORY_FRAMES], frames[:, HISTORY_FRAMES:],
-                             actions, "fp32", size, teacher_forcing=stage <= TEACHER_FORCING_STAGES,
-                             augment=augment)
+            memory = tuple(model.query.new_zeros((size, *model.query.shape)) for _ in range(layers))
+            totals, _, _ = rollout(model, frames[:, :HISTORY_FRAMES], frames[:, HISTORY_FRAMES:],
+                                   actions, "fp32", size * actions.shape[1], tbptt_steps=settings["tbptt_steps"],
+                                   teacher_forcing=teacher_forcing, augment=augment, memory=memory)
             if not torch.isfinite(totals).all():
                 raise FloatingPointError("3DWS 显存探测损失出现非有限值")
             torch.cuda.synchronize(device)
@@ -120,7 +129,8 @@ def calibrate_batch(model, optimizer, sample, settings, stage, device, maximum, 
             torch.cuda.empty_cache()
 
     try:
-        return select_batch(effective, min(effective, maximum), probe)
+        # 即使活跃流不足，也保留能覆盖该组的有效批量约数。
+        return select_batch(effective, effective, lambda size: probe(min(size, active_lanes)))
     finally:
         torch.set_rng_state(cpu_rng)
         torch.cuda.set_rng_state(device_rng, device)
