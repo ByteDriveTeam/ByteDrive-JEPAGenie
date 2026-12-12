@@ -10,13 +10,13 @@
 
 ## 模型输入与输出
 
-`PointCloudAutoencoder.encode(xyz, rgb, bounds)` 将变长点云映射为逐体素单位归一化 latent，默认形状 `[B,32,6,6,3]`。`decode(latent)` 预测四个尺度的占用，并在最高分辨率网格输出带纹理的 Gaussian。
+`PointCloudAutoencoder.encode(xyz, rgb, bounds)` 将变长点云映射为逐体素单位归一化 latent，默认形状 `[B,32,6,6,3]`。`decode(latent, bounds)` 接收 `[B,2,3]` 工作区边界张量，预测四级占用，并在最高分辨率输出带纹理的 Gaussian。中心与局部标准差以米计，旋转定义在世界坐标系中。
 
 占用标签由各体素的实际落点决定。在最高分辨率，`3×3×3` 邻域只要有点，锚体素的 Gaussian 就参与重建。整个邻域无点的锚体素只受 GS 背景监督，目标是近零不透明度和白色纹理。
 
 ## 训练与检查点
 
-安装[训练依赖](../usage/setup.zh-CN.md#训练依赖)后使用 `train-3dws-encoder-decoder`，默认配置见 [`world3d_encoder_decoder`](../../config/default.yaml)。当前推理和续训使用自编码器 v7 检查点。更换 Encoder 权重后，重新生成匹配的 latent 缓存，并从第 1 阶段训练预测器。
+推理和续训使用自编码器 v8 检查点。使用 `train-3dws-encoder-decoder` 从原始点云归档训练 v8，再生成匹配的 latent 缓存，并从第 1 阶段训练预测器。参见[训练依赖](../usage/setup.zh-CN.md#训练依赖)和[默认配置](../../config/default.yaml)。
 
 ```powershell
 .\.venv\Scripts\python.exe -B -m src.cli train-3dws-encoder-decoder --data output/3dworldsimulator --output output/training/3dws-encoder-decoder --device cpu

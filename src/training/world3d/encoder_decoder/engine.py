@@ -19,10 +19,9 @@ from src.model.world3d.encoder_decoder import PointCloudAutoencoder
 from src.model.world3d.encoder_decoder.checks import validate_cloud
 from src.model.world3d.encoder_decoder.losses import (PointTargets, augmented_view, consistency_loss,
                                                       reconstruction_terms)
-from src.model.world3d.encoder_decoder.model import normalize_xyz
 
 
-VERSION = 7
+VERSION = 8
 
 
 def select_device(name):
@@ -65,8 +64,8 @@ def _batch(dataset, indices, device, sizes):
     for index in indices:
         xyz, rgb, bounds = (torch.from_numpy(value) for value in dataset[int(index)])
         validate_cloud(xyz, rgb, bounds)
-        targets.append(PointTargets(normalize_xyz(xyz.float(), bounds.float()).to(device),
-                                    rgb.to(device), sizes))
+        targets.append(PointTargets(xyz.to(device=device, dtype=torch.float32), rgb.to(device), sizes,
+                                    bounds.to(device=device, dtype=torch.float32)))
     return targets
 
 
@@ -82,7 +81,7 @@ def _step(model, targets, settings, optimizer, profile=None):
     if training:
         optimizer.zero_grad(set_to_none=True)
     start = perf_counter()
-    inputs = [(target.xyz, target.input_rgb) for target in targets]
+    inputs = [(target.normalized_xyz, target.input_rgb) for target in targets]
     first = model.encode_normalized(*zip(*(augmented_view(*data, settings) if training else data
                                           for data in inputs)), profile=profile)
     second = (model.encode_normalized(*zip(*(augmented_view(*data, settings) for data in inputs)), profile=profile)
@@ -91,9 +90,10 @@ def _step(model, targets, settings, optimizer, profile=None):
     weights = settings["loss_weights"]
     reports = {}
     views = (first, second) if training else (first,)
+    bounds = torch.stack([target.bounds for target in targets])
     for latent in views:
         start = perf_counter()
-        outputs = model.decode(latent)
+        outputs = model.decode(latent, bounds)
         _elapsed(device, start, "decode", profile)
         start = perf_counter()
         terms, metrics = reconstruction_terms(outputs, targets, settings, profile=profile)

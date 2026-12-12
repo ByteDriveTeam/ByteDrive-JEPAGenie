@@ -15,18 +15,23 @@ import torch
 from torch.nn import functional as F
 from torch.utils.checkpoint import checkpoint
 
-from .model import rotation_matrix
+from .model import normalize_xyz, rotation_matrix, shortest_voxel_edge
 from .sparse import flat_index, grid_coordinates, voxel_coordinates
 
 
 class PointTargets:
     """从干净点云生成逐体素占用和有点邻域的 Gaussian 监督。"""
 
-    def __init__(self, xyz, rgb, sizes):
-        self.xyz, self.input_rgb = xyz, rgb
+    def __init__(self, xyz, rgb, sizes, bounds):
+        self.xyz = xyz.clamp(min=bounds[0], max=bounds[1])
+        self.bounds, self.input_rgb = bounds, rgb
+        self.normalized_xyz = normalize_xyz(self.xyz, bounds)
         self.rgb = rgb.float() / 255
         size = sizes[0]
-        coords = voxel_coordinates(xyz, size)
+        span = bounds[1] - bounds[0]
+        self.half_span = span.amax() * 0.5
+        self.edge = shortest_voxel_edge(span, size)
+        coords = voxel_coordinates(self.normalized_xyz, size)
         point_keys, self.inverse = flat_index(coords, size).unique(sorted=True, return_inverse=True)
         self.occupied = []
         for level, shape in reversed(list(enumerate(sizes))):
@@ -51,7 +56,7 @@ class PointTargets:
         self.background = background.reshape(size)
 
         # 匹配索引共用同一份目标，避免每个增强视图重复传输。
-        self.cpu_xyz = xyz.detach().cpu().numpy()
+        self.cpu_xyz = self.xyz.detach().cpu().numpy()
         self.cpu_point_neighbors = point_neighbors.cpu().numpy()
         self.cpu_gaussian_neighbors = self.gaussian_neighbors.cpu().numpy()
         inverse = self.inverse.cpu().numpy()
@@ -104,8 +109,10 @@ def coordinate_loss(centers, target):
     def gather(values, indices):
         return values[torch.as_tensor(np.concatenate(indices), device=values.device)]
 
-    return (F.mse_loss(gather(flat, gaussian_sources), gather(target.xyz, point_destinations))
-            + F.mse_loss(gather(flat, gaussian_destinations), gather(target.xyz, point_sources))) / 2
+    to_points = F.mse_loss(gather(flat, gaussian_sources), gather(target.xyz, point_destinations))
+    to_gaussians = F.mse_loss(gather(flat, gaussian_destinations), gather(target.xyz, point_sources))
+    # 用工作区最长半边归一化损失量级，各方向保持相同的米制权重。
+    return (to_points + to_gaussians) / (2 * target.half_span.square())
 
 
 def texture_sample(texture, uv):
@@ -169,9 +176,8 @@ def reconstruction_terms(decoded, targets, settings, profile=None):
         totals["coordinates"] += coordinate_loss(center, target)
         if profile is not None:
             profile["matching"] = profile.get("matching", 0.0) + perf_counter() - start
-        edge = 2 / max(background.shape)
         delta = center[:, :, None] - center[:, None, :]
-        distance = (delta.square().sum(-1) + 1e-12).sqrt() / edge
+        distance = ((delta / target.edge).square().sum(-1) + 1e-12).sqrt()
         diagonal = torch.eye(distance.shape[-1], device=distance.device, dtype=torch.bool)
         nearest = distance.masked_fill(diagonal, torch.inf).amin(-1)
         totals["uniformity"] += ((0.125 - nearest).relu().square() + (nearest - 0.375).relu().square()).mean()

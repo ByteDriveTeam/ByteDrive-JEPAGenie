@@ -14,7 +14,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-from .checks import validate_cloud, validate_latent
+from .checks import validate_cloud, validate_decode_bounds, validate_latent
 from .sparse import (PointBlock, SparseBlock, SparseDownsample, flat_index, grid_coordinates,
                      mean_by_index, point_neighborhood, voxel_coordinates)
 
@@ -45,6 +45,11 @@ def voxel_centers(size, reference):
     return (coordinates + 0.5) * (2 / reference.new_tensor(size)) - 1
 
 
+def shortest_voxel_edge(span, size):
+    """用最短米制体素边长作为任意旋转方向共用的尺度基准。"""
+    return (span / span.new_tensor(size)).amin(dim=-1)
+
+
 def pixel_shuffle_3d(values, channels):
     batch, _, x, y, z = values.shape
     return (values.reshape(batch, channels, 2, 2, 2, x, y, z)
@@ -60,7 +65,7 @@ def _record(device, start, name, profile):
 
 @dataclass
 class GaussianGrid:
-    """字段按预测体素排列为 [B,X,Y,Z,K,...]，纹理尾轴为 [U,V,RGB]。"""
+    """字段按 [B,X,Y,Z,K,...] 排列，中心和局部标准差以米计，旋转为世界系 wxyz。"""
 
     center: torch.Tensor
     scale: torch.Tensor
@@ -189,9 +194,10 @@ class PointCloudAutoencoder(nn.Module):
             normalized.append(normalize_xyz(points.float(), box.float()))
         return self.encode_normalized(normalized, rgb)
 
-    def decode(self, latent):
-        """全空间解码，二分类占用从 logits > 0 取得。"""
+    def decode(self, latent, bounds):
+        """给定米制工作区 [B,2,3]，解码米制 Gaussian 及四级占用 logits。"""
         validate_latent(latent, self.decoder_input.in_channels, self.sizes[-1])
+        validate_decode_bounds(bounds, latent.shape[0])
         features = F.gelu(self.decoder_input(latent))
         occupancy = []
         for level, (refine, head) in enumerate(zip(self.refine, self.occupancy)):
@@ -201,19 +207,25 @@ class PointCloudAutoencoder(nn.Module):
             occupancy.append(head(features)[:, 0])
         size = self.sizes[0]
         raw = self.splat_head(features).movedim(1, -1).unflatten(-1, (-1, 23))
-        anchor = voxel_centers(size, raw).reshape(*size, 1, 3)
-        offset = raw[..., :3].tanh()
+        dtype = torch.promote_types(torch.float32, torch.promote_types(raw.dtype, bounds.dtype))
+        bounds = bounds.to(device=raw.device, dtype=dtype)
+        geometry = raw[..., :10].to(dtype)
+        anchor = voxel_centers(size, geometry).reshape(*size, 1, 3)
+        offset = geometry[..., :3].tanh()
         # 避免饱和的 tanh 因体素边界取整落入两格之外。
         radius = 3 / anchor.new_tensor(size) - 4 * torch.finfo(anchor.dtype).eps
         # 边界两侧分别取可达距离，零偏移仍位于预测体素中心。
         left = (anchor + 1).minimum(radius)
         right = (1 - anchor).minimum(radius)
-        center = anchor + offset * torch.where(offset < 0, left, right)
-        edge = 2 / max(size)
-        tangent = edge * (0.05 + 0.70 * raw[..., 3:5].sigmoid())
-        thickness = 0.05 * edge + (tangent.amin(-1, keepdim=True) - 0.05 * edge) * raw[..., 5:6].sigmoid()
+        fractions = (anchor + offset * torch.where(offset < 0, left, right) + 1) * 0.5
+        lower, upper = bounds.unbind(dim=1)
+        center = torch.lerp(lower[:, None, None, None, None], upper[:, None, None, None, None], fractions)
+        edge = shortest_voxel_edge(upper - lower, size).reshape(-1, 1, 1, 1, 1, 1)
+        minimum = 0.05 * edge
+        tangent = minimum + 0.70 * edge * geometry[..., 3:5].sigmoid()
+        thickness = minimum + (tangent.amin(-1, keepdim=True) - minimum) * geometry[..., 5:6].sigmoid()
         scale = torch.cat((tangent, thickness), dim=-1)
-        rotation = unit_vectors(raw[..., 6:10])
+        rotation = unit_vectors(geometry[..., 6:10])
         opacity = raw[..., 10].sigmoid()
         texture = raw[..., 11:].sigmoid().unflatten(-1, (2, 2, 3))
         return DecoderOutput(tuple(occupancy), GaussianGrid(center, scale, rotation, opacity, texture))

@@ -71,7 +71,8 @@ def test_initial_fusion_shared_action_film_and_decoder_contract():
     assert all(block.film[-1].weight.grad.abs().sum() > 0 for block in model.blocks if block.film is not None)
     assert (model.query.grad.abs().sum(dim=-1) > 0).all()
     with torch.no_grad():
-        assert encoder.decode(result.detach()).occupancy[-1].shape == (1, 16, 16, 16)
+        bounds = torch.tensor([[[-.29, -.27, -.03], [.29, .27, .28]]])
+        assert encoder.decode(result.detach(), bounds).occupancy[-1].shape == (1, 16, 16, 16)
         block = model.blocks[0]
         block.film[-1].weight.normal_(std=0.01)
         modulation = block.film(condition)
@@ -393,7 +394,7 @@ def test_prepare_cache_and_train_four_stages(tmp_path):
     autoencoder = {**config["world3d_encoder_decoder"], "grid_size": [8, 8, 8], "latent_channels": 8}
     checkpoint = tmp_path / "encoder.pt"
     encoder = PointCloudAutoencoder(autoencoder)
-    torch.save({"kind": "world3d_encoder_decoder", "version": 7, "settings": autoencoder,
+    torch.save({"kind": "world3d_encoder_decoder", "version": 8, "settings": autoencoder,
                 "model": encoder.state_dict()}, checkpoint)
     settings = {**config["world3d_world_model"], "device": "cpu", "layers": 2, "epochs": 1,
                 "batch_size": 2, "accumulation_steps": 1, "data": str(data),
@@ -445,7 +446,7 @@ def test_prepare_cache_and_train_four_stages(tmp_path):
     checkpoint = tmp_path / "different-encoder.pt"
     with torch.no_grad():
         encoder.latent.bias.add_(.1)
-    torch.save({"kind": "world3d_encoder_decoder", "version": 7, "settings": autoencoder,
+    torch.save({"kind": "world3d_encoder_decoder", "version": 8, "settings": autoencoder,
                 "model": encoder.state_dict()}, checkpoint)
     different = prepare({**settings, "encoder_checkpoint": str(checkpoint)})
     assert different["manifest"] != prepared["manifest"] and different["reused"] == 0
