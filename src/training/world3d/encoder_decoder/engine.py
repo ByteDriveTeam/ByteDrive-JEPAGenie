@@ -22,6 +22,7 @@ from src.model.world3d.encoder_decoder.losses import (PointTargets, augmented_vi
 
 
 VERSION = 8
+TRAINING_OBJECTIVE_VERSION = 2
 
 
 def select_device(name):
@@ -140,6 +141,7 @@ def _evaluate(model, dataset, settings, device):
 
 def _atomic_checkpoint(path, model, optimizer, settings, manifest, progress, device):
     state = {"version": VERSION, "kind": "world3d_encoder_decoder",
+             "training_objective_version": TRAINING_OBJECTIVE_VERSION,
              "model": model.state_dict(), "optimizer": optimizer.state_dict(),
              "settings": settings, "manifest": manifest, "progress": progress,
              "cpu_rng": torch.get_rng_state(), "device": str(device),
@@ -178,6 +180,8 @@ def train(settings, resume=None):
     if resume is not None:
         path = _latest(output) if resume == "latest" else project_path(resume)
         saved = _load(path)
+        if saved.get("training_objective_version") != TRAINING_OBJECTIVE_VERSION:
+            raise ValueError("检查点训练目标与当前版本不兼容，请使用原训练代码续训")
         saved_channels = saved["settings"]["latent_channels"]
         if settings["latent_channels"] != saved_channels:
             raise ValueError(f"续训需设置 latent_channels: {saved_channels}，与检查点保持一致")

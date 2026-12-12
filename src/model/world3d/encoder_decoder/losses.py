@@ -29,7 +29,6 @@ class PointTargets:
         self.rgb = rgb.float() / 255
         size = sizes[0]
         span = bounds[1] - bounds[0]
-        self.half_span = span.amax() * 0.5
         self.edge = shortest_voxel_edge(span, size)
         coords = voxel_coordinates(self.normalized_xyz, size)
         point_keys, self.inverse = flat_index(coords, size).unique(sorted=True, return_inverse=True)
@@ -84,7 +83,7 @@ def complete_assignment(cost):
 
 
 def coordinate_loss(centers, target):
-    """在有点的 3³ 邻域内，将全部有效 Gaussian 和真实点双向匹配。"""
+    """在有点的 3³ 邻域内做米制双向匹配，并用体素单位计算坐标损失。"""
     cpu = centers.detach().cpu().numpy()
     slots = centers.shape[1]
     flat = centers.flatten(0, 1)
@@ -109,10 +108,11 @@ def coordinate_loss(centers, target):
     def gather(values, indices):
         return values[torch.as_tensor(np.concatenate(indices), device=values.device)]
 
-    to_points = F.mse_loss(gather(flat, gaussian_sources), gather(target.xyz, point_destinations))
-    to_gaussians = F.mse_loss(gather(flat, gaussian_destinations), gather(target.xyz, point_sources))
-    # 用工作区最长半边归一化损失量级，各方向保持相同的米制权重。
-    return (to_points + to_gaussians) / (2 * target.half_span.square())
+    # 沿用中心间距监督的最短体素边长，各轴上相同的米制误差得到相同权重。
+    to_points = (gather(flat, gaussian_sources) - gather(target.xyz, point_destinations)) / target.edge
+    to_gaussians = (gather(flat, gaussian_destinations) - gather(target.xyz, point_sources)) / target.edge
+    return 0.5 * (F.smooth_l1_loss(to_points, torch.zeros_like(to_points))
+                  + F.smooth_l1_loss(to_gaussians, torch.zeros_like(to_gaussians)))
 
 
 def texture_sample(texture, uv):

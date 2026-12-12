@@ -16,7 +16,7 @@ Occupancy targets follow point presence in each voxel. At the finest scale, an a
 
 ## Training and checkpoints
 
-Inference and resumption require an autoencoder v8 checkpoint. Train v8 from the original point-cloud archives with `train-3dws-encoder-decoder`, then regenerate the matching latent cache and train the predictor from stage 1. See the [training dependencies](../usage/setup.md#training-dependencies) and [default settings](../../config/default.yaml).
+The coordinate loss applies Smooth L1 to each matched residual in units of the shortest voxel edge. Inference requires an autoencoder v8 checkpoint. Resuming training also requires the same training objective as the checkpoint. Train v8 from the original point-cloud archives with `train-3dws-encoder-decoder`, then regenerate the matching latent cache and train the predictor from stage 1. See the [training dependencies](../usage/setup.md#training-dependencies) and [default settings](../../config/default.yaml).
 
 ```powershell
 .\.venv\Scripts\python.exe -B -m src.cli train-3dws-encoder-decoder --data output/3dworldsimulator --output output/training/3dws-encoder-decoder --device cpu

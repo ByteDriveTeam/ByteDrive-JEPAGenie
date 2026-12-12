@@ -187,7 +187,8 @@ def test_gaussian_axes_and_texture_are_in_world_meters():
     torch.testing.assert_close(coverage, (minimum_mass - mass).square().sum())
 
 
-def test_coordinate_loss_weights_equal_meter_offsets_equally():
+@pytest.mark.parametrize("offset_voxels, penalty, slope", [(0., 0., 0.), (.5, .125, .5), (2., 1.5, 1.)])
+def test_coordinate_loss_uses_shortest_voxel_edge_for_all_axes(offset_voxels, penalty, slope):
     pytest.importorskip("scipy")
     cfg = settings()
     sizes = PointCloudAutoencoder(cfg).sizes
@@ -195,8 +196,12 @@ def test_coordinate_loss_weights_equal_meter_offsets_equally():
     xyz = torch.tensor([[.5, .25, .125]])
     target = PointTargets(xyz, torch.zeros(1, 3, dtype=torch.uint8), sizes, bounds)
     centers = xyz.expand(len(target.gaussian_keys), 1, 3)
-    losses = torch.stack([coordinate_loss(centers + offset, target) for offset in torch.eye(3) / 64])
-    torch.testing.assert_close(losses, torch.full_like(losses, (1 / 64 / .5)**2 / 3))
+    edge = .25 / 8
+    offsets = (torch.eye(3) * (offset_voxels * edge)).requires_grad_()
+    losses = torch.stack([coordinate_loss(centers + offset, target) for offset in offsets])
+    torch.testing.assert_close(losses, torch.full_like(losses, penalty / 3))
+    (gradients,) = torch.autograd.grad(losses.sum(), offsets)
+    torch.testing.assert_close(gradients, torch.eye(3) * (slope / (3 * edge)))
 
 
 @pytest.mark.parametrize("channels", [8, 16])
@@ -349,6 +354,12 @@ def test_epoch_rotation_mid_epoch_resume_and_reload(tmp_path):
     model = load_model(continued["checkpoint"], "cpu")
     assert (model.decode(torch.zeros(1, 16, 1, 1, 1), torch.tensor([bounds])).gaussians.opacity.shape
             == (1, 8, 8, 8, 2))
+    previous_objective = tmp_path / "previous_objective.pt"
+    del left["training_objective_version"]
+    torch.save(left, previous_objective)
+    assert load_model(previous_objective, "cpu").decoder_input.in_channels == 16
+    with pytest.raises(ValueError, match="训练目标与当前版本不兼容"):
+        train(cfg, resume=previous_objective)
     legacy = tmp_path / "legacy.pt"
     torch.save({"kind": "world3d_encoder_decoder", "version": 7}, legacy)
     with pytest.raises(ValueError, match="版本 7.*当前版本为 v8"):

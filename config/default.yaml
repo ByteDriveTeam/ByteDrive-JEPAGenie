@@ -431,7 +431,8 @@ world3d_encoder_decoder:
   color_chunk: 256
   background_opacity: 0.01
   minimum_mass: 0.25  # 真实点处的最低 Gaussian 核响应
-  loss_weights: {occupancy: 1.0, coordinates: 1.0, color: 1.0, uniformity: 0.1,
+  # coordinates 对最短体素边长归一化后的匹配残差使用 Smooth L1。
+  loss_weights: {occupancy: 1.0, coordinates: 2.0, color: 1.0, uniformity: 0.1,
                  continuity: 0.1, background: 1.0, consistency: 0.1}
 
 # 3DWS 预测器。离线编码和训练分别指定 Encoder 权重与缓存 manifest。

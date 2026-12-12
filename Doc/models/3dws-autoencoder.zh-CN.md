@@ -16,7 +16,7 @@
 
 ## 训练与检查点
 
-推理和续训使用自编码器 v8 检查点。使用 `train-3dws-encoder-decoder` 从原始点云归档训练 v8，再生成匹配的 latent 缓存，并从第 1 阶段训练预测器。参见[训练依赖](../usage/setup.zh-CN.md#训练依赖)和[默认配置](../../config/default.yaml)。
+坐标损失对以最短体素边长为单位的匹配残差计算 Smooth L1。推理使用自编码器 v8 检查点，续训还要求训练目标与检查点一致。使用 `train-3dws-encoder-decoder` 从原始点云归档训练 v8，再生成匹配的 latent 缓存，并从第 1 阶段训练预测器。参见[训练依赖](../usage/setup.zh-CN.md#训练依赖)和[默认配置](../../config/default.yaml)。
 
 ```powershell
 .\.venv\Scripts\python.exe -B -m src.cli train-3dws-encoder-decoder --data output/3dworldsimulator --output output/training/3dws-encoder-decoder --device cpu

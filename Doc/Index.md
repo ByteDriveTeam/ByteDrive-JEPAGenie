@@ -132,11 +132,11 @@
 - `src/model/world3d/encoder_decoder/checks/__init__.py` — 校验点云、latent 与解码工作区输入。
 - `src/model/world3d/encoder_decoder/sparse.py` — 实现体素内点卷积、稀疏深度卷积和稀疏降采样。
 - `src/model/world3d/encoder_decoder/model.py` — 实现非空 GAP 条件填充、稠密 latent 和带局部纹理的米制全网格 Gaussian 解码。
-- `src/model/world3d/encoder_decoder/losses.py` — 计算四级占用、米制 Gaussian 邻域重建、背景监督与增强一致性。
+- `src/model/world3d/encoder_decoder/losses.py` — 计算四级占用、Gaussian 邻域匹配与体素单位坐标损失、颜色、背景及增强一致性。
 - `src/training/world3d/__init__.py` — 标识 3DWS 训练组件包。
 - `src/training/world3d/encoder_decoder/__init__.py` — 导出点云自编码器训练、设备选择和检查点加载接口。
-- `src/training/world3d/encoder_decoder/engine.py` — 管理训练、验证、五份 epoch 检查点轮换和断点恢复。
-- `tests/world3d/test_encoder_decoder.py` — 验证稀疏数值、米制 Gaussian 几何与邻域监督、占用标签和确定性 CPU 续训。
+- `src/training/world3d/encoder_decoder/engine.py` — 管理训练、验证、五份 epoch 检查点轮换和同训练目标的断点恢复。
+- `tests/world3d/test_encoder_decoder.py` — 验证稀疏数值、米制 Gaussian 几何、体素单位坐标损失、邻域监督和确定性 CPU 续训。
 
 ## 3DWS 动作条件预测器
 
