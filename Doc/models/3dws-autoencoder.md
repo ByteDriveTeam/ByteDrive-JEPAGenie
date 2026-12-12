@@ -10,13 +10,13 @@ The 3DWS autoencoder trains on completed original `world3d` episodes. Each sampl
 
 ## Model input and output
 
-`PointCloudAutoencoder.encode(xyz, rgb, bounds)` maps variable-length clouds into per-voxel unit-normalized latent vectors, with default shape `[B,32,6,6,3]`. `decode(latent, bounds)` takes a `[B,2,3]` tensor of workspace bounds and predicts occupancy at four scales. At the highest resolution it emits textured Gaussians with centers and local standard deviations in meters and rotations in the world coordinate frame.
+`PointCloudAutoencoder.encode(xyz, rgb, bounds)` pools point features by mean and max within each occupied voxel. It uses a `32→64→96→128` sparse backbone and three convolutions on the coarsest grid. RMSNorm follows the latent projection at each voxel, giving the default shape `[B,64,6,6,3]`. `decode(latent, bounds)` takes a `[B,2,3]` tensor of workspace bounds and predicts occupancy at four scales. At the highest resolution it emits textured Gaussians with centers and local standard deviations in meters and rotations in the world coordinate frame.
 
 Occupancy targets follow point presence in each voxel. At the finest scale, an anchor contributes Gaussians to reconstruction whenever its `3×3×3` neighborhood contains a target point. Anchors with an entirely point-free neighborhood receive only the Gaussian background loss, with near-zero opacity and white texture.
 
 ## Training and checkpoints
 
-The coordinate loss applies Smooth L1 to each matched residual in units of the shortest voxel edge. Inference requires an autoencoder v8 checkpoint. Resuming training also requires the same training objective as the checkpoint. Train v8 from the original point-cloud archives with `train-3dws-encoder-decoder`, then regenerate the matching latent cache and train the predictor from stage 1. See the [training dependencies](../usage/setup.md#training-dependencies) and [default settings](../../config/default.yaml).
+The coordinate loss applies Smooth L1 to each matched residual in units of the shortest voxel edge. Inference requires an autoencoder v9 checkpoint. Resuming training also requires training objective v3. Train v9 from the original point-cloud archives with `train-3dws-encoder-decoder`, then generate the matching v4 latent cache and train the predictor from stage 1. See the [training dependencies](../usage/setup.md#training-dependencies) and [default settings](../../config/default.yaml).
 
 ```powershell
 .\.venv\Scripts\python.exe -B -m src.cli train-3dws-encoder-decoder --data output/3dworldsimulator --output output/training/3dws-encoder-decoder --device cpu

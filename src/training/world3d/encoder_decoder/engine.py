@@ -21,8 +21,8 @@ from src.model.world3d.encoder_decoder.losses import (PointTargets, augmented_vi
                                                       reconstruction_terms)
 
 
-VERSION = 8
-TRAINING_OBJECTIVE_VERSION = 2
+VERSION = 9
+TRAINING_OBJECTIVE_VERSION = 3
 
 
 def select_device(name):

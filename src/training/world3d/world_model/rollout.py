@@ -1,7 +1,7 @@
 """实现教师强制与自回归、两步截断反传及 FP32 显存探测。
 
 模块: src/training/world3d/world_model/rollout.py
-依赖: torch, config, src.model.world3d.encoder_decoder, src.training.precision
+依赖: torch, config, src.training.precision
 读取配置: world3d_world_model（经参数传入）
 对外接口: noisy_history, rollout, epoch_precision, calibrate_batch
 """
@@ -12,7 +12,6 @@ from math import ceil, sqrt
 import torch
 
 from config.checks.world3d_world_model import HISTORY_FRAMES, TEACHER_FORCING_STAGES
-from src.model.world3d.encoder_decoder import unit_vectors
 from src.training.precision import fp32_math, select_batch
 
 
@@ -26,12 +25,12 @@ def noisy_history(history, step, total, settings):
         sigma = maximum * step / (ramp - 1)
     else:
         sigma = torch.rand((len(history), 1, 1, 1, 1, 1), device=history.device) * maximum
-    noise = torch.randn_like(history) * (sigma / sqrt(history.shape[2]))
-    return unit_vectors((history + noise).movedim(2, -1)).movedim(-1, 2)
+    voxel_rms = torch.linalg.vector_norm(history.float(), dim=2, keepdim=True) / sqrt(history.shape[2])
+    return history + torch.randn_like(history) * (sigma * voxel_rms)
 
 
 def _distance(prediction, target):
-    return 1 - (prediction * target).sum(dim=1).flatten(1).mean(dim=1)
+    return (prediction.float() - target.float()).square().flatten(1).mean(dim=1) * 0.5
 
 
 def rollout(model, history, targets, actions, precision, group_samples=None, *, teacher_forcing=False, augment=None):

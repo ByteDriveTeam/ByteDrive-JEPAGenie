@@ -200,8 +200,8 @@ def reconstruction_terms(decoded, targets, settings, profile=None):
 
 
 def consistency_loss(first, second, targets):
-    """对有目标的潜空间位置和空位置分别平均。"""
-    difference = 1 - (first * second).sum(1).clamp(-1, 1)
+    """分别平均占用和空 latent 位置的半均方误差。"""
+    difference = (first.float() - second.float()).square().mean(dim=1) * 0.5
     mask = torch.stack([target.occupied[0] for target in targets])
     count = mask.flatten(1).sum(1)
     empty = mask[0].numel() - count

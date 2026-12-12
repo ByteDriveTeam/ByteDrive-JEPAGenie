@@ -3,7 +3,7 @@
 模块: src/model/world3d/encoder_decoder/sparse.py
 依赖: torch
 读取配置: —
-对外接口: voxel_coordinates, point_neighborhood, PointBlock, SparseBlock, SparseDownsample
+对外接口: voxel_coordinates, point_neighborhood, pool_points, PointBlock, SparseBlock, SparseDownsample
 """
 
 from itertools import product
@@ -33,6 +33,14 @@ def mean_by_index(features, index, count):
     population = torch.bincount(index, minlength=count).to(features.dtype)
     sums = features.new_zeros((count, features.shape[-1])).index_add(0, index, features)
     return sums / population[:, None].clamp_min(1)
+
+
+def pool_points(features, inverse, count):
+    """按非空体素计算逐通道均值和最大值，并沿通道拼接。"""
+    mean = mean_by_index(features, inverse, count)
+    maximum = torch.full_like(mean, -torch.inf).scatter_reduce(
+        0, inverse[:, None].expand_as(features), features, reduce="amax", include_self=False)
+    return torch.cat((mean, maximum), dim=-1)
 
 
 _POINT_NEIGHBORS = 16

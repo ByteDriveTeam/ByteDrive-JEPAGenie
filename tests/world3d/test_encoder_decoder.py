@@ -15,8 +15,9 @@ from data import ArrayArchiveWriter
 from data.world3d import split_episodes
 from src.model.world3d.encoder_decoder import PointCloudAutoencoder
 from src.model.world3d.encoder_decoder import sparse
-from src.model.world3d.encoder_decoder.losses import (PointTargets, complete_assignment, coordinate_loss,
-                                                      point_color, reconstruction_terms, texture_sample)
+from src.model.world3d.encoder_decoder.losses import (PointTargets, complete_assignment, consistency_loss,
+                                                      coordinate_loss, point_color, reconstruction_terms,
+                                                      texture_sample)
 from src.model.world3d.encoder_decoder.model import normalize_xyz, pixel_shuffle_3d, rotation_matrix
 from src.model.world3d.encoder_decoder.sparse import (PointBlock, SparseBlock, SparseDownsample, flat_index,
                                                      point_neighborhood, voxel_coordinates)
@@ -97,10 +98,9 @@ def test_point_layout_gap_and_full_decode():
     model = PointCloudAutoencoder(cfg)
     assert [block.kernel[2].out_features for block in model.point_blocks] == [8, 8, 16, 16]
     assert (model.point_expand.in_features, model.point_expand.out_features) == (8, 16)
-    assert (model.voxel_projection.in_features, model.voxel_projection.out_features) == (16, 8)
     assert [len(stage) for stage in model.sparse] == [1, 1, 4, 1]
     assert [[block.kernel.shape for block in stage] for stage in model.sparse] == [
-        [(343, 8)], [(343, 16)], [(27, 64)] * 4, [(27, 128)]
+        [(343, 32)], [(343, 64)], [(27, 96)] * 4, [(27, 128)]
     ]
     assert [[block.depthwise.kernel_size[0] for block in stage] for stage in model.refine] == [
         [3] * 2, [3] * 4, [7] * 3, [7] * 2
@@ -113,24 +113,26 @@ def test_point_layout_gap_and_full_decode():
     other = xyz.clone()
     other[1, 1] += .05
     rgb = torch.full((2, 3), 128, dtype=torch.uint8)
-    last, fills, edges = [], [], []
+    last, fills, edges, projections = [], [], [], []
     first_hook = model.sparse[-1][-1].register_forward_hook(lambda _module, _args, result: last.append(result))
     second_hook = model.fill.register_forward_pre_hook(lambda _module, args: fills.append(args[0]))
     point_hook = model.point_blocks[0].register_forward_pre_hook(lambda _module, args: edges.append(args[1:]))
-    latent = model.encode_normalized([xyz, other, xyz[:0]], [rgb, rgb, rgb[:0]])
+    with model.latent.register_forward_hook(lambda _module, _args, result: projections.append(result)):
+        latent = model.encode_normalized([xyz, other, xyz[:0]], [rgb, rgb, rgb[:0]])
     first_hook.remove()
     second_hook.remove()
     point_hook.remove()
     src, dest, delta = edges[0]
     assert set(zip(src.tolist(), dest.tolist())) == {(0, 0), (1, 0), (0, 1), (1, 1)}
     torch.testing.assert_close(delta, 8 * (xyz[src] - xyz[dest]))
-    assert latent.shape == (3, 32, 2, 2, 2)
+    assert latent.shape == (3, 64, 2, 2, 2) and latent.dtype == torch.float32
     assert not torch.allclose(latent[0], latent[1])
     torch.testing.assert_close(fills[0][:, :128], last[0].mean(0).expand(len(fills[0]), -1))
     assert not fills[2][:, :128].any()
-    torch.testing.assert_close(latent.norm(dim=1), torch.ones(3, 2, 2, 2))
+    raw = projections[0]
+    torch.testing.assert_close(latent, raw / (raw.square().mean(dim=1, keepdim=True) + 1e-5).sqrt())
     decoded = model.decode(torch.zeros_like(latent), bounds.expand(3, -1, -1))
-    with pytest.raises(ValueError, match=r"\[B,32,2,2,2\]"):
+    with pytest.raises(ValueError, match=r"\[B,64,2,2,2\]"):
         model.decode(torch.zeros(1, 8, 2, 2, 2), bounds[None])
     with pytest.raises(ValueError, match=r"\[3,2,3\]"):
         model.decode(torch.zeros_like(latent), bounds[None])
@@ -143,6 +145,54 @@ def test_point_layout_gap_and_full_decode():
     assert gs.texture.shape == (3, 16, 16, 16, 2, 2, 2, 3)
     assert (gs.scale > 0).all() and (gs.scale[..., 2] <= gs.scale[..., :2].amin(-1)).all()
     torch.testing.assert_close(gs.rotation.norm(dim=-1), torch.ones_like(gs.opacity))
+
+
+def test_point_pooling_separates_adjacent_voxels_and_preserves_negative_max():
+    xyz = torch.tensor([[-.95, -.95, -.95], [-.9, -.95, -.95], [-.7, -.95, -.95]])
+    shape = (8, 8, 8)
+    keys, inverse = flat_index(voxel_coordinates(xyz, shape), shape).unique(return_inverse=True)
+    features = torch.tensor([[-3., -1.], [-2., -5.], [-8., -6.]], requires_grad=True)
+    pooled = sparse.pool_points(features, inverse, len(keys))
+    torch.testing.assert_close(pooled, torch.tensor([[-2.5, -3., -2., -1.], [-8., -6., -8., -6.]]))
+    pooled.sum().backward()
+    torch.testing.assert_close(features.grad, torch.tensor([[.5, 1.5], [1.5, .5], [2., 2.]]))
+
+
+def test_third_fusion_layer_carries_local_context_and_normalizes_after_projection(monkeypatch):
+    model = PointCloudAutoencoder({**settings(), "grid_size": [32, 8, 8]})
+    assert len(model.fuse) == 3
+    assert all(conv.kernel_size == (3, 3, 3) and conv.padding == (1, 1, 1) for conv in model.fuse)
+    dense = torch.zeros(128, 4, 1, 1)
+    dense[0, 0] = 2
+    monkeypatch.setattr(model, "_encode_one", lambda *_args: dense)
+    with torch.no_grad():
+        for conv in model.fuse:
+            conv.bias.zero_()
+            conv.weight.zero_()
+            conv.weight[0, 0, 0, 1, 1] = 1
+        model.latent.weight.zero_()
+        model.latent.weight[0, 0, 0, 0, 0] = 1
+        model.latent.bias.zero_()
+        latents = model.encode_normalized([None], [None])
+    transferred = F.gelu(F.gelu(F.gelu(torch.tensor(2.))))
+    expected = transferred / (transferred.square() / 64 + 1e-5).sqrt()
+    torch.testing.assert_close(latents[0, 0, 3, 0, 0], expected)
+    with torch.no_grad():
+        model.fuse[2].weight.zero_()
+    without_third_hop = model.encode_normalized([None], [None])
+    assert not without_third_hop[:, :, 3].any()
+    without_third_hop[:, 0, 3].sum().backward()
+    torch.testing.assert_close(model.latent.bias.grad[0], torch.tensor(1e-5).rsqrt())
+
+
+def test_consistency_half_mse_balances_occupied_and_empty_voxels():
+    target = PointTargets(torch.tensor([[-.96, -.96, -.96]]), torch.zeros(1, 3, dtype=torch.uint8),
+                          [(16, 16, 16), (8, 8, 8), (4, 4, 4), (2, 2, 2)], UNIT_BOUNDS)
+    first = torch.ones(1, 64, 2, 2, 2)
+    second = first + torch.where(target.occupied[0], 2., 4.)
+    result = consistency_loss(first, second, [target])
+    torch.testing.assert_close(result, torch.tensor(5.))
+    torch.testing.assert_close(consistency_loss(first, first, [target]), torch.zeros(()))
 
 
 @torch.no_grad()
@@ -160,7 +210,8 @@ def test_gaussian_axes_and_texture_are_in_world_meters():
     geometry[:, 11:] = torch.linspace(-2, 2, 12)
 
     other = 2 * bounds + torch.tensor([.25, .125, -.25])
-    fields = model.decode(torch.zeros(2, 32, *model.sizes[-1]), torch.stack((bounds, other))).gaussians
+    latent = torch.zeros(2, model.decoder_input.in_channels, *model.sizes[-1])
+    fields = model.decode(latent, torch.stack((bounds, other))).gaussians
     centers, scale, rotation, opacity, texture = (
         value[:, 0, 0, 0] for value in (fields.center, fields.scale, fields.rotation, fields.opacity, fields.texture)
     )
@@ -233,7 +284,7 @@ def test_assignment_texture_and_empty_supervision():
     cfg = settings()
     model = PointCloudAutoencoder(cfg)
     target = PointTargets(torch.empty(0, 3), torch.empty(0, 3, dtype=torch.uint8), model.sizes, UNIT_BOUNDS)
-    outputs = model.decode(torch.zeros(1, 32, 1, 1, 1), UNIT_BOUNDS[None])
+    outputs = model.decode(torch.zeros(1, cfg["latent_channels"], 1, 1, 1), UNIT_BOUNDS[None])
     terms, _ = reconstruction_terms(outputs, [target], cfg)
     assert terms["background"] > 0 and terms["occupancy"] > 0
     assert all(terms[name] == 0 for name in ("coordinates", "color", "uniformity", "continuity"))
@@ -255,7 +306,7 @@ def test_neighboring_empty_anchors_receive_only_reconstruction_supervision():
     assert target.background.sum() == 8**3 - 8
 
     with torch.no_grad():
-        outputs = model.decode(torch.zeros(1, 32, 1, 1, 1), UNIT_BOUNDS[None])
+        outputs = model.decode(torch.zeros(1, cfg["latent_channels"], 1, 1, 1), UNIT_BOUNDS[None])
         center = outputs.gaussians.center.clone()
         center[adjacent] = xyz + .03
     fields = replace(outputs.gaussians,
@@ -283,7 +334,8 @@ def test_gaussian_centers_can_match_across_neighboring_voxels():
     model.splat_head.weight.zero_()
     offset = torch.full((3,), 2 / 3).atanh()
     model.splat_head.bias.view(2, 23)[:, :3].copy_(torch.stack((offset, -offset)))
-    gaussian = model.decode(torch.zeros(1, 32, 1, 1, 1), UNIT_BOUNDS[None]).gaussians
+    latent = torch.zeros(1, model.decoder_input.in_channels, 1, 1, 1)
+    gaussian = model.decode(latent, UNIT_BOUNDS[None]).gaussians
     xyz = torch.tensor([[-.125, -.125, -.125], [.125, .125, .125]])
     target = PointTargets(xyz, torch.zeros((2, 3), dtype=torch.uint8), model.sizes, UNIT_BOUNDS)
     nearest_point = (torch.from_numpy(target.cpu_point_neighbors) == 0).any(dim=1).logical_not().long()
@@ -300,7 +352,7 @@ def test_gaussian_centers_can_match_across_neighboring_voxels():
     torch.testing.assert_close(gaussian.center[0, 7, 7, 7, 0], near_edge)
     model.splat_head.bias.view(2, 23)[0, :3].fill_(20)
     model.splat_head.bias.view(2, 23)[1, :3].fill_(-20)
-    centers = model.decode(torch.zeros(1, 32, 1, 1, 1), UNIT_BOUNDS[None]).gaussians.center[0]
+    centers = model.decode(latent, UNIT_BOUNDS[None]).gaussians.center[0]
     anchors = torch.stack(torch.meshgrid(*[torch.arange(8)] * 3, indexing="ij"), dim=-1)
     assert (centers.abs() <= 1).all()
     assert ((voxel_coordinates(centers, (8, 8, 8)) - anchors[..., None, :]).abs() <= 1).all()
@@ -342,7 +394,8 @@ def test_epoch_rotation_mid_epoch_resume_and_reload(tmp_path):
     uninterrupted = train({**cfg, "max_steps": 0, "output": str(tmp_path / "baseline")})
     left = torch.load(continued["checkpoint"], weights_only=True)
     right = torch.load(uninterrupted["checkpoint"], weights_only=True)
-    assert left["version"] == right["version"] == 8
+    assert left["version"] == right["version"] == 9
+    assert left["training_objective_version"] == right["training_objective_version"] == 3
     assert left["settings"]["latent_channels"] == 16
     assert continued["step"] == uninterrupted["step"] == 12
     assert all(torch.equal(tensor, right["model"][name]) for name, tensor in left["model"].items())
@@ -355,14 +408,14 @@ def test_epoch_rotation_mid_epoch_resume_and_reload(tmp_path):
     assert (model.decode(torch.zeros(1, 16, 1, 1, 1), torch.tensor([bounds])).gaussians.opacity.shape
             == (1, 8, 8, 8, 2))
     previous_objective = tmp_path / "previous_objective.pt"
-    del left["training_objective_version"]
+    left["training_objective_version"] = 2
     torch.save(left, previous_objective)
     assert load_model(previous_objective, "cpu").decoder_input.in_channels == 16
     with pytest.raises(ValueError, match="训练目标与当前版本不兼容"):
         train(cfg, resume=previous_objective)
     legacy = tmp_path / "legacy.pt"
-    torch.save({"kind": "world3d_encoder_decoder", "version": 7}, legacy)
-    with pytest.raises(ValueError, match="版本 7.*当前版本为 v8"):
+    torch.save({"kind": "world3d_encoder_decoder", "version": 8}, legacy)
+    with pytest.raises(ValueError, match="版本 8.*当前版本为 v9"):
         train(cfg, resume=legacy)
-    with pytest.raises(ValueError, match="版本 7.*当前版本为 v8"):
+    with pytest.raises(ValueError, match="版本 8.*当前版本为 v9"):
         load_model(legacy, "cpu")

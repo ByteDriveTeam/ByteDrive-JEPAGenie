@@ -10,13 +10,13 @@
 
 ## 模型输入与输出
 
-`PointCloudAutoencoder.encode(xyz, rgb, bounds)` 将变长点云映射为逐体素单位归一化 latent，默认形状 `[B,32,6,6,3]`。`decode(latent, bounds)` 接收 `[B,2,3]` 工作区边界张量，预测四级占用，并在最高分辨率输出带纹理的 Gaussian。中心与局部标准差以米计，旋转定义在世界坐标系中。
+`PointCloudAutoencoder.encode(xyz, rgb, bounds)` 在各非空体素内对点特征取均值和最大值，使用 `32→64→96→128` 的稀疏主干和最粗网格的三层卷积，最后在 latent 投影后做逐体素 RMSNorm。默认输出形状为 `[B,64,6,6,3]`。`decode(latent, bounds)` 接收 `[B,2,3]` 工作区边界张量，预测四级占用，并在最高分辨率输出带纹理的 Gaussian。中心与局部标准差以米计，旋转定义在世界坐标系中。
 
 占用标签由各体素的实际落点决定。在最高分辨率，`3×3×3` 邻域只要有点，锚体素的 Gaussian 就参与重建。整个邻域无点的锚体素只受 GS 背景监督，目标是近零不透明度和白色纹理。
 
 ## 训练与检查点
 
-坐标损失对以最短体素边长为单位的匹配残差计算 Smooth L1。推理使用自编码器 v8 检查点，续训还要求训练目标与检查点一致。使用 `train-3dws-encoder-decoder` 从原始点云归档训练 v8，再生成匹配的 latent 缓存，并从第 1 阶段训练预测器。参见[训练依赖](../usage/setup.zh-CN.md#训练依赖)和[默认配置](../../config/default.yaml)。
+坐标损失对以最短体素边长为单位的匹配残差计算 Smooth L1。推理使用自编码器 v9 检查点，续训还要求检查点使用训练目标 v3。使用 `train-3dws-encoder-decoder` 从原始点云归档训练 v9，再生成匹配的 v4 latent 缓存，并从第 1 阶段训练预测器。参见[训练依赖](../usage/setup.zh-CN.md#训练依赖)和[默认配置](../../config/default.yaml)。
 
 ```powershell
 .\.venv\Scripts\python.exe -B -m src.cli train-3dws-encoder-decoder --data output/3dworldsimulator --output output/training/3dws-encoder-decoder --device cpu

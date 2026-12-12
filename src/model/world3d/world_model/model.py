@@ -12,7 +12,7 @@ from torch.nn import functional as F
 
 from config.checks.world3d_world_model import HISTORY_FRAMES
 from src.model.meanflow.layers import FeedForward
-from src.model.world3d.encoder_decoder import unit_vectors
+from src.model.world3d.encoder_decoder import normalize_latent
 
 from .checks import validate_inputs
 
@@ -155,7 +155,7 @@ class Block(nn.Module):
 
 
 class WorldModel(nn.Module):
-    """用八帧观测和当前双臂动作条件预测下一帧的逐体素单位向量。"""
+    """用八帧观测和当前双臂动作条件预测逐体素 RMS 归一化的下一帧 latent。"""
 
     def __init__(self, settings, latent_channels, grid_size):
         super().__init__()
@@ -203,7 +203,7 @@ class WorldModel(nn.Module):
             raise ValueError(f"memory 需要 {layers} 个与 history 同设备的 FP32 状态，形状为 {state_shape}")
         features, next_memory = self._features(history, actions, batch_steps, memory)
         query = features[:, -1]
-        latents = unit_vectors(self.head(self.norm(query)).float())
+        latents = normalize_latent(self.head(self.norm(query)))
         predictions = latents.transpose(1, 2).reshape(*batch_steps, self.latent_channels, *self.grid_size)
         return predictions, next_memory
 

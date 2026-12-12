@@ -25,8 +25,8 @@ from data import ArrayArchiveReader
 from .point_clouds import RGB, XYZ
 
 
-CACHE_VERSION = 3
-V3_WINDOW_COUNTS_AT = (1, 1, 8, 16)
+CACHE_VERSION = 4
+WINDOW_COUNTS_AT = (1, 1, 8, 16)
 CARTESIAN_ACTION = "robot/cartesian_action"
 
 
@@ -108,7 +108,7 @@ def _timeline(reader, entry):
     starts = np.flatnonzero(horizon > 0)
     if not len(starts):
         return None
-    horizon = np.minimum(horizon[starts], V3_WINDOW_COUNTS_AT[-1])
+    horizon = np.minimum(horizon[starts], WINDOW_COUNTS_AT[-1])
     windows = np.column_stack((starts, horizon))
     conditions = np.zeros((len(indices), 2, ACTION_CONDITION_DIM), dtype=np.float32)
     conditions[pairs + 1] = action_conditions(commands[pairs], commands[pairs + 1], entry["bounds"])
@@ -124,13 +124,13 @@ def _window_lengths(rows, count, path):
     starts = rows[:, 0].astype(np.int64)
     if starts[0] < 0 or starts[-1] >= count or np.any(starts[1:] <= starts[:-1]):
         raise ValueError(f"latent 缓存窗口起点无效: {path}")
-    # v3 保留每个有效起点，连续起点的数量给出裁剪前的完整预测长度。
+    # 保留每个有效起点，连续起点的数量给出裁剪前的完整预测长度。
     positions = np.arange(len(starts))
     breaks = np.append(np.diff(starts) != 1, True)
     ends = np.minimum.accumulate(np.where(breaks, positions, len(starts))[::-1])[::-1]
     lengths = ends - positions + 1
     if (np.any(lengths > count - HISTORY_FRAMES - starts)
-            or not np.array_equal(rows[:, 1], np.minimum(lengths, V3_WINDOW_COUNTS_AT[-1]))):
+            or not np.array_equal(rows[:, 1], np.minimum(lengths, WINDOW_COUNTS_AT[-1]))):
         raise ValueError(f"latent 缓存窗口长度无效: {path}")
     return lengths
 
@@ -141,7 +141,7 @@ def _shard_entry(file, root, identity, specification):
             raise ValueError(f"latent 缓存身份不匹配: {file}")
         lengths = _window_lengths(handle["windows"][:], len(handle["frame_index"]), file)
     entry = {"file": file.relative_to(root).as_posix(), "identity": specification["group"],
-             "shard": identity, "windows": [int((lengths >= n).sum()) for n in V3_WINDOW_COUNTS_AT]}
+             "shard": identity, "windows": [int((lengths >= n).sum()) for n in WINDOW_COUNTS_AT]}
     return entry, lengths
 
 
@@ -247,7 +247,7 @@ class LatentWindows(AbstractContextManager):
                         or handle["conditions"].shape != (count, 2, ACTION_CONDITION_DIM)):
                     raise ValueError(f"latent 缓存形状无效: {path}")
                 lengths = _window_lengths(rows, count, path)
-                if [int((lengths >= n).sum()) for n in V3_WINDOW_COUNTS_AT] != episode["windows"]:
+                if [int((lengths >= n).sum()) for n in WINDOW_COUNTS_AT] != episode["windows"]:
                     raise ValueError(f"latent 缓存窗口数与 manifest 不符: {path}")
                 starts = rows[lengths >= horizon, 0].astype(np.int64)
                 if len(starts):

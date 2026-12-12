@@ -3,7 +3,7 @@
 模块: src/model/world3d/encoder_decoder/model.py
 依赖: torch, .sparse, .checks
 读取配置: world3d_encoder_decoder
-对外接口: PointCloudAutoencoder, GaussianGrid, DecoderOutput, normalize_xyz, unit_vectors, rotation_matrix
+对外接口: PointCloudAutoencoder, GaussianGrid, DecoderOutput, normalize_xyz, normalize_latent, unit_vectors, rotation_matrix
 """
 
 from dataclasses import dataclass
@@ -16,12 +16,17 @@ from torch.nn import functional as F
 
 from .checks import validate_cloud, validate_decode_bounds, validate_latent
 from .sparse import (PointBlock, SparseBlock, SparseDownsample, flat_index, grid_coordinates,
-                     mean_by_index, point_neighborhood, voxel_coordinates)
+                     point_neighborhood, pool_points, voxel_coordinates)
 
 
 def normalize_xyz(xyz, bounds):
     """用回合工作区逐轴将米制世界坐标映射到 [-1,1]。"""
     return ((xyz - bounds[0]) * 2 / (bounds[1] - bounds[0]) - 1).clamp(-1, 1)
+
+
+def normalize_latent(values):
+    """沿末轴以 FP32 执行无仿射 RMSNorm。"""
+    return F.rms_norm(values.float(), (values.shape[-1],), eps=1e-5)
 
 
 def unit_vectors(values):
@@ -98,7 +103,7 @@ class DenseBlock(nn.Module):
 
 
 class PointCloudAutoencoder(nn.Module):
-    """仅用 RGB 点云学习稠密单位模长 latent。"""
+    """仅用 RGB 点云学习逐体素 RMS 归一化的稠密 latent。"""
 
     def __init__(self, settings):
         super().__init__()
@@ -112,8 +117,7 @@ class PointCloudAutoencoder(nn.Module):
         self.point_input = nn.Linear(9 + position_dim, 8)
         self.point_blocks = nn.ModuleList(PointBlock(channels) for channels in (8, 8, 16, 16))
         self.point_expand = nn.Linear(8, 16)
-        self.voxel_projection = nn.Linear(16, 8)
-        encoder_channels = (8, 16, 64, 128)
+        encoder_channels = (32, 64, 96, 128)
         self.sparse = nn.ModuleList(
             nn.ModuleList(SparseBlock(channels, expansion, kernel) for _ in range(depth))
             for channels, expansion, kernel, depth in zip(encoder_channels, (2, 2, 4, 4), (7, 7, 3, 3), (1, 1, 4, 1))
@@ -122,7 +126,7 @@ class PointCloudAutoencoder(nn.Module):
         coarsest = encoder_channels[-1]
         self.fill = nn.Sequential(nn.Linear(coarsest + position_dim, coarsest), nn.GELU(),
                                   nn.Linear(coarsest, coarsest))
-        self.fuse = nn.Conv3d(coarsest, coarsest, 3, padding=1)
+        self.fuse = nn.ModuleList(nn.Conv3d(coarsest, coarsest, 3, padding=1) for _ in range(3))
         latent_channels = settings["latent_channels"]
         self.latent = nn.Conv3d(coarsest, latent_channels, 1)
         channels = (256, 128, 64, 32)
@@ -157,7 +161,7 @@ class PointCloudAutoencoder(nn.Module):
                     features = self.point_expand(features)
             _record(xyz.device, start, "point_convolution", profile)
             start = perf_counter()
-            features = self.voxel_projection(mean_by_index(features, inverse, len(keys)))
+            features = pool_points(features, inverse, len(keys))
             for level, blocks in enumerate(self.sparse):
                 if level:
                     features, keys = self.down[level - 1](features, keys, self.sizes[level - 1])
@@ -166,8 +170,8 @@ class PointCloudAutoencoder(nn.Module):
             gap = features.mean(0)
             _record(xyz.device, start, "sparse_backbone", profile)
         else:
-            features = xyz.new_empty((0, self.fuse.in_channels))
-            gap = xyz.new_zeros(self.fuse.in_channels)
+            features = xyz.new_empty((0, self.latent.in_channels))
+            gap = xyz.new_zeros(self.latent.in_channels)
         size = self.sizes[-1]
         count = math.prod(size)
         empty = torch.ones(count, device=xyz.device, dtype=torch.bool)
@@ -183,8 +187,10 @@ class PointCloudAutoencoder(nn.Module):
         """训练入口接收已经归一化的变长点云视图。"""
         dense = torch.stack([self._encode_one(points, colors, profile)
                              for points, colors in zip(xyz, rgb, strict=True)])
-        values = self.latent(dense + F.gelu(self.fuse(dense)))
-        return unit_vectors(values.movedim(1, -1)).movedim(-1, 1)
+        for conv in self.fuse:
+            dense = dense + F.gelu(conv(dense))
+        values = self.latent(dense)
+        return normalize_latent(values.movedim(1, -1)).movedim(-1, 1)
 
     def encode(self, xyz, rgb, bounds):
         """接受三个等长批序列，输出 [B,latent_channels,X/8,Y/8,Z/8]。"""
