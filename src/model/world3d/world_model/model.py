@@ -10,7 +10,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-from config.checks.world3d_world_model import HISTORY_FRAMES
+from config.checks.world3d_world_model import ACTION_CONDITION_DIM, HISTORY_FRAMES
 from src.model.meanflow.layers import FeedForward
 from src.model.world3d.encoder_decoder import normalize_latent
 
@@ -20,6 +20,8 @@ from .checks import validate_inputs
 DIM = 256
 HEADS = 8
 HEAD_DIM = DIM // HEADS
+POSE_FOURIER_MULTIPLIERS = (1.0, 4.0, 16.0)
+CONDITION_FEATURE_DIM = 2 * ((ACTION_CONDITION_DIM - 1) * len(POSE_FOURIER_MULTIPLIERS) * 2 + 2)
 
 
 def _phase(coordinates, pairs_per_axis, base):
@@ -131,7 +133,7 @@ class Block(nn.Module):
         self.ffn_norm = nn.LayerNorm(DIM)
         self.ffn = FeedForward(DIM)
         self.memory = None if inject_action else TemporalMemory()
-        self.film = (nn.Sequential(nn.Linear(2 * (6 * 4 + 2), 64), nn.SiLU(), nn.Linear(64, 2 * DIM))
+        self.film = (nn.Sequential(nn.Linear(CONDITION_FEATURE_DIM, 64), nn.SiLU(), nn.Linear(64, 2 * DIM))
                      if inject_action else None)
         if self.film is not None:
             nn.init.zeros_(self.film[-1].weight)
@@ -168,7 +170,8 @@ class WorldModel(nn.Module):
         xyz = torch.cartesian_prod(*(torch.arange(side) for side in self.grid_size))
         self.query = nn.Parameter(torch.empty(len(xyz), DIM))
         nn.init.normal_(self.query, std=0.02)
-        self.register_buffer("bands", torch.pi * torch.tensor([1., 2.]), persistent=False)
+        bands = torch.pi * torch.tensor(POSE_FOURIER_MULTIPLIERS, dtype=torch.float32)
+        self.register_buffer("bands", bands, persistent=False)
         for axis, coordinates, pairs in (("space", xyz, HEAD_DIM // 6),
                                          ("time", torch.arange(HISTORY_FRAMES + 1)[:, None], HEAD_DIM // 2)):
             phase = _phase(coordinates, pairs, settings["rope_base"])
@@ -180,8 +183,8 @@ class WorldModel(nn.Module):
         query = self.query.to(historical.dtype).expand(historical.shape[0], 1, -1, -1)
         x = torch.cat((historical, query), dim=1)
         offset = _fourier(actions[..., :-1], self.bands)
-        gripper = actions[..., -1].float()
-        gripper_one_hot = torch.stack((1 - gripper, gripper), dim=-1)
+        gripper_target = actions[..., -1].float()
+        gripper_one_hot = torch.stack((1 - gripper_target, gripper_target), dim=-1)
         condition = torch.cat((offset, gripper_one_hot), dim=-1).flatten(-2)
         states, next_states = iter(memory), []
         for block in self.blocks:
@@ -222,6 +225,6 @@ class WorldModel(nn.Module):
         return predictions[:, 0], next_memory
 
     def forward(self, history, actions):
-        """历史为 [B,8,C,X,Y,Z]，当前动作为 [B,2,7]，每臂依次为平移差、旋转差、夹爪。"""
+        """用八帧历史和 [B,2,7] 的平移差、旋转差与夹爪二值目标预测下一帧。"""
         prediction, _ = self.forward_step(history, actions)
         return prediction

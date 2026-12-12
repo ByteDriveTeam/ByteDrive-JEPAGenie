@@ -6,7 +6,7 @@
 
 3DWS 动作条件预测器读取逐帧对齐的彩色点云和 `robot/cartesian_action`。预测 `z_{t+1}` 时，历史为 `z_{t-7}…z_t`，当前动作条件由 `a_{t-1}` 和 `a_t` 构造。多步训练每次向前滑动一帧并读取下一步的动作条件。教师强制补入真实 latent，自回归补入预测 latent。视频播放帧率与此时间轴无关。
 
-单步模型条件为 `float32[B,2,7]`，手臂顺序为左、右。尾轴依次为相邻命令平移差除以工作区边长（3 维）、相邻命令的世界系最短旋转向量除以 π（3 维），以及夹爪命令（1 维，开为 1、闭为 0）。数据入口 `data.world3d.latent_windows.action_conditions(previous, current, bounds)` 从原始命令目标生成该布局。
+单步模型条件为 `float32[B,2,7]`，手臂顺序为左、右。尾轴依次为相邻命令平移差除以工作区边长（3 维）、相邻命令的世界系最短旋转向量除以 π（3 维），以及当前积分区间的夹爪二值伺服目标（1 维，开为 1、闭为 0）。夹爪实测开度记录在 `robot/cartesian_state[..., 9]`，可在伺服目标保持期间继续变化。数据入口 `data.world3d.latent_windows.action_conditions(previous, current, bounds)` 从原始命令目标生成该布局。
 
 默认配置每 5 个记录帧归档一次深度点云。预测器训练要求逐记录帧点云，可用 `world3d.point_cloud.depth_every: 1` 或 `geometry` 模式，并保持 `world3d.record_robot_arrays: true`。四小时叠布预设以 10 Hz 对齐保存点云、状态和命令，物理以 450 Hz 积分。
 

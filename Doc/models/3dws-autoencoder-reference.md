@@ -34,7 +34,7 @@ Decoder 的各级块在该级上采样之后、占用预测之前执行。最高
 
 [训练命令](3dws-autoencoder.zh-CN.md#训练与检查点)支持显式 `--data`、`--output` 和 `--device cpu`。同一次训练可用 `--resume latest` 恢复。
 
-推理需要 v9 自编码器检查点，精确续训还要求检查点使用训练目标 v3。复用原始点云归档训练后，用新 Encoder 发布 v4 latent 缓存，再从第 1 阶段训练 v9 预测器。
+推理需要 v9 自编码器检查点，精确续训还要求检查点使用训练目标 v3。复用原始点云归档训练后，用新 Encoder 发布 v4 latent 缓存，再从第 1 阶段训练 v10 预测器。
 
 `world3d_encoder_decoder` 集中维护默认参数。坐标项提供辅助几何正则，`loss_weights.coordinates` 默认为 `0.1`。`metrics.jsonl` 中的 `coordinates` 记录加权前的损失。训练按回合划分验证集，同任务同种子的多个渲染版本进入同一组。单组数据可训练，验证报告为空。每个完整 epoch 写入 `epoch_XXXXXX.pt`，保留最近五份。每 100 步或 `--max-steps` 提前结束时写入 `last.pt`。检查点保存模型、优化器、随机状态、源回合清单和下一个批次位置。恢复时重新发布 `metrics.jsonl`，完整 epoch 日志包含各损失和四级占用指标。从较早检查点恢复时指定另一个输出目录。推理权重可通过 `src.training.world3d.encoder_decoder.load_model` 加载。
 

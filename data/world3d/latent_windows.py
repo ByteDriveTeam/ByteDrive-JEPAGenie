@@ -31,7 +31,7 @@ CARTESIAN_ACTION = "robot/cartesian_action"
 
 
 def action_conditions(previous, current, bounds):
-    """由成对的 [...,2,10] 双臂命令计算 [...,2,7] 的位姿差和夹爪条件。"""
+    """由成对的 [...,2,10] 双臂命令提取位姿差和当前积分区间的夹爪二值目标。"""
     bounds = np.asarray(bounds, dtype=np.float64)
     if (bounds.shape != (2, 3) or not np.isfinite(bounds).all()
             or np.any(bounds[1] <= bounds[0])):

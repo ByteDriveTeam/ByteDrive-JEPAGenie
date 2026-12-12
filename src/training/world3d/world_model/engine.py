@@ -26,7 +26,7 @@ from src.training.world3d.encoder_decoder import load_model as load_encoder, sel
 from .rollout import calibrate_batch, epoch_precision, noisy_history, rollout
 
 
-VERSION = 9
+VERSION = 10
 KIND = "world3d_world_model"
 MODEL_SETTINGS = ("layers", "rope_base")
 

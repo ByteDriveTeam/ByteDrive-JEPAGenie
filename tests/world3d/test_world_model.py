@@ -47,13 +47,11 @@ def test_initial_fusion_shared_action_film_and_decoder_contract():
     added = sum(p.numel() for block in model.blocks if block.memory is not None for p in block.memory.parameters())
     assert added == 4_752_384
     features = torch.randn(1, 9, 8, 256)
-    for block in model.blocks:
-        torch.testing.assert_close(block.gate(features).sigmoid(), torch.full_like(features, 0.5), rtol=0, atol=0)
-        torch.testing.assert_close(block.modulate(features, torch.randn(1, 52)), features, rtol=0, atol=0)
-        assert block.spatial.qkv.weight is not block.temporal.qkv.weight
     history = torch.randn(1, 8, 64, 2, 2, 2)
     history = history / history.square().mean(dim=2, keepdim=True).sqrt()
     actions = torch.zeros(1, 2, 7)
+    actions[0, 0, 0] = .031
+    actions[0, 1, 4] = -.031
     actions[..., 1, -1] = 1
     block_inputs = []
     with torch.no_grad(), model.blocks[0].register_forward_pre_hook(
@@ -63,8 +61,17 @@ def test_initial_fusion_shared_action_film_and_decoder_contract():
     tokens, condition, *_ = block_inputs[0]
     assert model.query.unique(dim=0).shape == (8, 256)
     torch.testing.assert_close(tokens[:, -1], model.query.unsqueeze(0), rtol=0, atol=0)
-    gripper_one_hot = condition.unflatten(-1, (2, 26))[..., -2:]
-    torch.testing.assert_close(gripper_one_hot, torch.tensor([[[1., 0.], [0., 1.]]]))
+    assert condition.shape == (1, 76)
+    arms = condition.unflatten(-1, (2, 38))
+    pose = arms[..., :-2].unflatten(-1, (6, 6))
+    phase = .031 * torch.pi * torch.tensor([1., 4., 16.])
+    torch.testing.assert_close(pose[0, 0, 0], torch.cat((phase.sin(), phase.cos())))
+    torch.testing.assert_close(pose[0, 1, 4], torch.cat((-phase.sin(), phase.cos())))
+    torch.testing.assert_close(arms[..., -2:], torch.tensor([[[1., 0.], [0., 1.]]]))
+    for block in model.blocks:
+        torch.testing.assert_close(block.gate(features).sigmoid(), torch.full_like(features, 0.5), rtol=0, atol=0)
+        torch.testing.assert_close(block.modulate(features, condition), features, rtol=0, atol=0)
+        assert block.spatial.qkv.weight is not block.temporal.qkv.weight
     result = model(history, actions)
     assert result.shape == (1, 64, 2, 2, 2)
     torch.testing.assert_close(result.square().mean(dim=1), torch.ones_like(result[:, 0]),
@@ -219,11 +226,11 @@ def test_parallel_teacher_windows_match_sequential_predictions_and_gradients():
         torch.testing.assert_close(computed, expected)
 
 
-@pytest.mark.parametrize("version", [1, 2, 3, 4, 5, 6, 7, 8])
+@pytest.mark.parametrize("version", [1, 2, 3, 4, 5, 6, 7, 8, 9])
 def test_load_rejects_prior_predictor_checkpoint(tmp_path, version):
     checkpoint = tmp_path / f"world-model-v{version}.pt"
     torch.save({"kind": "world3d_world_model", "version": version}, checkpoint)
-    with pytest.raises(ValueError, match="当前版本为 v9"):
+    with pytest.raises(ValueError, match="当前版本为 v10"):
         load_model(checkpoint, "cpu")
 
 
@@ -254,8 +261,9 @@ def test_action_condition_uses_world_relative_rotation():
     current = previous.copy()
     current[:, 0] += .2
     current[0, 3:9] = 0, 1, 0, -1, 0, 0
+    current[:, -1] = [1, 0]
     conditions = action_conditions(previous, current, bounds)
-    np.testing.assert_allclose(conditions, [[.1, 0, 0, 0, 0, .5, 0], [.1, 0, 0, 0, 0, 0, 1]], atol=1e-6)
+    np.testing.assert_allclose(conditions, [[.1, 0, 0, 0, 0, .5, 1], [.1, 0, 0, 0, 0, 0, 0]], atol=1e-6)
 
 
 def test_noise_ramp_and_random_window_scales(monkeypatch):
@@ -456,6 +464,7 @@ def test_prepare_cache_and_train_four_stages(tmp_path):
     baseline = train({**second, "output": str(tmp_path / "baseline"), "max_steps": 4},
                      2, init_from=first["checkpoint"])
     a, b = (torch.load(run["checkpoint"], weights_only=True) for run in (continued, baseline))
+    assert a["version"] == b["version"] == 10
     assert a["progress"] == b["progress"]
     assert all(torch.equal(a["model"][key], b["model"][key]) for key in a["model"])
     assert {int(value["step"]) for value in a["optimizer"]["state"].values()} == {4}
