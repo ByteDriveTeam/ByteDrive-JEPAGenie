@@ -22,7 +22,7 @@ from src.model.world3d.encoder_decoder.losses import (PointTargets, augmented_vi
 
 
 VERSION = 9
-TRAINING_OBJECTIVE_VERSION = 3
+TRAINING_OBJECTIVE_VERSION = 4
 
 
 def select_device(name):
@@ -100,6 +100,10 @@ def _step(model, targets, settings, optimizer, profile=None):
         terms, metrics = reconstruction_terms(outputs, targets, settings, profile=profile)
         loss = sum(weights[name] * value for name, value in terms.items())
         _elapsed(device, start, "supervision", profile)
+        if profile is not None and "matching_events" in profile:
+            events = profile.pop("matching_events")
+            milliseconds = sum(begin.elapsed_time(end) for begin, end in events)
+            profile["matching"] = profile.get("matching", 0.0) + milliseconds / 1000
         if not torch.isfinite(loss):
             raise RuntimeError("3DWS 重建损失出现非有限值")
         start = perf_counter()

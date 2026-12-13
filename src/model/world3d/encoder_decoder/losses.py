@@ -1,7 +1,7 @@
 """以干净点云监督占用、局部 Gaussian 几何与纹理。
 
 模块: src/model/world3d/encoder_decoder/losses.py
-依赖: numpy, torch, scipy（仅训练匹配）
+依赖: torch
 读取配置: world3d_encoder_decoder
 对外接口: PointTargets, reconstruction_terms, consistency_loss, augmented_view
 """
@@ -10,13 +10,15 @@ from itertools import product
 import math
 from time import perf_counter
 
-import numpy as np
 import torch
 from torch.nn import functional as F
 from torch.utils.checkpoint import checkpoint
 
 from .model import normalize_xyz, rotation_matrix, shortest_voxel_edge
 from .sparse import flat_index, grid_coordinates, voxel_coordinates
+
+
+_COORDINATE_PAIR_BUDGET = 1_048_576
 
 
 class PointTargets:
@@ -47,70 +49,62 @@ class PointTargets:
         self.gaussian_keys, gaussian_cells = candidate_keys.unique(sorted=True, return_inverse=True)
         self.gaussian_neighbors = coords.new_full(inside.shape, -1)
         self.gaussian_neighbors[point_cells, directions] = gaussian_cells
-        point_neighbors = coords.new_full((len(self.gaussian_keys), len(offsets)), -1)
-        # 偏移按字典序枚举，逆向偏移对应倒序索引。
-        point_neighbors[gaussian_cells, len(offsets) - 1 - directions] = point_cells
         background = torch.ones(math.prod(size), dtype=torch.bool, device=xyz.device)
         background[self.gaussian_keys] = False
         self.background = background.reshape(size)
 
-        # 匹配索引共用同一份目标，避免每个增强视图重复传输。
-        self.cpu_xyz = self.xyz.detach().cpu().numpy()
-        self.cpu_point_neighbors = point_neighbors.cpu().numpy()
-        self.cpu_gaussian_neighbors = self.gaussian_neighbors.cpu().numpy()
-        inverse = self.inverse.cpu().numpy()
-        point_order = np.argsort(inverse, kind="stable")
-        self.groups = np.split(point_order, np.cumsum(np.bincount(inverse))[:-1]) if len(xyz) else []
 
+@torch.no_grad()
+def _coordinate_matches(centers, target):
+    """用同一批邻域距离求两个方向的最近邻。"""
+    slots = centers.shape[1]
+    flat = centers.float().flatten(0, 1)
+    points = target.xyz.float()
+    num_points = len(points)
+    width = target.gaussian_neighbors.shape[1]
+    middle = width // 2
+    chunk_size = max(1, _COORDINATE_PAIR_BUDGET // (width * slots))
+    slot_ids = torch.arange(slots, device=flat.device)
+    nearest_gaussians = target.inverse.new_empty(num_points)
+    nearest_points = target.inverse.new_full((len(flat),), num_points)
+    best_distances = flat.new_full((len(flat),), torch.inf)
 
-def complete_assignment(cost):
-    """每轮对剩余源做线性分配，目标不足时在下一轮复用。"""
-    if cost.shape[1] == 1:
-        return np.argsort(cost[:, 0], kind="stable"), np.zeros(len(cost), dtype=np.intp)
+    for start in range(0, num_points, chunk_size):
+        end = min(start + chunk_size, num_points)
+        neighbors = target.gaussian_neighbors[target.inverse[start:end]]
+        valid = neighbors >= 0
+        # 用中心锚体素提供越界位置的安全索引，再将对应距离屏蔽。
+        anchors = torch.where(valid, neighbors, neighbors[:, middle:middle + 1])
+        candidates = anchors[..., None] * slots + slot_ids
+        distances = (points[start:end, None, None] - flat[candidates]).square_().sum(-1)
+        distances = distances.masked_fill_(~valid[..., None], torch.inf).flatten(1)
+        candidates = candidates.flatten(1)
+        nearest_gaussians[start:end] = candidates.gather(1, distances.argmin(1, keepdim=True)).squeeze(1)
 
-    from scipy.optimize import linear_sum_assignment
+        indices = candidates.flatten()
+        distances = distances.flatten()
+        updated_distances = best_distances.scatter_reduce(0, indices, distances, reduce="amin")
+        # 保留等距的旧候选，归约时按原始点索引选择并列项。
+        nearest_points.masked_fill_(updated_distances < best_distances, num_points)
+        is_nearest = distances.isfinite() & (distances == updated_distances[indices])
+        point_ids = torch.arange(start, end, device=flat.device)[:, None]
+        point_ids = torch.where(is_nearest.view_as(candidates), point_ids, num_points)
+        nearest_points.scatter_reduce_(0, indices, point_ids.flatten(), reduce="amin")
+        best_distances = updated_distances
 
-    pending = np.arange(len(cost))
-    sources, targets = [], []
-    while len(pending):
-        rows, cols = linear_sum_assignment(cost[pending])
-        sources.append(pending[rows])
-        targets.append(cols)
-        remaining = np.ones(len(pending), dtype=bool)
-        remaining[rows] = False
-        pending = pending[remaining]
-    return np.concatenate(sources), np.concatenate(targets)
+    # 非有限中心可能没有匹配。使用范围内的索引，让上层损失检查报告非有限值。
+    return nearest_gaussians, nearest_points.clamp_max_(num_points - 1)
 
 
 def coordinate_loss(centers, target):
-    """在有点的 3³ 邻域内做米制双向匹配，并用体素单位计算坐标损失。"""
-    cpu = centers.detach().cpu().numpy()
-    slots = centers.shape[1]
-    flat = centers.flatten(0, 1)
-    slot_ids = np.arange(slots)
-    gaussian_sources, point_destinations, point_sources, gaussian_destinations = [], [], [], []
-    for voxel, neighbors in enumerate(target.cpu_point_neighbors):
-        neighbors = neighbors[neighbors >= 0]
-        points = np.concatenate([target.groups[i] for i in neighbors])
-        cost = np.square(cpu[voxel, :, None] - target.cpu_xyz[points][None]).sum(-1)
-        source, dest = complete_assignment(cost)
-        gaussian_sources.append(voxel * slots + source)
-        point_destinations.append(points[dest])
-
-    for source_points, neighbors in zip(target.groups, target.cpu_gaussian_neighbors, strict=True):
-        neighbors = neighbors[neighbors >= 0]
-        splats = (neighbors[:, None] * slots + slot_ids).ravel()
-        cost = np.square(target.cpu_xyz[source_points, None] - cpu[neighbors].reshape(-1, 3)[None]).sum(-1)
-        source, dest = complete_assignment(cost)
-        point_sources.append(source_points[source])
-        gaussian_destinations.append(splats[dest])
-
-    def gather(values, indices):
-        return values[torch.as_tensor(np.concatenate(indices), device=values.device)]
-
-    # 沿用中心间距监督的最短体素边长，各轴上相同的米制误差得到相同权重。
-    to_points = (gather(flat, gaussian_sources) - gather(target.xyz, point_destinations)) / target.edge
-    to_gaussians = (gather(flat, gaussian_destinations) - gather(target.xyz, point_sources)) / target.edge
+    """按局部双向最近邻计算最短体素边长单位下的坐标损失。"""
+    if not len(target.xyz):
+        return centers.float().sum() * 0
+    nearest_gaussians, nearest_points = _coordinate_matches(centers, target)
+    flat = centers.float().flatten(0, 1)
+    points = target.xyz.float()
+    to_points = (flat - points[nearest_points]) / target.edge
+    to_gaussians = (flat[nearest_gaussians] - points) / target.edge
     return 0.5 * (F.smooth_l1_loss(to_points, torch.zeros_like(to_points))
                   + F.smooth_l1_loss(to_gaussians, torch.zeros_like(to_gaussians)))
 
@@ -172,9 +166,19 @@ def reconstruction_terms(decoded, targets, settings, profile=None):
         active = tuple(value[item].flatten(0, 2)[target.gaussian_keys] for value in
                        (fields.center, fields.scale, fields.rotation, fields.opacity, fields.texture))
         center, scale, quaternion, opacity, texture = active
-        start = perf_counter()
+        cuda_profile = profile is not None and center.is_cuda
+        if cuda_profile:
+            stream = torch.cuda.current_stream(center.device)
+            matching_start = torch.cuda.Event(enable_timing=True)
+            matching_end = torch.cuda.Event(enable_timing=True)
+            matching_start.record(stream)
+        elif profile is not None:
+            start = perf_counter()
         totals["coordinates"] += coordinate_loss(center, target)
-        if profile is not None:
+        if cuda_profile:
+            matching_end.record(stream)
+            profile.setdefault("matching_events", []).append((matching_start, matching_end))
+        elif profile is not None:
             profile["matching"] = profile.get("matching", 0.0) + perf_counter() - start
         delta = center[:, :, None] - center[:, None, :]
         distance = ((delta / target.edge).square().sum(-1) + 1e-12).sqrt()

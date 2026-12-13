@@ -14,10 +14,9 @@ from config import load_config
 from data import ArrayArchiveWriter
 from data.world3d import split_episodes
 from src.model.world3d.encoder_decoder import PointCloudAutoencoder
-from src.model.world3d.encoder_decoder import sparse
-from src.model.world3d.encoder_decoder.losses import (PointTargets, complete_assignment, consistency_loss,
-                                                      coordinate_loss, point_color, reconstruction_terms,
-                                                      texture_sample)
+from src.model.world3d.encoder_decoder import losses, sparse
+from src.model.world3d.encoder_decoder.losses import (PointTargets, consistency_loss, coordinate_loss, point_color,
+                                                      reconstruction_terms, texture_sample)
 from src.model.world3d.encoder_decoder.model import normalize_xyz, pixel_shuffle_3d, rotation_matrix
 from src.model.world3d.encoder_decoder.sparse import (PointBlock, SparseBlock, SparseDownsample, flat_index,
                                                      point_neighborhood, voxel_coordinates)
@@ -240,7 +239,6 @@ def test_gaussian_axes_and_texture_are_in_world_meters():
 
 @pytest.mark.parametrize("offset_voxels, penalty, slope", [(0., 0., 0.), (.5, .125, .5), (2., 1.5, 1.)])
 def test_coordinate_loss_uses_shortest_voxel_edge_for_all_axes(offset_voxels, penalty, slope):
-    pytest.importorskip("scipy")
     cfg = settings()
     sizes = PointCloudAutoencoder(cfg).sizes
     bounds = torch.tensor([[0., 0., 0.], [1., .5, .25]])
@@ -274,10 +272,38 @@ def test_point_kernel_zero_output_and_learns(channels):
     assert block.kernel[0].weight.grad.norm() > 0
 
 
-def test_assignment_texture_and_empty_supervision():
-    pytest.importorskip("scipy")
-    src, dst = complete_assignment(np.array([[0., 2.], [1., 0.], [3., 1.]]))
-    assert set(src) == {0, 1, 2} and len(set(dst)) == 2
+@pytest.mark.parametrize("pair_budget", [81, 1_048_576])
+def test_chamfer_matches_dense_reference_with_shared_targets(monkeypatch, pair_budget):
+    monkeypatch.setattr(losses, "_COORDINATE_PAIR_BUDGET", pair_budget)
+    size = (8, 8, 8)
+    xyz = torch.tensor([[-.9375, -.875, -.875], [-.8125, -.875, -.875],
+                        [-.625, -.875, -.875], [.875, .875, .875]])
+    xyz = torch.cat((xyz, xyz[0:1].expand(40, -1)))
+    target = PointTargets(xyz, torch.zeros_like(xyz, dtype=torch.uint8), [size], UNIT_BOUNDS)
+    anchors = sparse.grid_coordinates(target.gaussian_keys, size)
+    centers = (anchors[:, None] * .25 - .875).expand(-1, 3, -1).clone()
+    centers[-1, 0] = xyz[0]
+    centers.requires_grad_()
+    flat = centers.flatten(0, 1)
+    voxel = voxel_coordinates(xyz, size)
+    valid = ((voxel[:, None] - anchors).abs() <= 1).all(-1).repeat_interleave(centers.shape[1], dim=1)
+    cost = (xyz[:, None] - flat.detach()).square().sum(-1).masked_fill(~valid, torch.inf)
+    gaussian_ids, point_ids = losses._coordinate_matches(centers, target)
+    torch.testing.assert_close(gaussian_ids, cost.argmin(1))
+    torch.testing.assert_close(point_ids, cost.argmin(0))
+    assert gaussian_ids[0] == gaussian_ids[1] == 0
+    assert point_ids[:3].tolist() == [0, 0, 0]
+
+    to_points = (flat - xyz[cost.argmin(0)]) / target.edge
+    to_gaussians = (flat[cost.argmin(1)] - xyz) / target.edge
+    expected = 0.5 * (F.smooth_l1_loss(to_points, torch.zeros_like(to_points))
+                      + F.smooth_l1_loss(to_gaussians, torch.zeros_like(to_gaussians)))
+    actual = coordinate_loss(centers, target)
+    torch.testing.assert_close(actual, expected)
+    torch.testing.assert_close(torch.autograd.grad(actual, centers)[0], torch.autograd.grad(expected, centers)[0])
+
+
+def test_texture_and_empty_supervision():
     texture = torch.tensor([[[1., 0., 0.], [0., 1., 0.]], [[0., 0., 1.], [1., 1., 1.]]])
     torch.testing.assert_close(texture_sample(texture, torch.tensor([.5, .5])), torch.full((3,), .5))
     torch.testing.assert_close(texture_sample(texture, torch.tensor([1., 0.])), texture[1, 0])
@@ -289,10 +315,13 @@ def test_assignment_texture_and_empty_supervision():
     assert terms["background"] > 0 and terms["occupancy"] > 0
     assert all(terms[name] == 0 for name in ("coordinates", "color", "uniformity", "continuity"))
     assert target.background.all()
+    centers = torch.empty(0, 2, 3, requires_grad=True)
+    empty = coordinate_loss(centers, target)
+    torch.testing.assert_close(empty, torch.zeros(()))
+    torch.testing.assert_close(torch.autograd.grad(empty, centers)[0], torch.zeros_like(centers))
 
 
 def test_neighboring_empty_anchors_receive_only_reconstruction_supervision():
-    pytest.importorskip("scipy")
     cfg = settings()
     model = PointCloudAutoencoder(cfg)
     xyz = torch.full((1, 3), -.875)
@@ -329,7 +358,6 @@ def test_neighboring_empty_anchors_receive_only_reconstruction_supervision():
 
 @torch.no_grad()
 def test_gaussian_centers_can_match_across_neighboring_voxels():
-    pytest.importorskip("scipy")
     model = PointCloudAutoencoder(settings())
     model.splat_head.weight.zero_()
     offset = torch.full((3,), 2 / 3).atanh()
@@ -338,7 +366,8 @@ def test_gaussian_centers_can_match_across_neighboring_voxels():
     gaussian = model.decode(latent, UNIT_BOUNDS[None]).gaussians
     xyz = torch.tensor([[-.125, -.125, -.125], [.125, .125, .125]])
     target = PointTargets(xyz, torch.zeros((2, 3), dtype=torch.uint8), model.sizes, UNIT_BOUNDS)
-    nearest_point = (torch.from_numpy(target.cpu_point_neighbors) == 0).any(dim=1).logical_not().long()
+    first_neighbors = target.gaussian_neighbors[target.inverse[0]]
+    nearest_point = (~torch.isin(torch.arange(len(target.gaussian_keys)), first_neighbors)).long()
     centers = xyz[nearest_point, None]
     anchors = flat_index(torch.tensor([[3, 3, 3], [4, 4, 4]]), model.sizes[0])
     anchor_ids = torch.searchsorted(target.gaussian_keys, anchors)
@@ -359,7 +388,6 @@ def test_gaussian_centers_can_match_across_neighboring_voxels():
 
 
 def test_epoch_rotation_mid_epoch_resume_and_reload(tmp_path):
-    pytest.importorskip("scipy")
     data = tmp_path / "episodes"
     data.mkdir()
     archive = load_config()["storage"]["numeric_export"]
@@ -395,7 +423,7 @@ def test_epoch_rotation_mid_epoch_resume_and_reload(tmp_path):
     left = torch.load(continued["checkpoint"], weights_only=True)
     right = torch.load(uninterrupted["checkpoint"], weights_only=True)
     assert left["version"] == right["version"] == 9
-    assert left["training_objective_version"] == right["training_objective_version"] == 3
+    assert left["training_objective_version"] == right["training_objective_version"] == 4
     assert left["settings"]["latent_channels"] == 16
     assert continued["step"] == uninterrupted["step"] == 12
     assert all(torch.equal(tensor, right["model"][name]) for name, tensor in left["model"].items())
@@ -408,7 +436,7 @@ def test_epoch_rotation_mid_epoch_resume_and_reload(tmp_path):
     assert (model.decode(torch.zeros(1, 16, 1, 1, 1), torch.tensor([bounds])).gaussians.opacity.shape
             == (1, 8, 8, 8, 2))
     previous_objective = tmp_path / "previous_objective.pt"
-    left["training_objective_version"] = 2
+    left["training_objective_version"] = 3
     torch.save(left, previous_objective)
     assert load_model(previous_objective, "cpu").decoder_input.in_channels == 16
     with pytest.raises(ValueError, match="训练目标与当前版本不兼容"):

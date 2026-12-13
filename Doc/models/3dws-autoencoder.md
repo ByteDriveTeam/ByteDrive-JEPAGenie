@@ -16,7 +16,7 @@ Occupancy targets follow point presence in each voxel. At the finest scale, an a
 
 ## Training and checkpoints
 
-The coordinate loss applies Smooth L1 to each matched residual in units of the shortest voxel edge. Inference requires an autoencoder v9 checkpoint. Resuming training also requires training objective v3. Train v9 from the original point-cloud archives with `train-3dws-encoder-decoder`, then generate the matching v4 latent cache and train the predictor from stage 1. See the [training dependencies](../usage/setup.md#training-dependencies) and [default settings](../../config/default.yaml).
+The coordinate loss finds local nearest neighbors in both directions. Multiple points can select the same Gaussian, and multiple Gaussians can select the same point. Each direction applies Smooth L1 in units of the shortest voxel edge. The center-spacing loss discourages Gaussians at the same anchor from clustering. Inference requires an autoencoder v9 checkpoint, and resuming training requires objective v4. Train v9 from the original point-cloud archives with `train-3dws-encoder-decoder`, then generate a v4 latent cache from the trained encoder and train the predictor from stage 1. See the [training dependencies](../usage/setup.md#training-dependencies) and [default settings](../../config/default.yaml).
 
 ```powershell
 .\.venv\Scripts\python.exe -B -m src.cli train-3dws-encoder-decoder --data output/3dworldsimulator --output output/training/3dws-encoder-decoder --device cpu

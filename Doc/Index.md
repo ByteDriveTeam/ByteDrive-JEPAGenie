@@ -97,7 +97,7 @@
 - `Doc/架构与数据契约.md` — 索引系统架构、物理时刻、数据契约与公开接口。
 - `Doc/验收记录.md` — 按功能索引实际验证证据、产物位置和已知限制。
 - `Doc/重建与导出性能.md` — 索引采集、重建与导出的性能对照和复测方法。
-- `requirements-train.txt` — 声明 PyTorch 和 3DWS 线性分配所需的 SciPy 训练依赖。
+- `requirements-train.txt` — 声明 PyTorch 和 3DWS 动作旋转转换所需的 SciPy 训练依赖。
 - `config/checks/__init__.py` — 导出模型与训练配置静态约束。
 - `config/checks/meanflow/__init__.py` — 标识 MeanFlow 专属配置校验包。
 - `config/checks/meanflow/model_checks.py` — 校验模型维度、RoPE、分块及训练参数。
@@ -132,11 +132,11 @@
 - `src/model/world3d/encoder_decoder/checks/__init__.py` — 校验点云、latent 与解码工作区输入。
 - `src/model/world3d/encoder_decoder/sparse.py` — 实现局部点卷积、体素内均值与最大值池化、稀疏深度卷积和降采样。
 - `src/model/world3d/encoder_decoder/model.py` — 实现空体素条件填充、稠密融合、latent RMSNorm 和带纹理的米制 Gaussian 解码。
-- `src/model/world3d/encoder_decoder/losses.py` — 计算四级占用、Gaussian 邻域重建、体素单位坐标损失和双视图半均方误差。
+- `src/model/world3d/encoder_decoder/losses.py` — 计算四级占用、分块双向最近邻坐标损失、Gaussian 邻域重建和双视图半均方误差。
 - `src/training/world3d/__init__.py` — 标识 3DWS 训练组件包。
 - `src/training/world3d/encoder_decoder/__init__.py` — 导出点云自编码器训练、设备选择和检查点加载接口。
 - `src/training/world3d/encoder_decoder/engine.py` — 管理训练、验证、五份 epoch 检查点轮换和同训练目标的断点恢复。
-- `tests/world3d/test_encoder_decoder.py` — 验证体素聚合、稠密融合、latent RMSNorm、米制 Gaussian 几何、邻域监督和确定性 CPU 续训。
+- `tests/world3d/test_encoder_decoder.py` — 验证体素聚合、稠密融合、latent RMSNorm、米制 Gaussian 几何、局部双向最近邻及确定性 CPU 续训。
 
 ## 3DWS 动作条件预测器
 
