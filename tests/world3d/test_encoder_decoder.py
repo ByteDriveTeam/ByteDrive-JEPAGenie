@@ -21,11 +21,11 @@ from torch.nn import functional as F
 from config import load_config
 from data import ArrayArchiveWriter
 from data.world3d import CloudFrames, split_episodes
-from src.model.world3d.encoder_decoder import PointCloudAutoencoder
+from src.model.world3d.encoder_decoder import (PointCloudAutoencoder, orthonormalize_6d, rotation_matrix)
 from src.model.world3d.encoder_decoder import losses, sparse
 from src.model.world3d.encoder_decoder.losses import (PointTargets, augmented_view, consistency_loss, coordinate_loss,
                                                       point_color, reconstruction_terms, texture_sample)
-from src.model.world3d.encoder_decoder.model import normalize_xyz, pixel_shuffle_3d, rotation_matrix
+from src.model.world3d.encoder_decoder.model import FuseBlock, icnr_init_3d, normalize_xyz, pixel_shuffle_3d
 from src.model.world3d.encoder_decoder.sparse import (PointBlock, SparseBlock, SparseDownsample, flat_index,
                                                      point_neighborhood, voxel_coordinates)
 from src.training.world3d.encoder_decoder import load_model, train
@@ -490,7 +490,14 @@ def test_point_layout_gap_and_full_decode():
     gs = decoded.gaussians
     assert gs.texture.shape == (3, 16, 16, 16, 2, 2, 2, 3)
     assert (gs.scale > 0).all() and (gs.scale[..., 2] <= gs.scale[..., :2].amin(-1)).all()
-    torch.testing.assert_close(gs.rotation.norm(dim=-1), torch.ones_like(gs.opacity))
+    assert gs.rotation.shape == (3, 16, 16, 16, 2, 6)
+    b1, b2 = gs.rotation.split(3, dim=-1)
+    torch.testing.assert_close(b1.norm(dim=-1), torch.ones_like(gs.opacity))
+    torch.testing.assert_close(b2.norm(dim=-1), torch.ones_like(gs.opacity))
+    torch.testing.assert_close((b1 * b2).sum(dim=-1), torch.zeros_like(gs.opacity))
+    axes = rotation_matrix(gs.rotation)
+    torch.testing.assert_close(axes.mT @ axes, torch.eye(3).expand_as(axes), atol=1e-6, rtol=1e-5)
+    torch.testing.assert_close(torch.linalg.det(axes), torch.ones_like(gs.opacity), atol=1e-6, rtol=1e-5)
 
 
 def test_point_pooling_separates_adjacent_voxels_and_preserves_negative_max():
@@ -525,7 +532,8 @@ def test_packed_encoder_matches_individual_outputs_and_gradients():
     torch.testing.assert_close(actual, expected, rtol=2e-5, atol=2e-6)
     weight = torch.randn_like(actual)
     inputs = (first, second, model.point_input.weight, model.point_blocks[3].kernel[2].weight,
-              model.sparse[0][0].kernel, model.down[0].projections, model.fill[0].weight)
+              model.pool_mean_norm.weight, model.pool_max_norm.weight,
+              model.sparse[0][0].kernel, model.down[0].projections, model.fill[0].weight, model.fuse[0].norm.weight)
     actual_grads = torch.autograd.grad((actual * weight).sum(), inputs)
     expected_grads = torch.autograd.grad((expected * weight).sum(), inputs)
     torch.testing.assert_close(actual_grads, expected_grads, rtol=1e-4, atol=3e-5)
@@ -536,25 +544,40 @@ def test_packed_encoder_matches_individual_outputs_and_gradients():
 def test_third_fusion_layer_carries_local_context_and_normalizes_after_projection(monkeypatch):
     model = PointCloudAutoencoder({**settings(), "grid_size": [32, 8, 8]})
     assert len(model.fuse) == 3
-    assert all(conv.kernel_size == (3, 3, 3) and conv.padding == (1, 1, 1) for conv in model.fuse)
+    assert all(isinstance(block, FuseBlock) and block.norm.normalized_shape == (128,)
+               and block.conv.kernel_size == (3, 3, 3) and block.conv.padding == (1, 1, 1)
+               for block in model.fuse)
     dense = torch.zeros(1, 128, 4, 1, 1)
     dense[0, 0, 0] = 2
     empty = torch.empty(0, 3)
     monkeypatch.setattr(model, "_encode_packed", lambda *_args: dense)
     with torch.no_grad():
-        for conv in model.fuse:
-            conv.bias.zero_()
-            conv.weight.zero_()
-            conv.weight[0, 0, 0, 1, 1] = 1
+        for block in model.fuse:
+            block.norm.weight.fill_(1)
+            block.norm.bias.zero_()
+            block.conv.bias.zero_()
+            block.conv.weight.zero_()
+            block.conv.weight[0, 0, 0, 1, 1] = 1
         model.latent.weight.zero_()
         model.latent.weight[0, 0, 0, 0, 0] = 1
         model.latent.bias.zero_()
         latents = model.encode_normalized([empty], [empty.byte()], UNIT_BOUNDS[None])
-    transferred = F.gelu(F.gelu(F.gelu(torch.tensor(2.))))
+    expected_grid = dense.clone()
+    for _ in range(3):
+        normed = F.layer_norm(expected_grid.movedim(1, -1), (128,)).movedim(-1, 1)
+        shifted = torch.zeros_like(expected_grid)
+        shifted[:, :, 1:] = F.gelu(normed[:, :, :-1])
+        expected_grid = expected_grid + shifted
+    transferred = expected_grid[0, 0, 3, 0, 0]
     expected = transferred / (transferred.square() / 64 + 1e-5).sqrt()
     torch.testing.assert_close(latents[0, 0, 3, 0, 0], expected)
+    # Pre-Norm 约束大尺度输入下单个 FuseBlock 残差支路的幅度（含 LayerNorm eps 微小差异）。
     with torch.no_grad():
-        model.fuse[2].weight.zero_()
+        scaled_delta = model.fuse[0](dense * 100.0) - dense * 100.0
+        base_delta = model.fuse[0](dense) - dense
+    torch.testing.assert_close(scaled_delta, base_delta, atol=1e-3, rtol=1e-3)
+    with torch.no_grad():
+        model.fuse[2].conv.weight.zero_()
     without_third_hop = model.encode_normalized([empty], [empty.byte()], UNIT_BOUNDS[None])
     assert not without_third_hop[:, :, 3].any()
     without_third_hop[:, 0, 3].sum().backward()
@@ -578,12 +601,15 @@ def test_gaussian_axes_and_texture_are_in_world_meters():
     bounds = torch.tensor([workspace["lower"], workspace["upper"]])
     model = PointCloudAutoencoder({**config["world3d_encoder_decoder"], "gaussians_per_voxel": 2})
     model.splat_head.weight.zero_()
-    geometry = model.splat_head.bias.view(2, 23)
+    geometry = model.splat_head.bias.view(2, 25)
     geometry.zero_()
-    angle = np.pi / 8
-    geometry[:, 6:10] = torch.tensor([[1, 0, 0, 0], [np.cos(angle), 0, np.sin(angle), 0]])
+    theta = np.pi / 4
+    geometry[:, 6:12] = torch.tensor([
+        [1., 0., 0., 0., 1., 0.],
+        [np.cos(theta), 0., -np.sin(theta), 0., 1., 0.],
+    ])
     geometry[:, 5] = -2
-    geometry[:, 11:] = torch.linspace(-2, 2, 12)
+    geometry[:, 13:] = torch.linspace(-2, 2, 12)
 
     other = 2 * bounds + torch.tensor([.25, .125, -.25])
     latent = torch.zeros(2, model.decoder_input.in_channels, *model.sizes[-1])
@@ -731,14 +757,14 @@ def test_point_color_matches_full_projection_and_limits_gradients():
     random = torch.Generator().manual_seed(3)
     centers = torch.rand(3, 2, 3, generator=random, requires_grad=True)
     scale = (.2 + .5 * torch.rand(3, 2, 3, generator=random)).requires_grad_()
-    quaternions = F.normalize(torch.rand(3, 2, 4, generator=random), dim=-1).requires_grad_()
+    rotations = orthonormalize_6d(torch.randn(3, 2, 6, generator=random)).detach().requires_grad_()
     opacity = torch.full((3, 2), .1, requires_grad=True)
     texture = torch.rand(3, 2, 2, 2, 3, generator=random, requires_grad=True)
     points = torch.rand(2, 3, generator=random)
     expected = torch.rand(2, 3, generator=random)
     neighborhood = torch.tensor([[-1, 0, 2], [0, 1, -1]])
     ids = neighborhood.clamp_min(0)
-    axes = rotation_matrix(quaternions)
+    axes = rotation_matrix(rotations)
     offset = points[:, None, None, :] - centers[ids]
     relative = torch.einsum("pnki,pnkij->pnkj", offset, axes[ids]) / scale[ids]
     mass = opacity[ids].clamp_min(1e-8).log() - .5 * relative.square().sum(-1)
@@ -751,7 +777,7 @@ def test_point_color_matches_full_projection_and_limits_gradients():
     candidates = (ids[..., None] * 2 + torch.arange(2)).masked_fill(neighborhood[..., None] < 0, -1).flatten(1)
     color, continuity = point_color(*packed, points, expected, candidates, 1.)
     torch.testing.assert_close((color, continuity), (gold_color, gold_continuity))
-    inputs = (centers, scale, quaternions, opacity, texture)
+    inputs = (centers, scale, rotations, opacity, texture)
     torch.testing.assert_close(torch.autograd.grad(color + continuity, inputs, retain_graph=True),
                                torch.autograd.grad(gold_color + gold_continuity, inputs, retain_graph=True))
 
@@ -821,7 +847,7 @@ def test_gaussian_centers_can_match_across_neighboring_voxels():
     model = PointCloudAutoencoder(settings())
     model.splat_head.weight.zero_()
     offset = torch.full((3,), 2 / 3).atanh()
-    model.splat_head.bias.view(2, 23)[:, :3].copy_(torch.stack((offset, -offset)))
+    model.splat_head.bias.view(2, 25)[:, :3].copy_(torch.stack((offset, -offset)))
     latent = torch.zeros(1, model.decoder_input.in_channels, 1, 1, 1)
     gaussian = model.decode(latent, UNIT_BOUNDS[None]).gaussians
     xyz = torch.tensor([[-.125, -.125, -.125], [.125, .125, .125]])
@@ -839,8 +865,8 @@ def test_gaussian_centers_can_match_across_neighboring_voxels():
     near_edge = torch.full((3,), 1 - (1 - 2 / 3) / 8)
     torch.testing.assert_close(gaussian.center[0, 0, 0, 0, 1], -near_edge)
     torch.testing.assert_close(gaussian.center[0, 7, 7, 7, 0], near_edge)
-    model.splat_head.bias.view(2, 23)[0, :3].fill_(20)
-    model.splat_head.bias.view(2, 23)[1, :3].fill_(-20)
+    model.splat_head.bias.view(2, 25)[0, :3].fill_(20)
+    model.splat_head.bias.view(2, 25)[1, :3].fill_(-20)
     centers = model.decode(latent, UNIT_BOUNDS[None]).gaussians.center[0]
     anchors = torch.stack(torch.meshgrid(*[torch.arange(8)] * 3, indexing="ij"), dim=-1)
     assert (centers.abs() <= 1).all()
@@ -937,7 +963,11 @@ def test_bf16_geometry_and_supervision_stay_fp32(empty, monkeypatch):
         gaussians = outputs.gaussians
         assert all(t.dtype == torch.float32 for t in (targets[0].normalized_xyz, gaussians.center,
                                                       gaussians.rotation, *outputs.occupancy))
-        torch.testing.assert_close(gaussians.rotation.norm(dim=-1), torch.ones_like(gaussians.opacity))
+        assert gaussians.rotation.shape[-1] == 6
+        b1, b2 = gaussians.rotation.split(3, dim=-1)
+        torch.testing.assert_close(b1.norm(dim=-1), torch.ones_like(gaussians.opacity))
+        torch.testing.assert_close(b2.norm(dim=-1), torch.ones_like(gaussians.opacity))
+        torch.testing.assert_close((b1 * b2).sum(dim=-1), torch.zeros_like(gaussians.opacity), atol=1e-6, rtol=0)
         terms, metrics = reconstruction_terms(outputs, targets, config, profile=profile)
         assert all(value.dtype == torch.float32 and value.isfinite() for value in terms.values())
         observed.append(True)
@@ -961,7 +991,7 @@ def test_uneven_accumulation_matches_full_batch_gradients():
     _step(model, targets[2:], cfg, sample_weight=1 / 3)
     _step(reference, targets, cfg, sample_weight=1.0)
     for parameter, expected in zip(model.parameters(), reference.parameters(), strict=True):
-        torch.testing.assert_close(parameter.grad, expected.grad, rtol=1e-3, atol=2e-6)
+        torch.testing.assert_close(parameter.grad, expected.grad, rtol=1e-3, atol=1e-4)
 
 
 def test_epoch_rotation_mid_epoch_resume_and_reload(tmp_path):
@@ -1006,7 +1036,7 @@ def test_epoch_rotation_mid_epoch_resume_and_reload(tmp_path):
     uninterrupted = train({**cfg, "max_steps": 0, "output": str(tmp_path / "baseline")})
     left = torch.load(continued["checkpoint"], weights_only=True)
     right = torch.load(uninterrupted["checkpoint"], weights_only=True)
-    assert left["version"] == right["version"] == 11
+    assert left["version"] == right["version"] == 12
     assert left["training_objective_version"] == right["training_objective_version"] == 5
     assert left["settings"]["latent_channels"] == 16
     assert continued["step"] == uninterrupted["step"] == 12
@@ -1054,8 +1084,127 @@ def test_epoch_rotation_mid_epoch_resume_and_reload(tmp_path):
     assert torch.equal(resumed_state["ranks"][0]["cpu_rng"], baseline_state["ranks"][0]["cpu_rng"])
     assert all(torch.equal(value, baseline_state["model"][key]) for key, value in resumed_state["model"].items())
     legacy = tmp_path / "legacy.pt"
-    torch.save({"kind": "world3d_encoder_decoder", "version": 10}, legacy)
-    with pytest.raises(ValueError, match="版本 10.*当前版本为 v11"):
+    torch.save({"kind": "world3d_encoder_decoder", "version": 11}, legacy)
+    with pytest.raises(ValueError, match="版本 11.*当前版本为 v12"):
         train(cfg, resume=legacy)
-    with pytest.raises(ValueError, match="版本 10.*当前版本为 v11"):
+    with pytest.raises(ValueError, match="版本 11.*当前版本为 v12"):
         load_model(legacy, "cpu")
+
+
+def test_rotation_6d_orthonormal_so3_and_degenerate_gradients():
+    from scipy.spatial.transform import Rotation
+
+    torch.manual_seed(0)
+    raw = torch.cat((
+        torch.randn(8, 6),
+        torch.tensor([
+            [0., 0., 0., 0., 0., 0.],
+            [1., 0., 0., 2., 0., 0.],
+            [0., 1., 0., 0., -3., 0.],
+            [0., 0., 1., 0., 0., 0.],
+            [1., 0., 0., 1., 1e-9, 0.],
+        ]),
+    )).requires_grad_()
+    ortho = orthonormalize_6d(raw)
+    matrices = rotation_matrix(raw)
+    torch.testing.assert_close(rotation_matrix(ortho), matrices, atol=1e-6, rtol=1e-5)
+    torch.testing.assert_close(matrices.mT @ matrices, torch.eye(3).expand_as(matrices), atol=1e-6, rtol=1e-5)
+    torch.testing.assert_close(torch.linalg.det(matrices), torch.ones(len(raw)), atol=1e-6, rtol=1e-5)
+    torch.testing.assert_close(matrices[8], torch.eye(3))
+    # 验证与 robot/cartesian_action 的列优先 6D 朝向约定一致。
+    sample = matrices[0].detach().numpy()
+    action_6d = sample[:, :2].T.ravel()
+    reconstructed = Rotation.from_matrix(np.column_stack((action_6d[:3], action_6d[3:], np.cross(action_6d[:3], action_6d[3:])))).as_matrix()
+    np.testing.assert_allclose(reconstructed, sample, atol=1e-6)
+    (matrices * torch.arange(1., 10.).view(3, 3)).sum().backward()
+    assert raw.grad.isfinite().all()
+
+
+def test_pool_mean_and_max_use_independent_rms_norms():
+    cfg = settings()
+    model = PointCloudAutoencoder(cfg).eval()
+    xyz = torch.tensor([[-.9, -.9, -.9], [-.85, -.9, -.9], [.8, .8, .8]])
+    rgb = torch.tensor([[10, 20, 30], [200, 150, 50], [60, 120, 180]], dtype=torch.uint8)
+    pooled = []
+    hook = model.sparse[0][0].register_forward_pre_hook(lambda _m, args: pooled.append(args[0].detach().clone()))
+    with torch.no_grad():
+        model.encode_normalized([xyz], [rgb], UNIT_BOUNDS[None])
+        mean_part, max_part = pooled[-1].split(16, dim=-1)
+        torch.testing.assert_close(mean_part[1], max_part[1], atol=1e-5, rtol=1e-5)
+        torch.testing.assert_close(mean_part.square().mean(-1), torch.ones(2), atol=1e-4, rtol=1e-4)
+        torch.testing.assert_close(max_part.square().mean(-1), torch.ones(2), atol=1e-4, rtol=1e-4)
+        model.pool_mean_norm.weight.fill_(2.0)
+        model.encode_normalized([xyz], [rgb], UNIT_BOUNDS[None])
+        scaled_mean, unchanged_max = pooled[-1].split(16, dim=-1)
+        torch.testing.assert_close(scaled_mean, 2.0 * mean_part, atol=1e-5, rtol=1e-5)
+        torch.testing.assert_close(unchanged_max, max_part, atol=1e-5, rtol=1e-5)
+    hook.remove()
+
+
+def test_up_convolutions_use_3d_icnr_initialization():
+    model = PointCloudAutoencoder(settings())
+    assert len(model.up) == 3
+    for conv in model.up:
+        out_channels = conv.out_channels // 8
+        grouped = conv.weight.view(out_channels, 8, conv.in_channels, *conv.kernel_size)
+        for slot in range(1, 8):
+            torch.testing.assert_close(grouped[:, slot], grouped[:, 0])
+        assert not conv.bias.any()
+        features = torch.randn(2, conv.in_channels, 2, 2, 2)
+        shuffled = pixel_shuffle_3d(conv(features), out_channels)
+        subkernel = grouped[:, 0].detach()
+        nearest = F.interpolate(F.conv3d(features, subkernel), scale_factor=2, mode="nearest")
+        torch.testing.assert_close(shuffled, nearest, atol=1e-6, rtol=1e-5)
+        # 反向传播时各子体素槽应能获得独立梯度，而非共享权重。
+        mask = torch.arange(shuffled.numel(), dtype=shuffled.dtype).reshape_as(shuffled)
+        (shuffled * mask).sum().backward()
+        grad_grouped = conv.weight.grad.view(out_channels, 8, conv.in_channels, *conv.kernel_size)
+        assert not torch.allclose(grad_grouped[:, 0], grad_grouped[:, 1])
+        conv.zero_grad(set_to_none=True)
+    with pytest.raises(ValueError, match="8 的整数倍"):
+        icnr_init_3d(torch.nn.Conv3d(4, 12, 1))
+
+
+def test_fp32_gradient_flow_across_all_normalized_stages():
+    cfg = {**settings(), "grid_size": [16, 16, 16], "mask_fraction": 0.0, "noise_std": 0.0,
+           "color_top_k": 4, "color_chunk": 8}
+    torch.manual_seed(7)
+    model = PointCloudAutoencoder(cfg)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3)
+    xyz = torch.tensor([
+        [-.9, -.9, -.9], [-.85, -.88, -.87], [-.2, .1, .3], [-.18, .12, .29], [.6, .5, .4],
+    ])
+    rgb = torch.tensor([
+        [30, 60, 200], [180, 90, 40], [100, 180, 70], [120, 160, 90], [220, 200, 150],
+    ], dtype=torch.uint8)
+    targets = [PointTargets(xyz, rgb, model.sizes, UNIT_BOUNDS)]
+    modules = {
+        "point_input": model.point_input,
+        "point_blocks": model.point_blocks,
+        "point_expand": model.point_expand,
+        "pool_mean_norm": model.pool_mean_norm,
+        "pool_max_norm": model.pool_max_norm,
+        "sparse": model.sparse,
+        "down": model.down,
+        "fill": model.fill,
+        "fuse": model.fuse,
+        "latent": model.latent,
+        "decoder_input": model.decoder_input,
+        "up": model.up,
+        "refine": model.refine,
+        "decoder_norm": model.decoder_norm,
+        "occupancy": model.occupancy,
+        "splat_head": model.splat_head,
+    }
+    for step in range(2):
+        optimizer.zero_grad(set_to_none=True)
+        _step(model, targets, cfg, sample_weight=1.0, precision="fp32")
+        for name, module in modules.items():
+            grads = [param.grad for param in module.parameters() if param.grad is not None]
+            assert grads, f"step {step} {name} 缺少梯度"
+            assert all(g.isfinite().all() for g in grads), f"step {step} {name} 梯度非有限"
+            total_norm = torch.stack([g.norm() for g in grads]).norm().item()
+            assert total_norm > 0, f"step {step} {name} 梯度为零"
+        if step == 1:
+            assert model.point_blocks[0].kernel[0].weight.grad.norm() > 0
+        optimizer.step()

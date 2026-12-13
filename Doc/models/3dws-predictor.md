@@ -14,7 +14,7 @@ The predictor encodes pose increments at Fourier frequencies π, 4π, and 16π. 
 
 ## Cache and four-stage training
 
-Train from stage 1 with a matching v4 latent manifest, or generate one with `prepare-3dws-world-model`, the raw archive directory, and a v11 autoencoder checkpoint. Stages 1 and 2 use teacher forcing, with input noise added in stage 2. Stages 3 and 4 carry both memory and their latest eight predictions between blocks.
+Train from stage 1 with a matching v4 latent manifest, or generate one with `prepare-3dws-world-model`, the raw archive directory, and a v12 autoencoder checkpoint. Stages 1 and 2 use teacher forcing, with input noise added in stage 2. Stages 3 and 4 carry both memory and their latest eight predictions between blocks.
 
 Preparation builds a contiguous cache beside the manifest. Training builds the same cache on first use of an existing v4 manifest. The extra disk space equals the uncompressed FP32 arrays and their window index. `world3d_world_model.latent_residency: auto` checks the CUDA training budget first, then host memory, and uses a read-only mapping when the arrays exceed either budget. Use `host` to start with RAM or `mmap` to read from the mapping directly. Training reports the selected tier and payload size in `latent_io`. [Cache contract](../architecture/world3d-latents.md)
 

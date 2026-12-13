@@ -179,7 +179,7 @@ def reconstruction_terms(decoded, targets, settings, profile=None):
             continue
         active = tuple(value[item].flatten(0, 2)[target.gaussian_keys] for value in
                        (fields.center, fields.scale, fields.rotation, fields.opacity, fields.texture))
-        center, scale, quaternion, opacity, texture = active
+        center, scale, rotation, opacity, texture = active
         cuda_profile = profile is not None and center.is_cuda
         if cuda_profile:
             stream = torch.cuda.current_stream(center.device)
@@ -201,7 +201,7 @@ def reconstruction_terms(decoded, targets, settings, profile=None):
         diagonal = torch.eye(distance.shape[-1], device=distance.device, dtype=torch.bool)
         nearest = distance.masked_fill(diagonal, torch.inf).amin(-1)
         totals["uniformity"] += ((0.125 - nearest).relu().square() + (nearest - 0.375).relu().square()).mean()
-        axes = rotation_matrix(quaternion)
+        axes = rotation_matrix(rotation)
         fields_flat = tuple(value.flatten(0, 1) for value in (center, scale, axes, opacity, texture))
         colors, coverage = zero, zero
         for start in range(0, len(target.xyz), settings["color_chunk"]):

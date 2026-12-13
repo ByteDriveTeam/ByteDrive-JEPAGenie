@@ -136,7 +136,7 @@
 - `src/model/world3d/encoder_decoder/__init__.py` — 导出点云自编码器、稠密解码结果和归一化接口。
 - `src/model/world3d/encoder_decoder/checks/__init__.py` — 校验点云、latent 与编解码工作区输入。
 - `src/model/world3d/encoder_decoder/sparse.py` — 实现各向同性分级近邻搜索、分块点卷积、可复用稀疏规则表及体素池化和降采样。
-- `src/model/world3d/encoder_decoder/model.py` — 打包编码变长点云并共享同级稀疏规则表，从稠密 latent 解码米制 Gaussian。
+- `src/model/world3d/encoder_decoder/model.py` — 打包编码变长点云并共享同级稀疏规则表，以 6D 旋转、Pre-Norm 融合/解码归一化及 3D ICNR 上采样解码米制 Gaussian。
 - `src/model/world3d/encoder_decoder/losses.py` — 计算四级占用、局部双向最近邻、近邻 Gaussian 颜色与连续性及双视图半均方误差。
 - `src/training/world3d/__init__.py` — 标识 3DWS 训练组件包。
 - `src/training/world3d/encoder_decoder/__init__.py` — 导出点云自编码器训练、设备选择和检查点加载接口。
@@ -205,7 +205,7 @@
 
 - `Doc/models/meanflow-architecture.md` — 说明 MeanFlow v3 的骨干、局部编码、遮蔽、采样和训练损失。
 - `Doc/models/meanflow-training.md` — 说明训练窗口、离线标准化、精度退火、检查点与验证命令。
-- `Doc/models/3dws-autoencoder-reference.md` — 记录 v9 自编码器的共享稀疏规则表、米制 Gaussian 近邻监督及分视图反传契约。
+- `Doc/models/3dws-autoencoder-reference.md` — 记录 v12 自编码器的双路池化 RMSNorm、Pre-Norm 融合与解码归一化、3D ICNR 上采样、6D 旋转与分视图反传契约。
 - `Doc/models/3dws-predictor-reference.md` — 记录预测器的全时空注意力、架构配置、两级记忆和流式训练契约。
 
 ## 性能报告技术文档

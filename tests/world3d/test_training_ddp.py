@@ -79,8 +79,8 @@ def test_distributed_ema_and_exact_resume(tmp_path):
                "gaussians_per_voxel": 2, "output": str(tmp_path / "encoder"), "num_workers": 0,
                "batch_size": 1, "accumulation_steps": 2, "epochs": 2, "device": "cpu",
                "data": str(source), "ema_decay": .9}
-    model_checkpoint = tmp_path / "encoder-v11.pt"
-    torch.save({"kind": "world3d_encoder_decoder", "version": 11, "settings": encoder,
+    model_checkpoint = tmp_path / "encoder-v12.pt"
+    torch.save({"kind": "world3d_encoder_decoder", "version": 12, "settings": encoder,
                 "model": PointCloudAutoencoder(encoder).state_dict()}, model_checkpoint)
     episodes = tmp_path / "episodes"
     episodes.mkdir()

@@ -3,7 +3,7 @@
 模块: src/model/world3d/encoder_decoder/model.py
 依赖: torch, .sparse, .checks
 读取配置: world3d_encoder_decoder
-对外接口: PointCloudAutoencoder, GaussianGrid, DecoderOutput, normalize_xyz, normalize_latent, unit_vectors, rotation_matrix
+对外接口: PointCloudAutoencoder, GaussianGrid, DecoderOutput, RMSNorm, FuseBlock, normalize_xyz, normalize_latent, unit_vectors, orthonormalize_6d, rotation_matrix, icnr_init_3d
 """
 
 from dataclasses import dataclass
@@ -15,8 +15,11 @@ from torch import nn
 from torch.nn import functional as F
 
 from .checks import validate_bounds, validate_cloud, validate_decode_bounds, validate_latent
-from .sparse import (PointBlock, SparseBlock, SparseDownsample, flat_index, grid_coordinates, mean_by_index,
-                     point_neighborhood, pool_points, voxel_coordinates)
+from .sparse import (PointBlock, SparseBlock, SparseDownsample, flat_index, grid_coordinates, max_by_index,
+                     mean_by_index, point_neighborhood, voxel_coordinates)
+
+
+GAUSSIAN_CHANNELS = 25
 
 
 def normalize_xyz(xyz, bounds):
@@ -37,12 +40,50 @@ def unit_vectors(values):
     return torch.where(norm > 1e-8, values / norm.clamp_min(1e-8), basis)
 
 
-def rotation_matrix(quaternion):
-    """单位 wxyz 四元数映射到局部轴为列的旋转矩阵。"""
-    w, x, y, z = quaternion.unbind(-1)
-    return torch.stack((1-2*(y*y+z*z), 2*(x*y-z*w), 2*(x*z+y*w),
-                        2*(x*y+z*w), 1-2*(x*x+z*z), 2*(y*z-x*w),
-                        2*(x*z-y*w), 2*(y*z+x*w), 1-2*(x*x+y*y)), dim=-1).unflatten(-1, (3, 3))
+def _orthonormal_pair(vectors):
+    """将两个 3D 向量 [...,6] 经 Gram-Schmidt 正交化为单位正交基 (b1, b2)。"""
+    a1, a2 = vectors.split(3, dim=-1)
+    b1 = unit_vectors(a1)
+    u2 = a2 - (b1 * a2).sum(dim=-1, keepdim=True) * b1
+    norm2 = torch.linalg.vector_norm(u2, dim=-1, keepdim=True)
+    # 退化共线时选与 b1 不平行的坐标轴投影，保证正交且零输入映射到单位阵。
+    ref = torch.zeros_like(b1)
+    use_y = b1[..., 1].abs() < 0.9
+    ref[..., 1] = use_y.to(b1.dtype)
+    ref[..., 2] = (~use_y).to(b1.dtype)
+    fallback = ref - (b1 * ref).sum(dim=-1, keepdim=True) * b1
+    fallback = fallback / torch.linalg.vector_norm(fallback, dim=-1, keepdim=True)
+    threshold = 1e-6 * torch.linalg.vector_norm(a2, dim=-1, keepdim=True).clamp_min(1.0)
+    b2 = torch.where(norm2 > threshold, u2 / norm2.clamp_min(1e-8), fallback)
+    # 二次重正交化消除近共线输入在 FP32 减法下的精度损失。
+    b2 = b2 - (b1 * b2).sum(dim=-1, keepdim=True) * b1
+    b2 = b2 / torch.linalg.vector_norm(b2, dim=-1, keepdim=True).clamp_min(1e-8)
+    return b1, b2
+
+
+def orthonormalize_6d(vectors):
+    """将原始 6D 向量 [...,6] 正交化为旋转矩阵前两列展开 [b1, b2]。"""
+    return torch.cat(_orthonormal_pair(vectors), dim=-1)
+
+
+def rotation_matrix(rotation):
+    """将 6D 朝向 [...,6] 经 Gram-Schmidt 正交化为局部轴为列的旋转矩阵 [...,3,3]。"""
+    b1, b2 = _orthonormal_pair(rotation)
+    return torch.stack((b1, b2, torch.cross(b1, b2, dim=-1)), dim=-1)
+
+
+def icnr_init_3d(conv, scale=2):
+    """按 3D 像素洗牌的子体素通道布局执行 ICNR 初始化，消除初始棋盘伪影。"""
+    factor = scale ** 3
+    out_channels, in_channels, *kernel_size = conv.weight.shape
+    if out_channels % factor:
+        raise ValueError(f"3D ICNR 需要输出通道数为 {factor} 的整数倍，实际为 {out_channels}")
+    subkernel = conv.weight.new_empty(out_channels // factor, in_channels, *kernel_size)
+    nn.init.kaiming_normal_(subkernel, mode="fan_in", nonlinearity="relu")
+    with torch.no_grad():
+        conv.weight.copy_(subkernel.repeat_interleave(factor, dim=0))
+        if conv.bias is not None:
+            nn.init.zeros_(conv.bias)
 
 
 def voxel_centers(size, reference):
@@ -78,7 +119,7 @@ def _record(device, start, name, profile):
 
 @dataclass
 class GaussianGrid:
-    """字段按 [B,X,Y,Z,K,...] 排列，中心和局部标准差以米计，旋转为世界系 wxyz。"""
+    """字段按 [B,X,Y,Z,K,...] 排列，中心和局部标准差以米计，旋转为世界系正交化 6D 朝向 [...,6]。"""
 
     center: torch.Tensor
     scale: torch.Tensor
@@ -93,6 +134,31 @@ class DecoderOutput:
 
     occupancy: tuple
     gaussians: GaussianGrid
+
+
+class RMSNorm(nn.Module):
+    """沿末轴以 FP32 累加执行带可学习缩放的 RMSNorm。"""
+
+    def __init__(self, channels, eps=1e-5):
+        super().__init__()
+        self.weight = nn.Parameter(torch.ones(channels))
+        self.eps = eps
+
+    def forward(self, values):
+        return F.rms_norm(values.float(), (values.shape[-1],), self.weight.float(), eps=self.eps).to(values.dtype)
+
+
+class FuseBlock(nn.Module):
+    """在最粗网格上以 Pre-Norm 残差 3×3×3 卷积融合体素特征。"""
+
+    def __init__(self, channels):
+        super().__init__()
+        self.norm = nn.LayerNorm(channels)
+        self.conv = nn.Conv3d(channels, channels, 3, padding=1)
+
+    def forward(self, features):
+        normalized = self.norm(features.movedim(1, -1)).movedim(-1, 1)
+        return features + self.conv(F.gelu(normalized))
 
 
 class DenseBlock(nn.Module):
@@ -114,7 +180,7 @@ class PointCloudAutoencoder(nn.Module):
     """仅用 RGB 点云学习逐体素 RMS 归一化的稠密 latent。"""
 
     # 离线缓存按推理编码实现区分分片。
-    encoding_revision = 2
+    encoding_revision = 3
 
     def __init__(self, settings):
         super().__init__()
@@ -128,6 +194,8 @@ class PointCloudAutoencoder(nn.Module):
         self.point_input = nn.Linear(9 + position_dim, 8)
         self.point_blocks = nn.ModuleList(PointBlock(channels) for channels in (8, 8, 16, 16))
         self.point_expand = nn.Linear(8, 16)
+        self.pool_mean_norm = RMSNorm(16)
+        self.pool_max_norm = RMSNorm(16)
         encoder_channels = (32, 64, 96, 128)
         self.sparse = nn.ModuleList(
             nn.ModuleList(SparseBlock(channels, expansion, kernel) for _ in range(depth))
@@ -137,18 +205,21 @@ class PointCloudAutoencoder(nn.Module):
         coarsest = encoder_channels[-1]
         self.fill = nn.Sequential(nn.Linear(coarsest + position_dim, coarsest), nn.GELU(),
                                   nn.Linear(coarsest, coarsest))
-        self.fuse = nn.ModuleList(nn.Conv3d(coarsest, coarsest, 3, padding=1) for _ in range(3))
+        self.fuse = nn.ModuleList(FuseBlock(coarsest) for _ in range(3))
         latent_channels = settings["latent_channels"]
         self.latent = nn.Conv3d(coarsest, latent_channels, 1)
         channels = (256, 128, 64, 32)
         self.decoder_input = nn.Conv3d(latent_channels, channels[0], 1)
-        self.up = nn.ModuleList(nn.Conv3d(a, 8*b, 1) for a, b in zip(channels, channels[1:]))
+        self.up = nn.ModuleList(nn.Conv3d(a, 8 * b, 1) for a, b in zip(channels, channels[1:]))
+        for conv in self.up:
+            icnr_init_3d(conv)
         self.refine = nn.ModuleList(
             nn.Sequential(*(DenseBlock(c, expansion, kernel) for _ in range(depth)))
             for c, expansion, kernel, depth in zip(channels, (4, 4, 2, 2), (3, 3, 7, 7), (2, 4, 3, 2))
         )
+        self.decoder_norm = nn.ModuleList(nn.LayerNorm(c) for c in channels)
         self.occupancy = nn.ModuleList(nn.Conv3d(c, 1, 1) for c in channels)
-        self.splat_head = nn.Conv3d(channels[-1], settings["gaussians_per_voxel"] * 23, 1)
+        self.splat_head = nn.Conv3d(channels[-1], settings["gaussians_per_voxel"] * GAUSSIAN_CHANNELS, 1)
 
     def _position(self, xyz):
         phase = xyz[..., None] * self.frequencies
@@ -179,7 +250,9 @@ class PointCloudAutoencoder(nn.Module):
                     features = self.point_expand(features)
             _record(xyz.device, start, "point_convolution", profile)
             start = perf_counter()
-            features = pool_points(features, inverse, len(keys))
+            mean = self.pool_mean_norm(mean_by_index(features, inverse, len(keys)))
+            maximum = self.pool_max_norm(max_by_index(features, inverse, len(keys)))
+            features = torch.cat((mean, maximum), dim=-1)
             for level, blocks in enumerate(self.sparse):
                 if level:
                     features, keys = self.down[level - 1](features, keys, self.sizes[level - 1])
@@ -208,8 +281,8 @@ class PointCloudAutoencoder(nn.Module):
         points, colors = zip(*clouds)
         dense = self._encode_packed(torch.cat(points), torch.cat(colors), bounds,
                                     [len(cloud) for cloud in points], profile)
-        for conv in self.fuse:
-            dense = dense + F.gelu(conv(dense))
+        for block in self.fuse:
+            dense = block(dense)
         values = self.latent(dense)
         return normalize_latent(values.movedim(1, -1)).movedim(-1, 1)
 
@@ -229,18 +302,19 @@ class PointCloudAutoencoder(nn.Module):
         validate_decode_bounds(bounds, latent.shape[0])
         features = F.gelu(self.decoder_input(latent))
         occupancy = []
-        for level, (refine, head) in enumerate(zip(self.refine, self.occupancy)):
+        for level, (refine, norm, head) in enumerate(zip(self.refine, self.decoder_norm, self.occupancy)):
             if level:
                 features = F.gelu(pixel_shuffle_3d(self.up[level - 1](features), head.in_channels))
             features = refine(features)
+            features = norm(features.movedim(1, -1)).movedim(-1, 1)
             occupancy.append(head(features)[:, 0].to(head.weight.dtype))
         size = self.sizes[0]
         with torch.autocast(features.device.type, enabled=False):
             features = features.to(self.splat_head.weight.dtype)
-            raw = self.splat_head(features).movedim(1, -1).unflatten(-1, (-1, 23))
+            raw = self.splat_head(features).movedim(1, -1).unflatten(-1, (-1, GAUSSIAN_CHANNELS))
         dtype = torch.promote_types(torch.float32, torch.promote_types(raw.dtype, bounds.dtype))
         bounds = bounds.to(device=raw.device, dtype=dtype)
-        geometry = raw[..., :10].to(dtype)
+        geometry = raw[..., :12].to(dtype)
         anchor = voxel_centers(size, geometry).reshape(*size, 1, 3)
         offset = geometry[..., :3].tanh()
         # 避免饱和的 tanh 因体素边界取整落入两格之外。
@@ -256,7 +330,7 @@ class PointCloudAutoencoder(nn.Module):
         tangent = minimum + 0.70 * edge * geometry[..., 3:5].sigmoid()
         thickness = minimum + (tangent.amin(-1, keepdim=True) - minimum) * geometry[..., 5:6].sigmoid()
         scale = torch.cat((tangent, thickness), dim=-1)
-        rotation = unit_vectors(geometry[..., 6:10])
-        opacity = raw[..., 10].sigmoid()
-        texture = raw[..., 11:].sigmoid().unflatten(-1, (2, 2, 3))
+        rotation = orthonormalize_6d(geometry[..., 6:12])
+        opacity = raw[..., 12].sigmoid()
+        texture = raw[..., 13:].sigmoid().unflatten(-1, (2, 2, 3))
         return DecoderOutput(tuple(occupancy), GaussianGrid(center, scale, rotation, opacity, texture))
