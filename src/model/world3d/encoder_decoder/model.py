@@ -220,6 +220,7 @@ class PointCloudAutoencoder(nn.Module):
         self.decoder_norm = nn.ModuleList(nn.LayerNorm(c) for c in channels)
         self.occupancy = nn.ModuleList(nn.Conv3d(c, 1, 1) for c in channels)
         self.splat_head = nn.Conv3d(channels[-1], settings["gaussians_per_voxel"] * GAUSSIAN_CHANNELS, 1)
+        self._decode_impl = self._decode_tensors
 
     def _position(self, xyz):
         phase = xyz[..., None] * self.frequencies
@@ -296,10 +297,13 @@ class PointCloudAutoencoder(nn.Module):
             boxes.append(box)
         return self.encode_normalized(normalized, rgb, torch.stack(boxes))
 
-    def decode(self, latent, bounds):
-        """给定米制工作区 [B,2,3]，解码米制 Gaussian 及四级占用 logits。"""
-        validate_latent(latent, self.decoder_input.in_channels, self.sizes[-1])
-        validate_decode_bounds(bounds, latent.shape[0])
+    def compile_decode(self):
+        """编译静态形状解码内核，不修改模块权重键名或外部接口。"""
+        from src.training.compile import compile_callable
+
+        self._decode_impl = compile_callable(self._decode_tensors)
+
+    def _decode_tensors(self, latent, bounds):
         features = F.gelu(self.decoder_input(latent))
         occupancy = []
         for level, (refine, norm, head) in enumerate(zip(self.refine, self.decoder_norm, self.occupancy)):
@@ -333,4 +337,11 @@ class PointCloudAutoencoder(nn.Module):
         rotation = orthonormalize_6d(geometry[..., 6:12])
         opacity = raw[..., 12].sigmoid()
         texture = raw[..., 13:].sigmoid().unflatten(-1, (2, 2, 3))
-        return DecoderOutput(tuple(occupancy), GaussianGrid(center, scale, rotation, opacity, texture))
+        return tuple(occupancy), center, scale, rotation, opacity, texture
+
+    def decode(self, latent, bounds):
+        """给定米制工作区 [B,2,3]，解码米制 Gaussian 及四级占用 logits。"""
+        validate_latent(latent, self.decoder_input.in_channels, self.sizes[-1])
+        validate_decode_bounds(bounds, latent.shape[0])
+        occupancy, center, scale, rotation, opacity, texture = self._decode_impl(latent, bounds)
+        return DecoderOutput(occupancy, GaussianGrid(center, scale, rotation, opacity, texture))

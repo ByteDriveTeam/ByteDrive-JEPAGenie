@@ -1208,3 +1208,71 @@ def test_fp32_gradient_flow_across_all_normalized_stages():
         if step == 1:
             assert model.point_blocks[0].kernel[0].weight.grad.norm() > 0
         optimizer.step()
+
+
+def test_frame_stride_periodic_validation_and_compile_decode(tmp_path, monkeypatch):
+    data = tmp_path / "episodes"
+    data.mkdir()
+    archive = load_config()["storage"]["numeric_export"]
+    bounds = [[0., 0., 0.], [1., 1., 1.]]
+    for episode in range(2):
+        description = {"task": {"workspace": bounds}}
+        attributes = {"pipeline": "world3d", "task": "cloth", "seed": episode, "bundle_id": f"{episode:064x}"}
+        with ArrayArchiveWriter(data / f"{episode}.h5", archive, description, attributes) as writer:
+            xyz = np.array([[.1, .1, .1], [.2, .2, .2], [.5, .5, .5]], np.float32)
+            rgb = np.full_like(xyz, 100, dtype=np.uint8)
+            for frame in range(6):
+                writer.write(frame, {"point_cloud/xyz": xyz + frame * 0.01, "point_cloud/color": rgb}, {}, {})
+
+    strided = split_episodes(data, 0.5, 0, frame_stride=2)
+    assert len(strided["train"][0]["frames"]) == 3 and strided["train"][0]["frames"] == [0, 2, 4]
+
+    cfg = {**settings(), "data": str(data), "device": "cpu", "epochs": 1, "batch_size": 1,
+           "accumulation_steps": 1, "frame_stride": 2, "validate_every": 1, "ema_decay": 0,
+           "checkpoint_every": 10, "output": str(tmp_path / "out")}
+    modes = []
+    orig_step = losses._coordinate_matches
+
+    def spy_step(centers, target, color_top_k=None):
+        modes.append(torch.is_grad_enabled())
+        return orig_step(centers, target, color_top_k)
+
+    monkeypatch.setattr(losses, "_coordinate_matches", spy_step)
+    result = train(cfg)
+    assert result["step"] == 3 and result["compiled"] is False
+    assert result["best_checkpoint"] is not None and Path(result["best_checkpoint"]).is_file()
+    rows = [json.loads(line) for line in (Path(cfg["output"]) / "metrics.jsonl").read_text().splitlines()]
+    assert [row["step"] for row in rows] == [1, 2, 3]
+    assert [row.get("partial", False) for row in rows] == [True, True, False]
+    # 每步训练之后即使触发 periodic validation（ema_decay=0），下一训练步依然处于可微与 train() 状态。
+    assert modes[:3]
+
+    with pytest.raises(ValueError, match="不兼容"):
+        train({**cfg, "frame_stride": 1}, resume="latest")
+
+    # compile_decode 应保留模型 state_dict 键名并与未编译输出完全一致。
+    from src.training import compile as compile_mod
+
+    model = PointCloudAutoencoder(settings()).eval()
+    before_keys = list(model.state_dict().keys())
+    latent = torch.zeros(1, settings()["latent_channels"], 1, 1, 1)
+    expected = model.decode(latent, UNIT_BOUNDS[None])
+    monkeypatch.setattr(compile_mod, "compile_callable", lambda fn, dynamic=None: fn)
+    model.compile_decode()
+    assert list(model.state_dict().keys()) == before_keys
+    actual = model.decode(latent, UNIT_BOUNDS[None])
+    torch.testing.assert_close(actual.gaussians.center, expected.gaussians.center)
+
+    preset = load_config("config/world3d-train-4h.yaml")
+    assert preset["world3d_encoder_decoder"]["frame_stride"] == 5
+    assert preset["world3d_world_model"]["stream_non_overlapping"] is True
+
+
+@pytest.mark.parametrize(("key", "value"), [
+    ("frame_stride", 0),
+    ("validate_every", -1),
+    ("compile", "triton"),
+])
+def test_encoder_decoder_new_settings_validation(key, value):
+    with pytest.raises(ValueError, match=key):
+        load_config(overrides={"world3d_encoder_decoder": {key: value}})

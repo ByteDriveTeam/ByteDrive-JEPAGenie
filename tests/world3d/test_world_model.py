@@ -810,3 +810,99 @@ def test_prepare_cache_and_train_four_stages(tmp_path, monkeypatch):
                 "model": encoder.state_dict()}, checkpoint)
     different = prepare({**settings, "encoder_checkpoint": str(checkpoint)})
     assert different["manifest"] != prepared["manifest"] and different["reused"] == 0
+
+
+def test_stream_non_overlapping_and_periodic_validation(tmp_path, monkeypatch):
+    from src.training.world3d.world_model import latent_residency
+
+    monkeypatch.setattr(latent_residency, "_available_ram", lambda: 10**8)
+    # 1) 验证 non_overlapping=True 时任意两段流含 8 帧历史在内的完整帧范围零交叠。
+    schedule = StreamSchedule([(0, 0, 120)], horizon=8, lanes=4, chunks_per_stream=4, non_overlapping=True)
+    intervals = []
+    for lane in schedule.lanes:
+        for episode, start, length in lane:
+            intervals.append((start, start + 8 + length))
+    intervals.sort()
+    for (_, stop), (next_start, _) in zip(intervals, intervals[1:], strict=False):
+        assert stop <= next_start
+    # 同流内部各块仍然连续前进。
+    for group in schedule.groups(0):
+        for chunk in group.values():
+            assert chunk.steps <= 8
+
+    # 2) 验证 validate_every=1 轮内周期验证可原子更新 best.pt 且 metrics.jsonl 无重复 step。
+    config = load_config()
+    data = tmp_path / "data"
+    data.mkdir()
+    for seed in range(3):
+        _archive(data / f"{seed}.h5", config["storage"]["numeric_export"], seed, sparse=False)
+    autoencoder = {**config["world3d_encoder_decoder"], "grid_size": [8, 8, 8]}
+    checkpoint = tmp_path / "encoder.pt"
+    torch.save({"kind": "world3d_encoder_decoder", "version": 12, "settings": autoencoder,
+                "model": PointCloudAutoencoder(autoencoder).state_dict()}, checkpoint)
+    settings = {**config["world3d_world_model"], "dim": 48, "heads": 3, "ffn_mult": 1.5, "film_hidden": 24,
+                "no_rope_heads": 2, "device": "cpu", "layers": 2, "epochs": 1, "batch_size": 1,
+                "accumulation_steps": 1, "data": str(data), "encoder_checkpoint": str(checkpoint),
+                "cache": str(tmp_path / "cache"), "validate_every": 1, "checkpoint_every": 10,
+                "ema_decay": 0, "output": str(tmp_path / "run")}
+    settings["manifest"] = prepare(settings)["manifest"]
+    result = train(settings, 1)
+    assert result["best_checkpoint"] is not None and Path(result["best_checkpoint"]).is_file()
+    assert result["compiled"] is False and result["flex_attention"] is False
+    import json
+    rows = [json.loads(line) for line in (Path(settings["output"]) / "metrics.jsonl").read_text().splitlines()]
+    steps = [row["step"] for row in rows]
+    assert len(steps) == len(set(steps)) == result["step"]
+    assert rows[-1].get("partial", False) is False
+
+
+def test_compile_helper_local_backward_and_flex_attention_routing(monkeypatch):
+    from src.model.world3d.world_model import model as wm_model
+    from src.training.compile import resolve_compile
+    from src.training.distributed import DistributedRun, LocalBackward
+
+    assert resolve_compile(False, torch.device("cuda")) is False
+    assert resolve_compile("auto", torch.device("cpu")) is False
+    monkeypatch.setattr("importlib.util.find_spec", lambda name: object() if name == "triton" else None)
+    assert resolve_compile("auto", torch.device("cuda")) is True
+
+    settings = {**load_config()["world3d_world_model"], "layers": 2, "dim": 48, "heads": 3, "no_rope_heads": 1}
+    model = WorldModel(settings, 8, (1, 1, 1))
+    # head_dim=16 在 CPU 上也应安全回退 SDPA。
+    assert model.prepare_flex_attention(torch.device("cpu")) is False
+    # 非 2 的幂次 head_dim 即使在 CUDA 下也安全回退。
+    odd_settings = {**load_config()["world3d_world_model"], "layers": 2, "dim": 40, "heads": 2, "no_rope_heads": 0}
+    odd_model = WorldModel(odd_settings, 8, (1, 1, 1))
+    assert odd_model.prepare_flex_attention(torch.device("cuda")) is False
+
+    # 当 mask 为 BlockMask 实例时 SpaceTimeAttention 应走 flex_attention 分支。
+    class FakeBlockMask:
+        pass
+
+    called = []
+    monkeypatch.setattr(wm_model, "BlockMask", FakeBlockMask)
+    monkeypatch.setattr(wm_model, "flex_attention", lambda q, k, v, block_mask: (called.append(block_mask), v)[1])
+    tokens = torch.zeros(1, 9, 1, 48)
+    fake_mask = FakeBlockMask()
+    model.blocks[0].attention(tokens, (model.rotary_cos, model.rotary_sin), fake_mask)
+    assert called == [fake_mask]
+
+    # LocalBackward 绑定自定义编译方法不污染 model.state_dict。
+    keys_before = list(model.state_dict().keys())
+    invoked = []
+    forward = LocalBackward(model, DistributedRun(torch.device("cpu")),
+                            methods={"forward_step": lambda *a, **kw: (invoked.append(True), model.forward_step(*a, **kw))[1]})
+    out, _ = forward("forward_step", torch.zeros(1, 8, 8, 1, 1, 1), torch.zeros(1, 2, 7))
+    assert invoked == [True] and out.shape == (1, 8, 1, 1, 1)
+    assert list(model.state_dict().keys()) == keys_before
+
+
+@pytest.mark.parametrize(("key", "value"), [
+    ("latent_cache_dtype", "fp8"),
+    ("stream_non_overlapping", 1),
+    ("validate_every", -1),
+    ("compile", 1),
+])
+def test_world_model_new_settings_validation(key, value):
+    with pytest.raises(ValueError, match=key):
+        load_config(overrides={"world3d_world_model": {key: value}})

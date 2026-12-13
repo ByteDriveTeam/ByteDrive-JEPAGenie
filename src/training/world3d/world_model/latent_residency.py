@@ -3,7 +3,7 @@
 模块: src/training/world3d/world_model/latent_residency.py
 依赖: torch, .rollout
 读取配置: world3d_world_model（经参数传入）
-对外接口: place_latents
+对外接口: place_latents, resolve_latent_cache_dtype
 """
 
 import os
@@ -49,14 +49,27 @@ def _available_ram():
     return None
 
 
-def place_latents(packed, model, optimizer, sample, settings, stage, device, progress, lanes):
-    """选择驻留层级，CUDA 和 RAM 内存不足时保留可用的 mmap。"""
+def resolve_latent_cache_dtype(settings, device):
+    """解析派生缓存与显存/内存驻留精度；auto 在 CUDA BF16 训练时使用 bf16。"""
+    configured = settings["latent_cache_dtype"]
+    if configured == "auto":
+        return "bf16" if device.type == "cuda" and settings["precision"] == "bf16" else "fp32"
+    return configured
+
+
+def place_latents(packed, model, optimizer, sample, settings, stage, device, progress, lanes, *, intervals=None):
+    """选择驻留层级，支持按分片区间预算和降级，CUDA/RAM 不足时保留 mmap。"""
     policy = settings["latent_residency"]
-    result = {"residency": "mmap", "bytes": packed.nbytes, "fallback": []}
+    target_bytes = packed.nbytes if intervals is None else packed.resident_nbytes(intervals)
+    result = {"residency": "mmap", "bytes": target_bytes, "total_bytes": packed.nbytes,
+              "dtype": getattr(packed, "latent_dtype", "fp32"), "sharded": intervals is not None, "fallback": []}
     if policy == "auto" and device.type == "cuda":
         try:
-            if can_cache_cuda(model, optimizer, sample, settings, stage, device, progress, lanes, packed.nbytes):
-                packed.load_cuda(device)
+            if can_cache_cuda(model, optimizer, sample, settings, stage, device, progress, lanes, target_bytes):
+                if intervals is None:
+                    packed.load_cuda(device)
+                else:
+                    packed.load_cuda(device, intervals=intervals)
                 return {**result, "residency": "cuda"}
             result["fallback"].append("CUDA 预算需预留模型训练峰值")
         except (torch.cuda.OutOfMemoryError, MemoryError):
@@ -65,11 +78,14 @@ def place_latents(packed, model, optimizer, sample, settings, stage, device, pro
         available = _available_ram()
         if available is None:
             result["fallback"].append("无法获取可用物理内存")
-        elif packed.nbytes > available * settings["latent_ram_fraction"]:
+        elif target_bytes > available * settings["latent_ram_fraction"]:
             result["fallback"].append("可用物理内存不足")
         else:
             try:
-                packed.load_ram()
+                if intervals is None:
+                    packed.load_ram()
+                else:
+                    packed.load_ram(intervals=intervals)
                 return {**result, "residency": "ram"}
             except MemoryError:
                 result["fallback"].append("RAM 常驻分配失败")

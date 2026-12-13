@@ -15,7 +15,7 @@ def validate_encoder_decoder(settings):
     for key in ("latent_channels", "position_bands", "gaussians_per_voxel", "epochs", "batch_size",
                 "accumulation_steps", "checkpoint_every",
                 "color_top_k", "color_chunk", "seed", "max_steps", "num_workers", "prefetch_batches",
-                "open_files_per_worker", "shuffle_block_frames", "shuffle_buffer_blocks"):
+                "open_files_per_worker", "frame_stride", "shuffle_block_frames", "shuffle_buffer_blocks"):
         minimum = 0 if key in ("seed", "max_steps", "num_workers") else 2 if key == "gaussians_per_voxel" else 1
         if type(settings[key]) is not int or settings[key] < minimum:
             raise ValueError(f"{prefix}.{key}: 必须为不小于 {minimum} 的整数")

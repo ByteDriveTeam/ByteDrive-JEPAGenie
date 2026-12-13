@@ -54,6 +54,10 @@ def validate_world_model(settings):
         raise ValueError(f"{prefix}: 显存预算比例须在 (0,1)，自动批量开关须为布尔值")
     if not 0 < settings["latent_ram_fraction"] < 1 or settings["latent_residency"] not in ("auto", "host", "mmap"):
         raise ValueError(f"{prefix}: latent_ram_fraction 须在 (0,1)，latent_residency 需要 auto、host 或 mmap")
+    if settings["latent_cache_dtype"] not in ("auto", "fp32", "bf16", "fp16"):
+        raise ValueError(f"{prefix}.latent_cache_dtype: 需要 auto、fp32、bf16 或 fp16")
+    if type(settings["stream_non_overlapping"]) is not bool:
+        raise ValueError(f"{prefix}.stream_non_overlapping: 必须为布尔值")
     tails = settings["fp32_epochs"]
     if (not isinstance(tails, list) or len(tails) != STAGE_COUNT
             or any(type(tail) is not int or tail < 0 for tail in tails)):

@@ -83,6 +83,63 @@ def test_concurrent_pack_and_read_equivalence_without_opening_shards(manifest, m
                 np.testing.assert_array_equal(actual[0], wanted)
 
 
+@pytest.mark.parametrize(("cache_dtype", "expected_torch", "rtol"), [
+    ("bf16", torch.bfloat16, 1e-2),
+    ("fp16", torch.float16, 1e-3),
+])
+def test_packed_half_precision_storage_and_conversion(manifest, cache_dtype, expected_torch, rtol):
+    path, info = manifest
+    fp32_dir, _ = latent_pack.ensure_pack(path, info, dtype="fp32")
+    half_dir, reused = latent_pack.ensure_pack(path, info, dtype=cache_dtype)
+    assert not reused and half_dir != fp32_dir and half_dir.name.endswith(f"-{cache_dtype}")
+    with (latent_pack.PackedLatents(fp32_dir, path, info, dtype="fp32") as fp32_pack,
+          latent_pack.PackedLatents(half_dir, path, info, dtype=cache_dtype) as half_pack):
+        assert half_pack.latents.nbytes * 2 == fp32_pack.latents.nbytes
+        assert half_pack.conditions.dtype == np.float32
+        split = info["episodes"][1:]
+        with (LatentWindows(path.parent, split, 4, (4, 1, 1, 1), packed=fp32_pack) as ref_win,
+              LatentWindows(path.parent, split, 4, (4, 1, 1, 1), packed=half_pack) as half_win):
+            ref_chunk, ref_act = ref_win.read_chunk(1, 16, 3, include_history=False)
+            half_chunk, half_act = half_win.read_chunk(1, 16, 3, include_history=False)
+            assert half_chunk.dtype == np.float32
+            np.testing.assert_array_equal(half_act, ref_act)
+            np.testing.assert_allclose(half_chunk, ref_chunk, rtol=rtol, atol=1e-2)
+            chunks = [Chunk(1, 16, 3, 16, False)]
+            batch_half, _ = half_win.read_batch(chunks, torch.device("cpu"), include_history=False)
+            assert batch_half.dtype == expected_torch
+            batch_fp32, _ = half_win.read_batch(chunks, torch.device("cpu"), include_history=False,
+                                                latent_dtype=torch.float32)
+            assert batch_fp32.dtype == torch.float32
+            torch.testing.assert_close(batch_fp32[0], torch.from_numpy(ref_chunk), rtol=rtol, atol=1e-2)
+
+
+def test_sharded_ram_residency_and_mmap_fallback(manifest, monkeypatch):
+    path, info = manifest
+    bf16_dir, _ = latent_pack.ensure_pack(path, info, dtype="bf16")
+    assert latent_pack.merge_intervals([(10, 15), (5, 10), (20, 22), (21, 25), (30, 30)]) == (
+        (5, 20), (15, 25), (0, 10), 15
+    )
+    with latent_pack.PackedLatents(bf16_dir, path, info, dtype="bf16") as packed:
+        intervals = [(10, 20), (35, 40)]
+        expected_bytes = packed.resident_nbytes(intervals)
+        assert expected_bytes < packed.nbytes
+        monkeypatch.setattr(latent_residency, "_available_ram", lambda: expected_bytes * 4)
+        settings = {"latent_residency": "host", "latent_ram_fraction": 0.5, "latent_cache_dtype": "bf16"}
+        placement = latent_residency.place_latents(packed, None, None, None, settings, 1,
+                                                   torch.device("cpu"), {}, 1, intervals=intervals)
+        assert placement["residency"] == "ram" and placement["sharded"] is True
+        assert placement["bytes"] == expected_bytes and placement["total_bytes"] == packed.nbytes
+        assert placement["dtype"] == "bf16"
+        assert packed.resident[0].shape[0] == 15
+        # 命中分片区间走 RAM 驻留，未命中区间自动回退 mmap 读出一致数值。
+        hit_frames, _ = packed.batch([slice(10, 15)], [slice(10, 15)], torch.device("cpu"),
+                                     latent_dtype=torch.float32)
+        miss_frames, _ = packed.batch([slice(0, 5)], [slice(0, 5)], torch.device("cpu"),
+                                      latent_dtype=torch.float32)
+        np.testing.assert_array_equal(hit_frames[0].numpy(), packed.read_latents_numpy(slice(10, 15)))
+        np.testing.assert_array_equal(miss_frames[0].numpy(), packed.read_latents_numpy(slice(0, 5)))
+
+
 def test_interrupted_pack_can_be_retried(manifest, monkeypatch):
     path, info = manifest
     with monkeypatch.context() as patches:

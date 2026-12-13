@@ -66,9 +66,15 @@ def split_episode_groups(episodes, validation_fraction, seed):
             "validation": [entry for entry in episodes if tuple(entry["identity"]) in validation]}
 
 
-def split_episodes(path, validation_fraction, seed):
-    """在展开帧号前冻结原始回合划分。"""
-    return split_episode_groups(cloud_episodes(path), validation_fraction, seed)
+def split_episodes(path, validation_fraction, seed, *, frame_stride=1):
+    """在展开帧号前冻结原始回合划分，可选固定步长抽帧。"""
+    splits = split_episode_groups(cloud_episodes(path), validation_fraction, seed)
+    if frame_stride <= 1:
+        return splits
+    return {
+        name: [{**entry, "frames": entry["frames"][::frame_stride]} for entry in entries]
+        for name, entries in splits.items()
+    }
 
 
 class CloudFrames(AbstractContextManager):

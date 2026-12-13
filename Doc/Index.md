@@ -13,6 +13,7 @@
 - `requirements-lock.txt` — 固定验收环境中的精确依赖版本。
 - `config/default.yaml` — 集中维护仿真、场景、传感、存储、导出及模型训练默认值。
 - `config/world3d-cloth-4h.yaml` — 使用 Godot 采集叠布的物理状态、彩色点云、双臂动作、末端状态与指腹接触力。
+- `config/world3d-train-4h.yaml` — 面向 4 小时 10 Hz 大规模数据的 3DWS 自编码器与预测器训练预设。
 - `config/schema.py` — 校验统一配置及跨字段约束，解析双臂任务的共享和局部工作区。
 - `config/__init__.py` — 安全加载 YAML（优先 LibYAML），提供递归覆盖、历史回合配置兼容及项目路径解析。
 - `src/__init__.py` — 声明采集、世界模型与训练核心包职责。
@@ -115,6 +116,7 @@
 - `src/training/meanflow/__init__.py` — 标识 MeanFlow 训练实现包。
 - `src/training/meanflow/engine.py` — 管理窗口训练、FP32退火、显存选批与累积、预测头冻结、DDP、精确续训及采样。
 - `src/training/checkpoints.py` — 维护训练 EMA、随机状态、输出锁和原子最优检查点。
+- `src/training/compile.py` — 检测 Triton/CUDA 编译可用性并提供保持权重键名的模型方法编译封装。
 - `src/training/checks/__init__.py` — 校验训练设备的 CUDA BF16 支持。
 - `src/training/distributed.py` — 管理训练进程组、DDP 包装、分片统计及优化器步边界的梯度归约。
 - `src/training/schedule.py` — 按计划优化器步数构建线性预热与余弦退火调度。

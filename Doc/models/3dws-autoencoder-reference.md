@@ -39,7 +39,7 @@ Decoder 的各级块在该级上采样之后、逐体素 `LayerNorm` 与占用�
 
 推理和精确续训均要求 v12（`encoding_revision: 3`，训练目标 v5）。v12 检查点的 `model` 是验证和推理使用的权重，`online_model` 连同 AdamW、调度器、各 rank 随机状态、源回合清单及全局样本游标用于精确续训，续训需保持相同的训练日程和 world size。从较早检查点恢复时指定另一个输出目录。可用 `src.training.world3d.encoder_decoder.load_model` 加载推理权重，再发布 v4 latent 缓存并[从第 1 阶段训练预测器](3dws-predictor.zh-CN.md#缓存与四阶段训练)。
 
-训练按回合划分验证集，同任务同种子的多个渲染版本进入同一组。每个完整 epoch 保存 `epoch_XXXXXX.pt`，保留最近五份。轮内每隔 `checkpoint_every` 个优化器步或提前停止时保存 `last.pt`。验证用 FP32 运行保存的 EMA 权重，`ema_decay: 0` 时使用在线权重。`best.pt` 记录完整 epoch 的最低 `validation.total`，无验证样本时跳过。日志记录学习率、精度、各损失和四级占用指标。`coordinates` 为权重乘入前的坐标损失。
+训练按回合划分验证集，同任务同种子的多个渲染版本进入同一组。可通过 `frame_stride` 设置固定步长抽帧（默认 `1` 保留全部采样帧；大规模 4 小时 10 Hz 预设 [world3d-train-4h.yaml](../../config/world3d-train-4h.yaml) 设为 `5`），抽帧结果冻结在检查点 `manifest` 中。每个完整 epoch 保存 `epoch_XXXXXX.pt`，保留最近五份。轮内每隔 `checkpoint_every` 个优化器步或提前停止时保存 `last.pt`；配置 `validate_every > 0` 时按优化器步周期执行验证并追加 `partial: true` 记录。验证用 FP32 运行保存的 EMA 权重，`ema_decay: 0` 时使用在线权重。`best.pt` 记录历次验证（含轮内周期验证与完整 epoch 验证）的最低 `validation.total`，无验证样本时跳过。`compile: auto` 在具备 Triton 的 CUDA 设备上对 `decode` 静态内核启用 `torch.compile`，同时保持模型权重键名不变。日志记录学习率、精度、各损失和四级占用指标。`coordinates` 为权重乘入前的坐标损失。
 
 CUDA 的 BF16 autocast 覆盖编码器与解码器主干。归一化坐标、体素索引、Gaussian 输出与 6D 旋转 Gram-Schmidt 正交化、重建和一致性损失保持 FP32。训练在每个 rank 上累计实际微批，DDP 按全局实有样本数缩放梯度，尾组和验证均使用真实帧计数。
 

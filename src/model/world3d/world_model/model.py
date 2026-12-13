@@ -13,6 +13,11 @@ from torch import nn
 from torch.nn import functional as F
 from torch.utils.checkpoint import checkpoint
 
+try:
+    from torch.nn.attention.flex_attention import BlockMask, create_block_mask, flex_attention
+except ImportError:
+    BlockMask = create_block_mask = flex_attention = None
+
 from config.checks.world3d_world_model import ACTION_CONDITION_DIM, HISTORY_FRAMES
 from src.model.meanflow.layers import FeedForward
 from src.model.world3d.encoder_decoder import normalize_latent
@@ -160,7 +165,10 @@ class SpaceTimeAttention(nn.Module):
         if self.rope_heads < self.heads:
             query = torch.cat((query, q[:, self.rope_heads:]), dim=1)
             key = torch.cat((key, k[:, self.rope_heads:]), dim=1)
-        result = F.scaled_dot_product_attention(query, key, v, attn_mask=mask)
+        if BlockMask is not None and isinstance(mask, BlockMask):
+            result = flex_attention(query, key, v, block_mask=mask)
+        else:
+            result = F.scaled_dot_product_attention(query, key, v, attn_mask=mask)
         return self.output(result.transpose(1, 2).reshape_as(x))
 
 
@@ -215,6 +223,10 @@ class WorldModel(nn.Module):
         time = torch.arange(HISTORY_FRAMES + 1)
         coordinates = torch.cartesian_prod(time, *(torch.arange(side) for side in self.grid_size))
         voxel_count = len(coordinates) // len(time)
+        self.voxel_count = voxel_count
+        self.sequence_length = len(coordinates)
+        self._block_mask = None
+        self._block_mask_device = None
         self.query = nn.Parameter(torch.empty(voxel_count, self.dim))
         nn.init.normal_(self.query, std=0.02)
         bands = torch.pi * torch.tensor(POSE_FOURIER_MULTIPLIERS, dtype=torch.float32)
@@ -227,6 +239,26 @@ class WorldModel(nn.Module):
         # 帧内双向可见，历史与两级记忆只依赖当前及过去的帧。
         self.register_buffer("attention_mask", frames[:, None] >= frames[None, :], persistent=False)
 
+    def prepare_flex_attention(self, device=None):
+        """在 CUDA 且头维为 >=16 的 2 的幂次时预构建块稀疏帧级因果掩码。"""
+        device = self.attention_mask.device if device is None else torch.device(device)
+        head_dim = self.blocks[0].attention.head_dim
+        if (flex_attention is None or create_block_mask is None or device.type != "cuda"
+                or head_dim < 16 or (head_dim & (head_dim - 1)) != 0):
+            self._block_mask = self._block_mask_device = None
+            return False
+        voxels = self.voxel_count
+
+        def frame_causal(_b, _h, q_idx, kv_idx):
+            return (q_idx // voxels) >= (kv_idx // voxels)
+
+        self._block_mask = create_block_mask(
+            frame_causal, B=None, H=None, Q_LEN=self.sequence_length,
+            KV_LEN=self.sequence_length, device=device,
+        )
+        self._block_mask_device = device
+        return True
+
     def _features(self, history, actions, batch_steps, memory):
         historical = self.input(history.flatten(3).transpose(2, 3))
         query = self.query.to(historical.dtype).expand(historical.shape[0], 1, -1, -1)
@@ -238,9 +270,11 @@ class WorldModel(nn.Module):
         states, next_states = iter(memory), []
         recompute = self.activation_checkpointing and self.training and torch.is_grad_enabled()
         rotary = self.rotary_cos, self.rotary_sin
+        mask = (self._block_mask if self._block_mask is not None and self._block_mask_device == x.device
+                else self.attention_mask)
         for block in self.blocks:
             state = next(states) if block.memory is not None else None
-            args = (x, condition, rotary, self.attention_mask, batch_steps, state)
+            args = (x, condition, rotary, mask, batch_steps, state)
             if recompute:
                 x, state = checkpoint(block, *args, use_reentrant=False)
             else:

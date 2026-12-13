@@ -275,7 +275,7 @@ class LatentWindows(AbstractContextManager):
         first_frame = start if include_history else first_target
         if self.packed is not None:
             frames, actions = self._packed_slices(number, start, steps, include_history)
-            return self.packed.latents[frames].copy(), self.packed.conditions[actions].copy()
+            return self.packed.read_latents_numpy(frames), self.packed.conditions[actions].copy()
         if self.current != number:
             self.__exit__()
             path, _ = self.episodes[number]
@@ -290,11 +290,20 @@ class LatentWindows(AbstractContextManager):
         begin = offset + start if include_history else target
         return slice(begin, min(end, target + steps)), slice(target - 1, min(end, target + steps - 1))
 
-    def read_batch(self, chunks, device, *, include_history):
+    def read_batch(self, chunks, device, *, include_history, latent_dtype=None):
         """从共享缓存直接在目标层级组批。"""
         slices = [self._packed_slices(chunk.episode, chunk.start, chunk.steps, include_history) for chunk in chunks]
         frames, actions = zip(*slices, strict=True)
-        return self.packed.batch(frames, actions, device)
+        return self.packed.batch(frames, actions, device, latent_dtype=latent_dtype)
+
+    def rank_intervals(self, schedule, rank, world_size):
+        """提取指定 rank 在调度中实际读取的全局帧区间，供 DDP 分片驻留。"""
+        intervals = []
+        for lane in schedule.lanes[rank::world_size]:
+            for episode, start, length in lane:
+                offset, end = self.episodes[episode][0]
+                intervals.append((offset + start, min(end, offset + start + HISTORY_FRAMES + length)))
+        return intervals
 
     def __exit__(self, *_exc):
         if self.archive is not None:

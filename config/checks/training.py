@@ -10,3 +10,9 @@ def validate_training(settings, prefix):
             raise ValueError(f"{prefix}.{key}: 需要 [0, 1) 内的有限数值")
     if settings["precision"] not in ("bf16", "fp32"):
         raise ValueError(f"{prefix}.precision: 需要 bf16 或 fp32")
+    compile_mode = settings["compile"]
+    if type(compile_mode) is not bool and compile_mode != "auto":
+        raise ValueError(f"{prefix}.compile: 需要 auto、true 或 false")
+    validate_every = settings["validate_every"]
+    if type(validate_every) is not int or validate_every < 0:
+        raise ValueError(f"{prefix}.validate_every: 必须为不小于 0 的整数")

@@ -33,12 +33,13 @@ class Chunk(NamedTuple):
 class StreamSchedule:
     """平衡各批位置的块数，按种子重排每个位置内的独立流。"""
 
-    def __init__(self, runs, horizon, lanes, chunks_per_stream=None):
+    def __init__(self, runs, horizon, lanes, chunks_per_stream=None, *, non_overlapping=False):
         self.horizon = horizon
         segments = []
         for episode, start, length in runs:
             limit = length if chunks_per_stream is None else horizon * chunks_per_stream
-            for age in range(0, length, limit):
+            step = limit + HISTORY_FRAMES if (non_overlapping and chunks_per_stream is not None) else limit
+            for age in range(0, length, step):
                 segments.append((episode, start + age, min(limit, length - age)))
         self.lanes = [[] for _ in range(min(lanes, len(segments)))]
         loads = [(0, lane) for lane in range(len(self.lanes))]
@@ -81,7 +82,11 @@ def stream_group(model, dataset, group, active, microbatch, device, precision, t
             warm = bool(chunks[0].age)
             read_history = teacher_forcing or not warm
             if getattr(dataset, "packed", None) is not None:
-                frames, actions = dataset.read_batch(chunks, device, include_history=read_history)
+                target_dtype = torch.float32 if precision == "fp32" else None
+                frames, actions = dataset.read_batch(chunks, device, include_history=read_history,
+                                                     latent_dtype=target_dtype)
+                if precision == "bf16" and frames.dtype == torch.float16:
+                    frames = frames.to(torch.bfloat16)
             else:
                 loaded = [dataset.read_chunk(chunk.episode, chunk.start, chunk.steps, include_history=read_history)
                           for chunk in chunks]

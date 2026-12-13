@@ -1,0 +1,22 @@
+# 面向 4 小时 10 Hz（~14.4 万帧）3DWS 数据的自编码器与预测器训练预设。
+world3d_encoder_decoder:
+  data: datasets_output/world3d-cloth-4h
+  frame_stride: 5  # 2 Hz 固定步长抽帧：14.4 万帧 -> ~2.88 万帧（训练 ~2.59 万帧）
+  epochs: 20  # 单卡有效批量 32 时约 1.62 万步
+  batch_size: 8
+  accumulation_steps: 4
+  checkpoint_every: 250
+  validate_every: 500
+  compile: auto
+
+world3d_world_model:
+  data: datasets_output/world3d-cloth-4h
+  latent_cache_dtype: auto  # CUDA BF16 训练下以 BF16 存储与驻留，显存/磁盘/带宽减半
+  stream_non_overlapping: true  # 流间跳过 8 帧历史，使完整窗口严格非重叠
+  epochs: 20
+  batch_size: 4
+  accumulation_steps: 4
+  checkpoint_every: 250
+  validate_every: 500
+  fp32_epochs: [0, 0, 0, 2]
+  compile: auto

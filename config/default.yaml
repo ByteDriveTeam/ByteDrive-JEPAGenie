@@ -422,14 +422,17 @@ world3d_encoder_decoder:
   batch_size: 8
   accumulation_steps: 1  # 每个 rank 累积的微批数
   precision: bf16  # CUDA 自动混合精度，CPU 使用 FP32
+  compile: auto  # auto 在具备 Triton 的 CUDA 上启用 torch.compile，也可设为 true/false
   num_workers: 4
   prefetch_batches: 2  # 每个 worker 的预取批次数
   open_files_per_worker: 16
+  frame_stride: 1  # 固定步长抽帧（1 保留全部采样帧）
   shuffle_mode: episode_blocks  # 也可使用 global 全局混洗
   shuffle_block_frames: 64
   shuffle_buffer_blocks: 8
   max_steps: 0  # 0 表示由 epoch 数决定
   checkpoint_every: 10
+  validate_every: 0  # 0 仅在完整 epoch 结束验证；正整数按优化器步周期验证
   validation_fraction: 0.1
   learning_rate: 0.0003
   warmup_fraction: 0.05
@@ -466,14 +469,17 @@ world3d_world_model:
   output: output/training/3dws-world-model
   device: auto
   encoding_batch_size: 4
+  latent_cache_dtype: auto  # auto 在 CUDA BF16 训练下以 BF16 存储/驻留，也可设为 fp32/bf16/fp16
   latent_residency: auto  # auto 优先 CUDA，其次 RAM 和 mmap；host 从 RAM 开始；mmap 直接映射
   latent_ram_fraction: 0.5  # 可用于常驻 latent 的可用物理内存比例
+  stream_non_overlapping: false  # true 时流间跳过历史帧，使含 8 帧历史的完整流窗口严格非重叠
   seed: 0
   epochs: 100  # 当前手动选择阶段的轮数
   batch_size: 2
   accumulation_steps: 4
   max_steps: 0
   checkpoint_every: 10
+  validate_every: 0  # 0 仅在完整 epoch 结束验证；正整数按优化器步周期验证
   validation_fraction: 0.1
   learning_rate: 0.0003
   stage_learning_rate_scales: [1.0, 1.0, 0.5, 0.25]
@@ -484,6 +490,7 @@ world3d_world_model:
   noise_max: 0.25  # 阶段 2 的噪声标准差相对于体素通道 RMS 的比例上限
   noise_ramp_fraction: 0.25  # 线性升幅占计划优化步数的比例
   precision: bf16
+  compile: auto  # auto 在具备 Triton 的 CUDA 上启用 torch.compile 与 flex_attention
   fp32_epochs: [0, 0, 0, 4]  # 各阶段末尾切回 FP32 的轮数
   adaptive_batch: true
   memory_fraction: 0.85

@@ -182,3 +182,46 @@ def test_best_recovered_after_publication_interruption(tmp_path, monkeypatch):
 def test_training_settings_validation(section, key, value):
     with pytest.raises(ValueError, match=key):
         load_config(overrides={section: {key: value}})
+
+
+def _sharded_worker(rank, predictor, store, out_queue):
+    torch.set_num_threads(1)
+    dist.init_process_group("gloo", init_method=store, rank=rank, world_size=2, timeout=timedelta(seconds=60))
+    try:
+        result = train_predictor(predictor, 1)
+        out_queue.put((rank, result["latent_io"]))
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.skipif(not dist.is_available() or not dist.is_gloo_available(), reason="需要 Gloo")
+def test_ddp_sharded_latent_residency(tmp_path):
+    config = load_config()
+    archive = config["storage"]["numeric_export"]
+    encoder = {**config["world3d_encoder_decoder"], "grid_size": [8, 8, 8], "latent_channels": 8, "gaussians_per_voxel": 2}
+    model_checkpoint = tmp_path / "encoder-v12.pt"
+    torch.save({"kind": "world3d_encoder_decoder", "version": 12, "settings": encoder,
+                "model": PointCloudAutoencoder(encoder).state_dict()}, model_checkpoint)
+    episodes = tmp_path / "episodes"
+    episodes.mkdir()
+    for seed in range(6):
+        _archive(episodes / f"{seed}.h5", archive, seed)
+    predictor = {**config["world3d_world_model"], "dim": 16, "heads": 2, "layers": 2, "film_hidden": 8,
+                 "no_rope_heads": 1, "data": str(episodes), "device": "cpu", "latent_residency": "host",
+                 "latent_ram_fraction": 0.99, "encoder_checkpoint": str(model_checkpoint),
+                 "cache": str(tmp_path / "cache"), "epochs": 1, "batch_size": 1, "accumulation_steps": 1,
+                 "tbptt_steps": 2, "ema_decay": 0, "output": str(tmp_path / "predictor")}
+    predictor["manifest"] = prepare(predictor)["manifest"]
+    ctx = mp.get_context("spawn")
+    queue = ctx.SimpleQueue()
+    previous_threads = torch.get_num_threads()
+    torch.set_num_threads(1)
+    try:
+        mp.spawn(_sharded_worker, args=(predictor, (tmp_path / "ddp_shard").as_uri(), queue), nprocs=2, join=True)
+        reports = dict(queue.get() for _ in range(2))
+        assert len(reports) == 2
+        for info in reports.values():
+            assert info["sharded"] is True and info["residency"] == "ram"
+            assert info["bytes"] < info["total_bytes"]
+    finally:
+        torch.set_num_threads(previous_threads)

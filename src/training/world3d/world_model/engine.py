@@ -24,11 +24,12 @@ from src.model.world3d.world_model import WorldModel
 from src.training.checkpoints import (EMA, output_lock as _lock_output, recover_best, restore_rng, rng_state,
                                       save_checkpoint, seed_torch, update_best)
 from src.training.checks import require_cuda_bf16
+from src.training.compile import compile_callable, resolve_compile
 from src.training.distributed import DistributedRun, LocalBackward, distributed_run, synchronize_gradients
 from src.training.schedule import warmup_cosine
 from src.training.world3d.encoder_decoder import load_model as load_encoder, select_device
 
-from .latent_residency import place_latents
+from .latent_residency import place_latents, resolve_latent_cache_dtype
 from .rollout import calibrate_batch, epoch_precision, noisy_history
 from .stream import StreamSchedule, stream_group
 
@@ -84,12 +85,13 @@ def prepare(settings):
                          "一步训练需要连续 9 帧彩色点云和第 7、8 帧的有效双臂命令。")
     manifest = publish_manifest(root, identity, entries)
     _, manifest_data = load_manifest(manifest)
-    directory, packed_reused = ensure_pack(manifest, manifest_data)
-    with PackedLatents(directory, manifest, manifest_data) as packed:
+    cache_dtype = resolve_latent_cache_dtype(settings, device)
+    directory, packed_reused = ensure_pack(manifest, manifest_data, dtype=cache_dtype)
+    with PackedLatents(directory, manifest, manifest_data, dtype=cache_dtype) as packed:
         packed_bytes = packed.nbytes
     return {"manifest": str(manifest), "episodes": len(entries), "reused": hits, "skipped": skipped,
             "windows_by_stage": window_counts.tolist(), "packed_cache": str(directory),
-            "packed_reused": packed_reused, "packed_bytes": packed_bytes}
+            "packed_reused": packed_reused, "packed_bytes": packed_bytes, "packed_dtype": cache_dtype}
 
 
 def _load(path):
@@ -149,7 +151,7 @@ def _evaluate(model, validation, batch_size, device, precision, stage, settings,
     model.eval()
     run = run or DistributedRun(device)
     schedule = StreamSchedule(validation.runs, validation.horizon, settings["batch_size"] * run.size,
-                              settings["stream_chunks"])
+                              settings["stream_chunks"], non_overlapping=settings["stream_non_overlapping"])
     totals = torch.zeros(2, validation.horizon, device=device, dtype=torch.float64)
     counts = np.zeros(validation.horizon, dtype=np.int64)
     active = {}
@@ -219,7 +221,7 @@ def _save(output, model, ema, optimizer, scheduler, contract, progress, active, 
 
 def _write_metrics(output, progress):
     rows = list(progress["history"])
-    if progress["cursor"]:
+    if progress["cursor"] and (not rows or rows[-1].get("step") != progress["step"]):
         rows.append({"epoch": progress["epoch"] + 1, "step": progress["step"], "partial": True,
                      **progress["run"], "train": _report(progress["totals"], progress["counts"]),
                      "validation": progress["partial_validation"]})
@@ -233,8 +235,9 @@ def _resume_contract(settings, stage, horizon, path, manifest, splits, run):
     # 精度和噪声复用原阶段的轮数及有效批量。
     runtime = ("seed", "epochs", "batch_size", "accumulation_steps", "learning_rate", "weight_decay",
                "clip_grad", "precision", "fp32_epochs", "adaptive_batch", "memory_fraction",
-               "noise_max", "noise_ramp_fraction", "tbptt_steps", "stream_chunks", "activation_checkpointing",
-               "warmup_fraction", "ema_decay", "stage_learning_rate_scales")
+               "noise_max", "noise_ramp_fraction", "tbptt_steps", "stream_chunks", "stream_non_overlapping",
+               "latent_cache_dtype", "activation_checkpointing", "warmup_fraction", "ema_decay",
+               "stage_learning_rate_scales")
     return {"settings": {key: settings[key] for key in (*MODEL_SETTINGS, *runtime)}, "stage": stage, "horizon": horizon,
             "encoder": manifest["encoder"], "manifest": path.stem, "device": run.device.type, "world_size": run.size,
             "split": {name: [entry["shard"] for entry in episodes] for name, episodes in splits.items()}}
@@ -348,13 +351,17 @@ def _train(settings, stage, resume, init_from, run):
     same_output = bool(resume and checkpoint == output / "last.pt")
     effective = settings["batch_size"] * settings["accumulation_steps"] * run.size
     limit = settings["max_steps"]
-    cache_directory, cache_reused = run.primary(ensure_pack, path, manifest)
-    with (PackedLatents(cache_directory, path, manifest) as packed,
+    cache_dtype = resolve_latent_cache_dtype(settings, device)
+    cache_directory, cache_reused = run.primary(ensure_pack, path, manifest, dtype=cache_dtype)
+    with (PackedLatents(cache_directory, path, manifest, dtype=cache_dtype) as packed,
           LatentWindows(path.parent, splits["train"], stage, shape, settings=settings, packed=packed) as training,
           LatentWindows(path.parent, splits["validation"], stage, shape, settings=settings, packed=packed) as validation,
           ExitStack() as lock):
-        schedule = StreamSchedule(training.runs, horizon, effective, settings["stream_chunks"])
-        validation_schedule = StreamSchedule(validation.runs, horizon, effective, settings["stream_chunks"])
+        non_overlapping = settings["stream_non_overlapping"]
+        schedule = StreamSchedule(training.runs, horizon, effective, settings["stream_chunks"],
+                                  non_overlapping=non_overlapping)
+        validation_schedule = StreamSchedule(validation.runs, horizon, effective, settings["stream_chunks"],
+                                             non_overlapping=non_overlapping)
         if not schedule.rounds:
             raise ValueError(f"阶段 {stage} 的训练划分没有完整的 {horizon} 步窗口")
         if same_output:
@@ -362,7 +369,6 @@ def _train(settings, stage, resume, init_from, run):
         scheduler = warmup_cosine(optimizer, schedule.rounds * settings["epochs"], settings["warmup_fraction"])
         with run.check_local():
             progress, active, saved = _restore(checkpoint, resume, contract, model, optimizer, scheduler, run)
-        forward = LocalBackward(model, run)
         ema = EMA(model, settings["ema_decay"], saved[0] if saved is not None else None)
         if saved is not None:
             restore_rng(saved[1], device)
@@ -374,38 +380,66 @@ def _train(settings, stage, resume, init_from, run):
                 progress.pop("best_score", None)
         residency = {**settings, "latent_ram_fraction": settings["latent_ram_fraction"] / run.local_size}
         lanes = max(len(schedule.lanes[run.rank::run.size]), len(validation_schedule.lanes[run.rank::run.size]), 1)
+        intervals = None
+        if run.size > 1:
+            eval_schedule = StreamSchedule(validation.runs, horizon, settings["batch_size"] * run.size,
+                                           settings["stream_chunks"], non_overlapping=non_overlapping)
+            intervals = (training.rank_intervals(schedule, run.rank, run.size)
+                         + validation.rank_intervals(eval_schedule, run.rank, run.size))
         with run.check_local():
             latent_io = place_latents(packed, model, optimizer, lambda: training[0], residency, stage, device,
-                                      progress, lanes)
+                                      progress, lanes, intervals=intervals)
         latent_io.update(path=str(cache_directory), reused=cache_reused)
+        compile_enabled = resolve_compile(settings["compile"], device)
+        flex_enabled = False
+        if compile_enabled:
+            flex_enabled = model.prepare_flex_attention(device)
+            compiled_methods = {"forward_windows": compile_callable(model.forward_windows),
+                                "forward_step": compile_callable(model.forward_step)}
+            forward = LocalBackward(model, run, methods=compiled_methods)
+        else:
+            forward = LocalBackward(model, run)
         if not same_output:
             run.primary(output.mkdir, parents=True)
             run.primary(lock.enter_context, _lock_output(output))
+        validate_every = settings["validate_every"]
         while progress["epoch"] < settings["epochs"] and (not limit or progress["step"] < limit):
             for microbatch, active in _train_epoch(model, forward, ema, optimizer, scheduler,
                                                    training, schedule, settings, stage, progress, active, run):
                 finished = progress["cursor"] == schedule.rounds
                 stopped = bool(limit and progress["step"] >= limit)
+                periodic_val = bool(not finished and validate_every and progress["step"] % validate_every == 0)
                 validation_batch = min(microbatch, settings["batch_size"])
                 if finished:
                     report = _evaluate(ema.model, validation, validation_batch, device, "fp32", stage, settings, run)
+                    model.train()
                     progress["epoch"] += 1
                     row = {"epoch": progress["epoch"], "step": progress["step"], **progress["run"],
                            "validation": report, "train": _report(progress["totals"], progress["counts"])}
                     if progress["epoch"] == settings["epochs"] and stage > TEACHER_FORCING_STAGES:
                         row["long_validation"] = _evaluate_long(ema.model, validation, validation_batch, device,
                                                                 "fp32", settings, run)
+                        model.train()
                     update_best(progress, report["loss"] if report is not None else None)
                     progress["history"].append(row)
                     progress.update(cursor=0, totals=np.zeros((2, training.horizon)).tolist(),
                                     counts=[0] * training.horizon, partial_validation=None)
                     active = {}
+                elif periodic_val:
+                    report = _evaluate(ema.model, validation, validation_batch, device, "fp32", stage, settings, run)
+                    model.train()
+                    update_best(progress, report["loss"] if report is not None else None)
+                    progress["partial_validation"] = report
+                    progress["history"].append({"epoch": progress["epoch"] + 1, "step": progress["step"],
+                                                "partial": True, **progress["run"], "validation": report,
+                                                "train": _report(progress["totals"], progress["counts"])})
                 elif stopped:
                     progress["partial_validation"] = _evaluate(ema.model, validation, validation_batch, device,
                                                                  "fp32", stage, settings, run)
+                    model.train()
                 else:
                     progress["partial_validation"] = None
-                if finished or stopped or progress["step"] % settings["checkpoint_every"] == 0:
+                if finished or stopped or periodic_val or progress["step"] % settings["checkpoint_every"] == 0:
                     _save(output, model, ema, optimizer, scheduler, contract, progress, active, run)
                 if finished or stopped:
                     break
@@ -421,4 +455,5 @@ def _train(settings, stage, resume, init_from, run):
             "epoch": progress["epoch"], "device": str(device), "world_size": run.size, "train_windows": schedule.windows,
             "validation_windows": validation_schedule.windows, "train": training_report,
             "validation": progress["partial_validation"] if partial else row.get("validation"),
-            "long_validation": row.get("long_validation"), "latent_io": latent_io}
+            "long_validation": row.get("long_validation"), "latent_io": latent_io,
+            "compiled": compile_enabled, "flex_attention": flex_enabled}

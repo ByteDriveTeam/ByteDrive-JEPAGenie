@@ -67,7 +67,7 @@ def output_lock(output):
 
 
 def update_best(progress, score):
-    """登记完整 epoch 中严格更低的验证损失。"""
+    """登记验证阶段严格更低的验证损失。"""
     previous = progress.get("best_score")
     if score is not None and (previous is None or score < previous):
         progress.update(best_score=score, best_step=progress["step"])
@@ -86,11 +86,11 @@ def save_checkpoint(path, payload):
     torch.save(payload, temporary)
     temporary.replace(path)
     progress = payload["progress"]
-    if not progress["cursor"] and progress.get("best_step") == progress["step"]:
+    if progress.get("best_step") == progress["step"]:
         _publish_best(path)
 
 
 def recover_best(path, progress):
     """最近一次保存中断时，从对应的最新点修复最优点。"""
-    if not progress["cursor"] and progress.get("best_step") == progress["step"]:
+    if progress.get("best_step") == progress["step"]:
         _publish_best(path)

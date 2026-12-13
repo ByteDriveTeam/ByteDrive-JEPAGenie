@@ -30,15 +30,15 @@
 
 第 1、2 阶段每块 8 步，采用教师强制并使用真实历史。第 2 阶段默认在前 25% 计划优化步将噪声比例从零线性升到 0.25，此后各窗口独立均匀采样 `σ ∈ [0,0.25]`。高斯噪声标准差是该体素通道 RMS 与 `σ` 的乘积。第 3 阶段每块自回归 8 步，第 4 阶段由 `world3d_world_model.stage4_rollout_steps` 设置，默认 16 步。
 
-每次优化器更新对每条活跃流最多处理一个块。流内目标帧依时间顺序读取，回合、数据断点、epoch 或连续块数到达 `stream_chunks` 时重置。默认四块，因此高级状态最多跨三次优化器更新。第 3、4 阶段也继承最近八帧预测，直到重置时重新读取真实历史。每块按 `tbptt_steps` 截断反传，默认 8 步。分离计算图后继续传递状态值和预测历史。默认逐层启用 `activation_checkpointing`，验证与推理直接前向。
+每次优化器更新对每条活跃流最多处理一个块。流内目标帧依时间顺序读取，回合、数据断点、epoch 或连续块数到达 `stream_chunks` 时重置。默认四块，因此高级状态最多跨三次优化器更新；设置 `stream_non_overlapping: true`（如大规模 4 小时预设 [world3d-train-4h.yaml](../../config/world3d-train-4h.yaml)）时流间额外跳过 8 帧历史，使含历史的完整流窗口互不重叠。第 3、4 阶段也继承最近八帧预测，直到重置时重新读取真实历史。每块按 `tbptt_steps` 截断反传，默认 8 步。分离计算图后继续传递状态值和预测历史。默认逐层启用 `activation_checkpointing`，验证与推理直接前向。
 
 损失及复制末帧基线使用 FP32 半均方误差，按有效目标等权汇总。教师强制基线每步复制最新真实观测，自回归基线在整条流中复制初始历史的最后一帧。常规验证遵循训练流长度。第 3、4 阶段完成时另在最多八个留出回合的连续段执行开环验证，`long_validation` 给出第 100、200、300 步的误差与有效样本数。缺少该长度的连续段时，样本数为零，误差为 `null`。
 
 `world3d_world_model` 控制训练默认值。`stage_learning_rate_scales` 将基础学习率缩放为各阶段峰值，每阶段按计划优化器步数独立预热并余弦衰减。`--max-steps` 只限制当前运行的停止点。阶段迁移加载上一阶段检查点的 `model` 并新建优化器、EMA 和调度器。同阶段用 `--resume latest` 恢复在线权重、AdamW、调度器、随机状态、数据划分、游标、各 rank 的活跃流和显存选批结果，要求相同的 world size 与训练日程。
 
-CUDA 默认用 BF16 autocast，参数、优化器和损失为 FP32。默认第 4 阶段最后 4 个 epoch 切到完整 FP32 运算，关闭 TF32。CUDA 切换时使用继承状态和当前反传跨度探测微批量，DDP 采用各 rank 都能运行的批量。CPU 路径使用 FP32。DDP 按流分片和全局有效预测目标数汇总梯度。
+CUDA 默认用 BF16 autocast，参数、优化器和损失为 FP32；`latent_cache_dtype: auto` 同步以 BF16 存储并驻留 latent 缓存，多卡 DDP 时每卡仅驻留本 rank 所属分片。默认第 4 阶段最后 4 个 epoch 切到完整 FP32 运算（4 小时预设为最后 2 个 epoch），关闭 TF32，仅在微批读取边界将当前微批转为 FP32。`compile: auto` 在具备 Triton 的 CUDA 设备上对 `forward_windows`/`forward_step` 启用 `torch.compile`，并在 `head_dim` 为大于等于 16 的 2 的幂次时启用 `flex_attention` 块稀疏因果掩码。CUDA 切换时使用继承状态和当前反传跨度探测微批量，DDP 采用各 rank 都能运行的批量。CPU 路径使用 FP32。DDP 按流分片和全局有效预测目标数汇总梯度。
 
-完整 epoch 和阶段末长程验证使用 FP32 评估 EMA，`ema_decay: 0` 时评估在线权重。`last.pt` 滚动保存，`best.pt` 记录完整 epoch 最低的 `validation.loss`，验证集为空时跳过。两者的 `model` 均对应实际参与验证的权重。
+完整 epoch、轮内 `validate_every` 周期验证（若配置为正整数）和阶段末长程验证使用 FP32 评估 EMA，`ema_decay: 0` 时评估在线权重。`last.pt` 滚动保存，`best.pt` 记录历次验证最低的 `validation.loss`，验证集为空时跳过。两者的 `model` 均对应实际参与验证的权重。
 
 `last.pt` 在优化器步边界原子更新，`metrics.jsonl` 保存完整 epoch 和当前部分 epoch 的指标。`src.training.world3d.world_model.load_model` 提供推理加载，返回模型的 `encoder_sha256` 对应其训练用 Encoder。逐帧对齐、动作布局及缓存身份见 [动作对齐与 latent 缓存契约](../architecture/world3d-latents.md)。
 

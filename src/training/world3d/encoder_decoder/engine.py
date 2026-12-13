@@ -22,6 +22,7 @@ from src.model.world3d.encoder_decoder.losses import (PointTargets, augmented_vi
 from src.training.checkpoints import (EMA, output_lock, recover_best, restore_rng, rng_state, save_checkpoint,
                                       seed_torch, update_best)
 from src.training.checks import require_cuda_bf16
+from src.training.compile import resolve_compile
 from src.training.distributed import LocalBackward, distributed_run, synchronize_gradients
 from src.training.precision import fp32_math
 from src.training.schedule import warmup_cosine
@@ -190,7 +191,7 @@ def _write_metrics(output, progress, ranks):
     path = output / "metrics.jsonl"
     temporary = path.with_suffix(".tmp")
     rows = list(progress["history"])
-    if progress["cursor"]:
+    if progress["cursor"] and (not rows or rows[-1].get("step") != progress["step"]):
         totals = {}
         for local in ranks:
             _accumulate(totals, local["totals"], 1)
@@ -227,7 +228,8 @@ def _train(settings, resume, run, lock):
     same_output = bool(path is not None and path.parent == output)
     if same_output:
         run.primary(lock.enter_context, output_lock(output))
-    manifest = split_episodes(settings["data"], settings["validation_fraction"], settings["seed"])
+    manifest = split_episodes(settings["data"], settings["validation_fraction"], settings["seed"],
+                              frame_stride=settings["frame_stride"])
     sampling = {key: settings[key] for key in SAMPLING_KEYS}
     saved = None
     if resume:
@@ -242,9 +244,11 @@ def _train(settings, resume, run, lock):
         saved_channels = saved["settings"]["latent_channels"]
         if settings["latent_channels"] != saved_channels:
             raise ValueError(f"续训需设置 latent_channels: {saved_channels}，与检查点保持一致")
-        adjustable = {"output", "device", "max_steps", "checkpoint_every", "num_workers", "prefetch_batches",
-                      "open_files_per_worker", *SAMPLING_KEYS}
-        if any(settings[key] != saved["settings"][key] for key in settings if key not in adjustable):
+        adjustable = {"output", "device", "max_steps", "checkpoint_every", "validate_every", "compile",
+                      "num_workers", "prefetch_batches", "open_files_per_worker", *SAMPLING_KEYS}
+        compat_defaults = {"frame_stride": 1}
+        if any(settings[key] != saved["settings"].get(key, compat_defaults.get(key))
+               for key in settings if key not in adjustable):
             raise ValueError("续训配置与检查点不兼容，需保持原训练日程")
         if saved["manifest"] != manifest or device.type != saved["device"] or run.size != saved["world_size"]:
             raise ValueError("续训要求相同的数据回合清单、采样帧、设备类型和 world size")
@@ -289,6 +293,9 @@ def _train(settings, resume, run, lock):
                 progress.pop("best_step", None)
                 progress.pop("best_score", None)
         forward = LocalBackward(model, run)
+        compile_enabled = resolve_compile(settings["compile"], device)
+        if compile_enabled:
+            model.compile_decode()
         ema = EMA(model, settings["ema_decay"], saved["model"] if saved is not None else None)
         if saved is not None:
             restore_rng(local, device)
@@ -335,9 +342,12 @@ def _train(settings, resume, run, lock):
                     progress["elapsed"] += perf_counter() - clock
                     finished = progress["cursor"] == len(training)
                     stopped = bool(limit and progress["step"] >= limit)
+                    validate_every = settings["validate_every"]
+                    periodic_val = bool(not finished and validate_every and progress["step"] % validate_every == 0)
                     progress["partial_validation"] = None
                     if finished:
                         val = _evaluate(ema.model, val_batches, settings, run)
+                        model.train()
                         report = _global_metrics(progress["totals"], len(training), run)
                         update_best(progress, val["total"] if val is not None else None)
                         progress["epoch"] += 1
@@ -349,9 +359,22 @@ def _train(settings, resume, run, lock):
                         _checkpoint(checkpoint_path, model, ema, optimizer, scheduler, settings, manifest,
                                     progress, sampling, run)
                         run.primary(_rotate, output)
+                    elif periodic_val:
+                        val = _evaluate(ema.model, val_batches, settings, run)
+                        model.train()
+                        report = _global_metrics(progress["totals"], progress["cursor"], run)
+                        update_best(progress, val["total"] if val is not None else None)
+                        progress["partial_validation"] = val
+                        progress["history"].append({"epoch": progress["epoch"] + 1, "step": progress["step"],
+                                                    "partial": True, "learning_rate": learning_rate,
+                                                    "precision": precision, "train": report, "validation": val})
+                        checkpoint_path = output / "last.pt"
+                        _checkpoint(checkpoint_path, model, ema, optimizer, scheduler, settings, manifest,
+                                    progress, sampling, run)
                     elif stopped or progress["step"] % settings["checkpoint_every"] == 0:
                         if stopped:
                             progress["partial_validation"] = _evaluate(ema.model, val_batches, settings, run)
+                            model.train()
                         checkpoint_path = output / "last.pt"
                         _checkpoint(checkpoint_path, model, ema, optimizer, scheduler, settings, manifest,
                                     progress, sampling, run)
@@ -370,7 +393,7 @@ def _train(settings, resume, run, lock):
     result = {"checkpoint": str(checkpoint_path), "step": progress["step"], "epoch": progress["epoch"],
               "best_checkpoint": str(output / "best.pt") if "best_step" in progress else None,
               "device": str(device), "world_size": run.size, "train": report, "validation": val,
-              "seconds": profile, "sampling": sampling}
+              "seconds": profile, "sampling": sampling, "compiled": compile_enabled}
     if device.type == "cuda":
         result.update(peak_allocated_bytes=torch.cuda.max_memory_allocated(device),
                       peak_reserved_bytes=torch.cuda.max_memory_reserved(device))

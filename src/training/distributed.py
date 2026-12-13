@@ -114,21 +114,23 @@ def distributed_run(requested, select_device):
 
 
 class _TrainingForward(nn.Module):
-    """将有独立反传边界的模型方法接入 DDP forward。"""
+    """将有独立反传边界的模型方法接入 DDP forward，支持单独绑定编译后入口。"""
 
-    def __init__(self, model):
+    def __init__(self, model, methods=None):
         super().__init__()
         self.model = model
+        self._methods = dict(methods) if methods else {}
 
     def forward(self, method, *args, **kwargs):
-        return getattr(self.model, method)(*args, **kwargs)
+        fn = self._methods.get(method)
+        return fn(*args, **kwargs) if fn is not None else getattr(self.model, method)(*args, **kwargs)
 
 
 class LocalBackward:
     """保留多个局部前向/反传，在完整更新组结束后由调用方归约。"""
 
-    def __init__(self, model, run):
-        self.wrapped = run.wrap(_TrainingForward(model), broadcast_buffers=False)
+    def __init__(self, model, run, methods=None):
+        self.wrapped = run.wrap(_TrainingForward(model, methods), broadcast_buffers=False)
         self.distributed = run.size > 1
 
     def no_sync(self):
