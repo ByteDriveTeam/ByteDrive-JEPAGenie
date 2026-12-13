@@ -6,6 +6,8 @@
 对外接口: WorldModel
 """
 
+import math
+
 import torch
 from torch import nn
 from torch.nn import functional as F
@@ -20,6 +22,9 @@ from .checks import validate_inputs
 
 POSE_FOURIER_MULTIPLIERS = (1.0, 4.0, 16.0)
 CONDITION_FEATURE_DIM = 2 * ((ACTION_CONDITION_DIM - 1) * len(POSE_FOURIER_MULTIPLIERS) * 2 + 2)
+MEMORY_FILM_OUTPUT_SCALE = 0.1
+LOW_MEMORY_TIMESCALE = (1.5, float(HISTORY_FRAMES))
+HIGH_MEMORY_TIMESCALE = (float(HISTORY_FRAMES), 300.0)
 
 
 def _phase(coordinates, pairs_per_axis, base):
@@ -59,6 +64,16 @@ def _memory_scan(logits, values, initial=None):
     return added + forget * initial[:, None]
 
 
+def _memory_gate_bias(dim, timescale):
+    """按对数均匀时间尺度生成门控初始偏置，使初始保留因子为 exp(-1 / tau)。"""
+    minimum, maximum = timescale
+    if dim == 1:
+        tau = torch.tensor([(minimum * maximum) ** 0.5], dtype=torch.float64)
+    else:
+        tau = torch.linspace(math.log(minimum), math.log(maximum), dim, dtype=torch.float64).exp()
+    return torch.log(torch.expm1(1.0 / tau)).float()
+
+
 class MemoryFiLM(nn.Module):
     """分别归一化两路条件，生成原始目标的缩放和平移。"""
 
@@ -73,7 +88,7 @@ class MemoryFiLM(nn.Module):
         bound = (2 * dim) ** -0.5
         for parameter in (self.source_projection.weight, self.target_projection.weight, self.target_projection.bias):
             nn.init.uniform_(parameter, -bound, bound)
-        nn.init.normal_(self.output.weight, std=0.001)
+        nn.init.normal_(self.output.weight, std=MEMORY_FILM_OUTPUT_SCALE * dim ** -0.5)
         nn.init.zeros_(self.output.bias)
 
     def forward(self, source, target, *, repeat_last=False):
@@ -81,8 +96,7 @@ class MemoryFiLM(nn.Module):
         if repeat_last:
             source_features = torch.cat((source_features, source_features[:, -1:]), dim=1)
         features = source_features + self.target_projection(self.target_norm(target))
-        scale, shift = self.output(F.silu(features)).chunk(2, -1)
-        return (1 + scale) * target + shift
+        return self.output(F.silu(features)).chunk(2, -1)
 
 
 class TemporalMemory(nn.Module):
@@ -96,22 +110,32 @@ class TemporalMemory(nn.Module):
         self.high_gate = nn.Linear(dim, dim)
         self.high_film = MemoryFiLM(dim)
         self.token_film = MemoryFiLM(dim)
+        with torch.no_grad():
+            self.low_gate.bias.copy_(_memory_gate_bias(dim, LOW_MEMORY_TIMESCALE))
+            self.high_gate.bias.copy_(_memory_gate_bias(dim, HIGH_MEMORY_TIMESCALE))
 
     def forward(self, tokens, batch_steps, initial):
         history = tokens[:, :-1]
         low = _memory_scan(self.low_gate(self.low_gate_norm(history)), history).unflatten(0, batch_steps)
         summaries = low[:, :, -1]
         high = _memory_scan(self.high_gate(self.high_gate_norm(summaries.to(tokens.dtype))), summaries, initial)
-        # 首帧建立低级状态并绕过调制，末帧状态同时供查询读取。
+        # 首帧建立低级状态并绕过调制；低级与高级记忆并联生成缩放和平移，直接作用于后续历史与查询。
         low = low[:, :, 1:].to(tokens.dtype)
+        targets = tokens[:, 1:]
+        scale, shift = self.token_film(low.flatten(0, 1), targets, repeat_last=True)
         if initial is None:
             if batch_steps[1] > 1:
-                read = self.high_film(high[:, :-1, None], low[:, 1:])
-                low = torch.cat((low[:, :1], read), dim=1)
+                high_scale, high_shift = self.high_film(high[:, :-1, None], targets.unflatten(0, batch_steps)[:, 1:])
+                scale = scale.unflatten(0, batch_steps)
+                shift = shift.unflatten(0, batch_steps)
+                scale = torch.cat((scale[:, :1], scale[:, 1:] + high_scale), dim=1).flatten(0, 1)
+                shift = torch.cat((shift[:, :1], shift[:, 1:] + high_shift), dim=1).flatten(0, 1)
         else:
             previous = torch.cat((initial[:, None], high[:, :-1]), dim=1)
-            low = self.high_film(previous[:, :, None], low)
-        read = self.token_film(low.flatten(0, 1), tokens[:, 1:], repeat_last=True)
+            high_scale, high_shift = self.high_film(previous[:, :, None], targets.unflatten(0, batch_steps))
+            scale = scale + high_scale.flatten(0, 1)
+            shift = shift + high_shift.flatten(0, 1)
+        read = (1 + scale) * targets + shift
         return torch.cat((tokens[:, :1], read), dim=1), high[:, -1]
 
 

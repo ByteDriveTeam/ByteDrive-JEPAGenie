@@ -8,7 +8,7 @@
 
 预测器默认使用 384 维特征和 12 个 32 维注意力头，其中 10 个头使用时间与 XYZ 联合 RoPE，2 个头直接做内容匹配。每帧可读取本帧和过去帧的全部体素。可用 `--config` 覆盖 `world3d_world_model` 下的 `dim`、`heads`、`ffn_mult`、`film_hidden` 和 `no_rope_heads`。
 
-预测器使用 π、4π、16π 三档 Fourier 频带编码位姿差，并在偶数层使用两级时序记忆，两级状态均由首个实际输入初始化。窗口首帧跳过低级调制，每条流的首窗跳过高级调制。预测头投影后做逐体素 RMSNorm，默认输出 64 通道。`forward_step` 返回预测和可传给下一步的记忆，新流起始时传入 `None`。已知历史的多个窗口可用 `forward_windows` 处理。
+预测器使用 π、4π、16π 三档 Fourier 频带编码位姿差，并在偶数层使用两级时序记忆，两级状态均由首个实际输入初始化，门控偏置按对数均匀多时间尺度初始化（低级 1.5–8 帧、高级 8–300 步）。窗口首帧跳过记忆调制，每条流的首窗跳过高级调制，低级与高级记忆以严格对称的并联加性 FiLM 直接调制第 2–8 帧与查询。预测头投影后做逐体素 RMSNorm，默认输出 64 通道。`forward_step` 返回预测和可传给下一步的记忆，新流起始时传入 `None`。已知历史的多个窗口可用 `forward_windows` 处理。
 
 [帧时间与动作对齐](../architecture/world3d-latents.md#动作与观测时间轴)
 
@@ -20,7 +20,7 @@
 
 将缓存准备命令返回的 manifest 路径传给 `train-3dws-world-model --stage 1`。每次优化器更新为每条活跃流处理一个块，第 1–3 阶段每块 8 步，第 4 阶段默认每块 16 步。默认每条流连续四块，分别覆盖最多 32 或 64 个预测步。默认每 8 个预测步截断反传，并启用激活检查点。自回归阶段结束时报告留出数据第 100、200、300 步的误差和有效样本数。[`world3d_world_model`](../../config/default.yaml)
 
-每个阶段独立预热并余弦衰减，默认峰值依次为 `3e-4`、`3e-4`、`1.5e-4` 和 `7.5e-5`。`last.pt` 滚动保存，`best.pt` 对应完整轮次的最低验证损失。两者的推理权重均为验证时使用的 EMA。用 `--resume latest` 恢复当前阶段的在线权重、优化器、随机状态及活跃流。下一阶段用 `--init-from` 继承上阶段保存的推理权重，并沿用同一 manifest 和架构。精确续训要求 v13，v12 仍可用于推理和阶段迁移。
+每个阶段独立预热并余弦衰减，默认峰值依次为 `3e-4`、`3e-4`、`1.5e-4` 和 `7.5e-5`。`last.pt` 滚动保存，`best.pt` 对应完整轮次的最低验证损失。两者的推理权重均为验证时使用的 EMA。用 `--resume latest` 恢复当前阶段的在线权重、优化器、随机状态及活跃流。下一阶段用 `--init-from` 继承上阶段保存的推理权重，并沿用同一 manifest 和架构。推理、阶段迁移与精确续训均要求 v14 检查点。
 
 以下示例读取四小时叠布预设产出的回合。使用其他采集结果时，将 `$data` 改为相应的原始回合目录。
 
@@ -36,4 +36,4 @@ $manifest = (.\.venv\Scripts\python.exe -B -m src.cli prepare-3dws-world-model -
 
 在支持 CUDA/NCCL 的机器上，运行 `python -m torch.distributed.run --standalone --nproc-per-node=2 -m src.cli train-3dws-world-model --stage 1 --manifest $manifest --device cuda` 可用两个 rank 训练 Stage 1。批量和累积步数按 rank 配置。
 
-[训练细节与记忆接口](3dws-predictor-reference.md) · [训练自编码器](3dws-autoencoder.zh-CN.md) · [CPU 验收记录](../validation/3dws-predictor.md#v13-调度ema-与分布式续训)
+[训练细节与记忆接口](3dws-predictor-reference.md) · [训练自编码器](3dws-autoencoder.zh-CN.md) · [CPU 验收记录](../validation/3dws-predictor.md#v14-并联记忆-film-与多时间尺度门控)

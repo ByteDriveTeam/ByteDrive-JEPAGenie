@@ -23,7 +23,8 @@ from data.world3d.latent_windows import (LatentWindows, _timeline, _window_lengt
 from data.world3d.point_clouds import cloud_episodes
 from src.model.world3d.encoder_decoder import PointCloudAutoencoder
 from src.model.world3d.world_model import WorldModel
-from src.model.world3d.world_model.model import _memory_scan
+from src.model.world3d.world_model.model import (HIGH_MEMORY_TIMESCALE, LOW_MEMORY_TIMESCALE,
+                                               _memory_gate_bias, _memory_scan)
 from src.training.precision import select_batch
 from src.training.world3d.world_model import load_model, prepare, train
 from src.training.world3d.world_model.engine import _evaluate_long, _lock_output
@@ -202,20 +203,22 @@ def test_split_memory_film_matches_concatenated_forward_and_gradients(repeat_las
     film.double()
     dim = settings["dim"]
     source = torch.randn(2, 7 if repeat_last else 1, 3, dim, dtype=torch.float64, requires_grad=True)
-    target = torch.randn(2, 8 if repeat_last else 7, 3, dim, dtype=torch.float64, requires_grad=True)
-    actual = film(source, target, repeat_last=repeat_last)
+    target = torch.randn(2, 8, 3, dim, dtype=torch.float64, requires_grad=True)
+    actual_scale, actual_shift = film(source, target, repeat_last=repeat_last)
     normalized = film.source_norm(source)
     if repeat_last:
         normalized = torch.cat((normalized, normalized[:, -1:]), dim=1)
     features = torch.cat((normalized.expand_as(target), film.target_norm(target)), dim=-1)
     weight = torch.cat((film.source_projection.weight, film.target_projection.weight), dim=-1)
     hidden = torch.nn.functional.linear(features, weight, film.target_projection.bias)
-    scale, shift = film.output(torch.nn.functional.silu(hidden)).chunk(2, -1)
-    expected = (1 + scale) * target + shift
-    torch.testing.assert_close(actual, expected)
+    expected_scale, expected_shift = film.output(torch.nn.functional.silu(hidden)).chunk(2, -1)
+    torch.testing.assert_close(actual_scale, expected_scale)
+    torch.testing.assert_close(actual_shift, expected_shift)
     variables = (source, target, *film.parameters())
-    for computed, correct in zip(torch.autograd.grad(actual.square().mean(), variables),
-                                 torch.autograd.grad(expected.square().mean(), variables), strict=True):
+    actual_loss = actual_scale.square().mean() + actual_shift.square().mean()
+    expected_loss = expected_scale.square().mean() + expected_shift.square().mean()
+    for computed, correct in zip(torch.autograd.grad(actual_loss, variables),
+                                 torch.autograd.grad(expected_loss, variables), strict=True):
         torch.testing.assert_close(computed, correct)
 
 
@@ -335,12 +338,89 @@ def test_activation_checkpoint_preserves_predictions_and_gradients(bf16):
         torch.testing.assert_close(direct.grad, checkpointed.grad)
 
 
-@pytest.mark.parametrize("version", range(1, 12))
+@pytest.mark.parametrize("version", range(1, 14))
 def test_load_rejects_prior_predictor_checkpoint(tmp_path, version):
     checkpoint = tmp_path / f"world-model-v{version}.pt"
     torch.save({"kind": "world3d_world_model", "version": version}, checkpoint)
-    with pytest.raises(ValueError, match="当前版本为 v13"):
+    with pytest.raises(ValueError, match="当前版本为 v14"):
         load_model(checkpoint, "cpu")
+
+
+def test_high_memory_parallel_film_preserves_initial_gradients_and_symmetry():
+    torch.manual_seed(0)
+    settings = {**load_config()["world3d_world_model"], "layers": 4}
+    dim = settings["dim"]
+    model = WorldModel(settings, 8, (1, 2, 2))
+    memory_module = model.blocks[1].memory
+    token_targets, high_targets = [], []
+    with (memory_module.token_film.register_forward_pre_hook(lambda _m, args: token_targets.append(args[1].detach())),
+          memory_module.high_film.register_forward_pre_hook(lambda _m, args: high_targets.append(args[1].detach()))):
+        frames = torch.randn(1, 11, 8, 1, 2, 2)
+        frames = frames / frames.square().mean(dim=2, keepdim=True).sqrt()
+        windows = torch.stack([frames[:, i:i + 8] for i in range(4)], dim=1)
+        actions = torch.randn(1, 4, 2, 7) * 0.1
+        actions[..., -1] = (actions[..., -1] > 0).float()
+        pairs, memory = model.forward_windows(windows, actions)
+        assert high_targets[0].shape == (1, 3, 8, 4, dim)
+        torch.testing.assert_close(high_targets[0], token_targets[0].unflatten(0, (1, 4))[:, 1:], rtol=0, atol=0)
+        token_targets.clear()
+        high_targets.clear()
+        (0.5 * (pairs - torch.randn_like(pairs)).square().mean()).backward()
+
+    def _rms(tensor):
+        return tensor.square().mean().sqrt().item()
+
+    high_film_rms = _rms(memory_module.high_film.output.weight.grad)
+    token_film_rms = _rms(memory_module.token_film.output.weight.grad)
+    assert 0.25 <= high_film_rms / token_film_rms <= 4.0
+    for param in (memory_module.high_gate.weight, memory_module.high_gate.bias):
+        assert param.grad.isfinite().all()
+        assert (param.grad.abs() > 0).all()
+        assert _rms(param.grad) > 1e-6
+
+    with (memory_module.token_film.register_forward_pre_hook(lambda _m, args: token_targets.append(args[1].detach())),
+          memory_module.high_film.register_forward_pre_hook(lambda _m, args: high_targets.append(args[1].detach())),
+          torch.no_grad()):
+        model.forward_step(windows[:, -1], actions[:, -1], memory)
+        assert high_targets[0].shape == (1, 1, 8, 4, dim)
+        torch.testing.assert_close(high_targets[0][0], token_targets[0], rtol=0, atol=0)
+        mixed = torch.randn(1, 9, 4, dim)
+        _, seeded = memory_module(mixed, (1, 1), None)
+        warm, _ = memory_module(mixed, (1, 1), seeded)
+        changed = mixed.clone()
+        changed[:, 6:8] += 1
+        warm_changed, _ = memory_module(changed, (1, 1), seeded)
+        torch.testing.assert_close(warm[:, :6], warm_changed[:, :6])
+
+
+def test_memory_gate_bias_spans_timescales_and_retains_long_horizon():
+    settings = {**load_config()["world3d_world_model"], "layers": 2}
+    dim = settings["dim"]
+    memory = WorldModel(settings, 8, (1, 1, 1)).blocks[1].memory
+    torch.testing.assert_close(memory.low_gate.bias, _memory_gate_bias(dim, LOW_MEMORY_TIMESCALE))
+    torch.testing.assert_close(memory.high_gate.bias, _memory_gate_bias(dim, HIGH_MEMORY_TIMESCALE))
+    assert (memory.low_gate.bias[:-1] > memory.low_gate.bias[1:]).all()
+    assert (memory.high_gate.bias[:-1] > memory.high_gate.bias[1:]).all()
+    assert _memory_gate_bias(1, HIGH_MEMORY_TIMESCALE).shape == (1,)
+
+    low_logits = memory.low_gate.bias.view(1, 1, 1, dim).expand(1, 7, 1, dim)
+    low_retained = _memory_scan(low_logits, torch.zeros_like(low_logits), torch.ones(1, 1, dim))
+    low_tau = torch.linspace(torch.tensor(LOW_MEMORY_TIMESCALE[0]).log(),
+                              torch.tensor(LOW_MEMORY_TIMESCALE[1]).log(), dim).exp()
+    torch.testing.assert_close(low_retained[0, -1, 0], (-7.0 / low_tau).exp(), atol=1e-5, rtol=1e-5)
+    assert low_retained[0, -1, 0, -1].item() > 0.40
+
+    high_logits = memory.high_gate.bias.view(1, 1, 1, dim).expand(1, 300, 1, dim)
+    high_retained = _memory_scan(high_logits, torch.zeros_like(high_logits), torch.ones(1, 1, dim))
+    high_tau = torch.linspace(torch.tensor(HIGH_MEMORY_TIMESCALE[0]).log(),
+                               torch.tensor(HIGH_MEMORY_TIMESCALE[1]).log(), dim).exp()
+    for step in (8, 30, 100, 300):
+        torch.testing.assert_close(high_retained[0, step - 1, 0], (-float(step) / high_tau).exp(),
+                                   atol=1e-4, rtol=1e-4)
+    assert high_retained[0, 7, 0, 0].item() == pytest.approx(float(torch.tensor(-1.0).exp()), rel=1e-4)
+    assert high_retained[0, 29, 0, -1].item() > 0.90
+    assert high_retained[0, 99, 0, -1].item() > 0.70
+    assert high_retained[0, 299, 0, -1].item() == pytest.approx(float(torch.tensor(-1.0).exp()), rel=1e-4)
 
 
 def test_rejects_prior_action_layout(tmp_path):
@@ -681,7 +761,7 @@ def test_prepare_cache_and_train_four_stages(tmp_path, monkeypatch):
     baseline = train({**second, "output": str(tmp_path / "baseline"), "max_steps": 4},
                      2, init_from=first["checkpoint"])
     a, b = (torch.load(run["checkpoint"], weights_only=True) for run in (continued, baseline))
-    assert a["version"] == b["version"] == 13
+    assert a["version"] == b["version"] == 14
     assert {key: a["settings"][key] for key in architecture} == architecture
     assert a["progress"] == b["progress"]
     assert torch.equal(a["ranks"][0]["cpu_rng"], b["ranks"][0]["cpu_rng"])

@@ -33,8 +33,8 @@ from .rollout import calibrate_batch, epoch_precision, noisy_history
 from .stream import StreamSchedule, stream_group
 
 
-VERSION = 13
-INFERENCE_VERSIONS = (12, VERSION)
+VERSION = 14
+INFERENCE_VERSIONS = (VERSION,)
 KIND = "world3d_world_model"
 MODEL_SETTINGS = ("layers", "rope_base", "dim", "heads", "ffn_mult", "film_hidden", "no_rope_heads")
 LONG_VALIDATION_STEPS = (100, 200, 300)
@@ -249,7 +249,7 @@ def _restore(checkpoint, resume, contract, model, optimizer, scheduler, run):
     state = _load(checkpoint)
     if resume is not None:
         if state["version"] != VERSION:
-            raise ValueError(f"精确续训需要 v{VERSION} 检查点，v12 可用于推理及阶段迁移: {checkpoint}")
+            raise ValueError(f"精确续训需要 v{VERSION} 检查点: {checkpoint}")
         if any(state.get(key) != value for key, value in contract.items()):
             raise ValueError("续训要求同一阶段、步数、设备类型、模型、训练日程、world size、缓存及划分")
         model.load_state_dict(state["online_model"])

@@ -8,7 +8,7 @@ The predictor reads eight consecutive latent frames and one `[B,2,7]` action con
 
 The predictor defaults to 384 features and 12 attention heads of 32 channels each. Ten heads apply joint time and XYZ RoPE, and two match content directly. Every frame reads all voxels in its own and earlier frames. Override `dim`, `heads`, `ffn_mult`, `film_hidden`, and `no_rope_heads` under `world3d_world_model` through `--config`.
 
-The predictor encodes pose increments at Fourier frequencies π, 4π, and 16π. Even-numbered layers use two levels of temporal memory initialized from their first inputs. The first history frame bypasses low-level modulation, and the first window of a stream bypasses high-level modulation. The prediction head applies per-voxel RMSNorm to the projected latent, with 64 channels by default. `forward_step` returns the prediction and memory for the next step. Pass `None` at the start of a stream. `forward_windows` processes multiple known-history windows.
+The predictor encodes pose increments at Fourier frequencies π, 4π, and 16π. Even-numbered layers use two levels of temporal memory initialized from their first inputs, with log-uniform multi-timescale gate bias initialization (1.5–8 frames for low level, 8–300 steps for high level). The first history frame bypasses memory modulation, the first window of a stream bypasses high-level modulation, and both levels apply symmetric parallel additive FiLM directly to frames 2–8 and the query. The prediction head applies per-voxel RMSNorm to the projected latent, with 64 channels by default. `forward_step` returns the prediction and memory for the next step. Pass `None` at the start of a stream. `forward_windows` processes multiple known-history windows.
 
 [Frame timing and action alignment (Chinese)](../architecture/world3d-latents.md#动作与观测时间轴)
 
@@ -20,7 +20,7 @@ Preparation builds a contiguous cache beside the manifest. Training builds the s
 
 Run `train-3dws-world-model --stage 1` with the manifest path returned by preparation. Each optimizer update processes one block per active stream, with 8 steps in stages 1–3 and 16 by default in stage 4. The default four-block stream covers up to 32 or 64 prediction steps, respectively. Backpropagation truncates every 8 prediction steps by default, with activation checkpointing enabled. Completed autoregressive stages report held-out errors and sample counts at steps 100, 200, and 300. [`world3d_world_model`](../../config/default.yaml)
 
-Each stage restarts LR warmup and cosine decay. The default peak rates are `3e-4`, `3e-4`, `1.5e-4`, and `7.5e-5`. `last.pt` is the rolling checkpoint and `best.pt` tracks the lowest complete-epoch validation loss. Both expose the EMA weights evaluated on the validation set. Use `--resume latest` to restore the online model, optimizer, RNG, and streams for the current stage. Use `--init-from` to start the next stage with the previous stage's saved inference weights and the same manifest and architecture. Exact resume requires v13. v12 remains usable for inference and stage initialization.
+Each stage restarts LR warmup and cosine decay. The default peak rates are `3e-4`, `3e-4`, `1.5e-4`, and `7.5e-5`. `last.pt` is the rolling checkpoint and `best.pt` tracks the lowest complete-epoch validation loss. Both expose the EMA weights evaluated on the validation set. Use `--resume latest` to restore the online model, optimizer, RNG, and streams for the current stage. Use `--init-from` to start the next stage with the previous stage's saved inference weights and the same manifest and architecture. Inference, stage transfer, and exact resume require v14 checkpoints.
 
 The example uses episodes from the four-hour cloth preset. Set `$data` to your original episode directory when using another collection.
 
@@ -36,4 +36,4 @@ $manifest = (.\.venv\Scripts\python.exe -B -m src.cli prepare-3dws-world-model -
 
 On a CUDA/NCCL host, run stage 1 with two ranks using `python -m torch.distributed.run --standalone --nproc-per-node=2 -m src.cli train-3dws-world-model --stage 1 --manifest $manifest --device cuda`. Batch size and accumulation are per rank.
 
-[Training details and memory interface (Chinese)](3dws-predictor-reference.md) · [Train the autoencoder](3dws-autoencoder.md) · [CPU validation record (Chinese)](../validation/3dws-predictor.md#v13-调度ema-与分布式续训)
+[Training details and memory interface (Chinese)](3dws-predictor-reference.md) · [Train the autoencoder](3dws-autoencoder.md) · [CPU validation record (Chinese)](../validation/3dws-predictor.md#v14-并联记忆-film-与多时间尺度门控)
