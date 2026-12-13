@@ -34,7 +34,7 @@ from .rollout import calibrate_batch, epoch_precision, noisy_history
 from .stream import StreamSchedule, stream_group
 
 
-VERSION = 14
+VERSION = 15
 INFERENCE_VERSIONS = (VERSION,)
 KIND = "world3d_world_model"
 MODEL_SETTINGS = ("layers", "rope_base", "dim", "heads", "ffn_mult", "film_hidden", "no_rope_heads")
@@ -394,8 +394,8 @@ def _train(settings, stage, resume, init_from, run):
         flex_enabled = False
         if compile_enabled:
             flex_enabled = model.prepare_flex_attention(device)
-            compiled_methods = {"forward_windows": compile_callable(model.forward_windows),
-                                "forward_step": compile_callable(model.forward_step)}
+            compiled_methods = {"forward_windows": compile_callable(model.forward_windows, dynamic=True),
+                                "forward_step": compile_callable(model.forward_step, dynamic=True)}
             forward = LocalBackward(model, run, methods=compiled_methods)
         else:
             forward = LocalBackward(model, run)

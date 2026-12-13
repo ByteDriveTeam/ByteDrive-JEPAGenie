@@ -39,15 +39,19 @@ def validate_world_model(settings):
         raise ValueError(f"{prefix}.ffn_mult: 必须为有限正数，且 dim * ffn_mult 至少为 1")
     if type(settings["activation_checkpointing"]) is not bool:
         raise ValueError(f"{prefix}.activation_checkpointing: 必须为布尔值")
-    for key in ("rope_base", "learning_rate", "weight_decay", "clip_grad",
+    for key in ("learning_rate", "weight_decay", "clip_grad",
                 "validation_fraction", "noise_max", "noise_ramp_fraction", "memory_fraction", "latent_ram_fraction"):
         value = settings[key]
         if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
             raise ValueError(f"{prefix}.{key}: 必须为有限非负数")
     if min(settings["learning_rate"], settings["clip_grad"]) <= 0:
         raise ValueError(f"{prefix}: 学习率和梯度裁剪必须为正")
-    if settings["rope_base"] <= 1 or settings["validation_fraction"] >= 1:
-        raise ValueError(f"{prefix}: RoPE 基数须大于 1，验证比例须小于 1")
+    if settings["validation_fraction"] >= 1:
+        raise ValueError(f"{prefix}: 验证比例须小于 1")
+    bases = settings["rope_base"]
+    if (not isinstance(bases, list) or len(bases) != 4
+            or any(type(x) not in (int, float) or not math.isfinite(x) or x <= 1 for x in bases)):
+        raise ValueError(f"{prefix}.rope_base: 需要四个大于 1 的有限数，分别对应 T、X、Y、Z")
     if settings["noise_max"] > 0.25 or not 0 < settings["noise_ramp_fraction"] < 1:
         raise ValueError(f"{prefix}: 噪声上限须在 [0,0.25]，升幅比例须在 (0,1)")
     if not 0 < settings["memory_fraction"] < 1 or type(settings["adaptive_batch"]) is not bool:

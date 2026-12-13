@@ -9,6 +9,7 @@
 import hashlib
 from pathlib import Path
 from types import SimpleNamespace
+import warnings
 
 import numpy as np
 import pytest
@@ -24,7 +25,7 @@ from data.world3d.point_clouds import cloud_episodes
 from src.model.world3d.encoder_decoder import PointCloudAutoencoder
 from src.model.world3d.world_model import WorldModel
 from src.model.world3d.world_model.model import (HIGH_MEMORY_TIMESCALE, LOW_MEMORY_TIMESCALE,
-                                               _memory_gate_bias, _memory_scan)
+                                               _memory_gate_bias, _memory_scan, _phase)
 from src.training.precision import select_batch
 from src.training.world3d.world_model import load_model, prepare, train
 from src.training.world3d.world_model.engine import _evaluate_long, _lock_output
@@ -52,9 +53,11 @@ def test_shared_action_film_and_decoder_contract():
     added = sum(p.numel() for block in model.blocks if block.memory is not None for p in block.memory.parameters())
     assert added == 8_893_440
     default = WorldModel(config["world3d_world_model"], 64, (6, 6, 3))
-    assert sum(parameter.numel() for parameter in default.parameters()) == 27_804_096
+    assert sum(parameter.numel() for parameter in default.parameters()) == 27_804_864
     attention = default.blocks[0].attention
     assert (attention.heads, attention.head_dim, attention.rope_heads) == (12, 32, 10)
+    assert attention.q_norm.weight.shape == (32,)
+    assert attention.k_norm.weight.shape == (32,)
     assert default.rotary_cos.shape == (972, 16)
     assert default.attention_mask.shape == (972, 972)
     assert default.attention_mask.sum().item() == 524_880
@@ -96,6 +99,8 @@ def test_shared_action_film_and_decoder_contract():
                                atol=5e-3, rtol=0)
     result[:, 0].mean().backward()
     assert all(block.attention.qkv.weight.grad.abs().sum() > 0 for block in model.blocks)
+    assert all(block.attention.q_norm.weight.grad.abs().sum() > 0
+               and block.attention.k_norm.weight.grad.abs().sum() > 0 for block in model.blocks)
     assert all(block.film[-1].weight.grad.abs().sum() > 0 for block in model.blocks if block.film is not None)
     assert (model.query.grad.abs().sum(dim=-1) > 0).all()
     with torch.no_grad():
@@ -142,17 +147,21 @@ def test_spacetime_rotary_and_content_heads(no_rope_heads, monkeypatch):
     attention(tokens, (model.rotary_cos, model.rotary_sin), model.attention_mask)
     (q, k, v, mask), = inputs
     raw = tokens.reshape(1, 72, 3, 19).transpose(1, 2)
+    normalized = attention.q_norm(raw)
     rope_heads = 3 - no_rope_heads
     assert mask is model.attention_mask
     torch.testing.assert_close(v, raw)
     torch.testing.assert_close(q, k)
-    torch.testing.assert_close(q[:, rope_heads:], raw[:, rope_heads:])
-    torch.testing.assert_close(q[..., 16:], raw[..., 16:])
-    torch.testing.assert_close(q[:, :, 0], raw[:, :, 0])
-    expected_angle = torch.tensor([1.0, 0.1])
-    for axis, token_index in enumerate((8, 4, 2, 1)):
-        expected = raw[:, :rope_heads, token_index].clone()
-        expected[..., 4 * axis:4 * (axis + 1)] = torch.stack((expected_angle.cos(), expected_angle.sin()), -1).flatten()
+    torch.testing.assert_close(q[:, rope_heads:], normalized[:, rope_heads:])
+    torch.testing.assert_close(q[..., 16:], normalized[..., 16:])
+    torch.testing.assert_close(q[:, :, 0], normalized[:, :, 0])
+    for axis, (token_index, base) in enumerate(zip((8, 4, 2, 1), settings["rope_base"], strict=True)):
+        expected_angle = torch.tensor([1.0, base ** -0.5])
+        scale = normalized[0, 0, token_index, 0]
+        expected = normalized[:, :rope_heads, token_index].clone()
+        expected[..., 4 * axis:4 * (axis + 1)] = (
+            scale * torch.stack((expected_angle.cos(), expected_angle.sin()), -1)
+        ).flatten()
         torch.testing.assert_close(q[:, :rope_heads, token_index], expected)
 
 
@@ -161,17 +170,21 @@ def test_cpu_bf16_autocast_returns_rms_normalized_fp32_latents():
     model = WorldModel(settings, 8, (1, 2, 2))
     history = torch.randn(1, 8, 8, 1, 2, 2)
     head_outputs = []
-    with model.head.register_forward_hook(lambda _module, _inputs, raw: head_outputs.append(raw)):
-        with torch.autocast("cpu", dtype=torch.bfloat16):
-            _, state = model.forward_step(history, torch.zeros(1, 2, 7))
-            _, state = model.forward_step(history, torch.zeros(1, 2, 7), state)
-            output, state = model.forward_step(history, torch.zeros(1, 2, 7), state)
-    assert output.dtype == torch.float32
-    assert state[0].dtype == torch.float32 and state[0].isfinite().all()
-    raw = head_outputs[-1].float()
-    expected = raw / (raw.square().mean(dim=-1, keepdim=True) + 1e-5).sqrt()
-    torch.testing.assert_close(output.flatten(2).transpose(1, 2), expected)
-    output[:, 0].mean().backward()
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", UserWarning)
+        with model.head.register_forward_hook(lambda _module, _inputs, raw: head_outputs.append(raw)):
+            with torch.autocast("cpu", dtype=torch.bfloat16):
+                _, state = model.forward_step(history, torch.zeros(1, 2, 7))
+                _, state = model.forward_step(history, torch.zeros(1, 2, 7), state)
+                output, state = model.forward_step(history, torch.zeros(1, 2, 7), state)
+        assert output.dtype == torch.float32
+        assert state[0].dtype == torch.float32 and state[0].isfinite().all()
+        raw = head_outputs[-1].float()
+        expected = raw / (raw.square().mean(dim=-1, keepdim=True) + 1e-5).sqrt()
+        torch.testing.assert_close(output.flatten(2).transpose(1, 2), expected)
+        output[:, 0].mean().backward()
+    assert all(block.attention.q_norm.weight.grad.isfinite().all()
+               and block.attention.k_norm.weight.grad.isfinite().all() for block in model.blocks)
     assert model.blocks[0].film[-1].weight.grad.isfinite().all()
     assert model.blocks[1].memory.high_gate.weight.grad.isfinite().all()
     norms = [module for module in model.blocks[1].memory.modules() if isinstance(module, torch.nn.LayerNorm)]
@@ -338,11 +351,11 @@ def test_activation_checkpoint_preserves_predictions_and_gradients(bf16):
         torch.testing.assert_close(direct.grad, checkpointed.grad)
 
 
-@pytest.mark.parametrize("version", range(1, 14))
+@pytest.mark.parametrize("version", range(1, 15))
 def test_load_rejects_prior_predictor_checkpoint(tmp_path, version):
     checkpoint = tmp_path / f"world-model-v{version}.pt"
     torch.save({"kind": "world3d_world_model", "version": version}, checkpoint)
-    with pytest.raises(ValueError, match="当前版本为 v14"):
+    with pytest.raises(ValueError, match="当前版本为 v15"):
         load_model(checkpoint, "cpu")
 
 
@@ -627,6 +640,9 @@ def test_config_rejects_invalid_stream_settings(key, value):
     ("dim", 383), ("dim", 84), ("heads", 0), ("heads", True), ("film_hidden", 0),
     ("ffn_mult", True), ("ffn_mult", 0.001), ("ffn_mult", float("inf")), ("ffn_mult", float("nan")),
     ("no_rope_heads", -1), ("no_rope_heads", 12),
+    ("rope_base", 100.0), ("rope_base", [32.0, 16.0, 4.0]), ("rope_base", [32.0, 16.0, 16.0, 1.0]),
+    ("rope_base", [32.0, 16.0, 16.0, True]), ("rope_base", [32.0, 16.0, float("inf"), 4.0]),
+    ("rope_base", [32.0, 16.0, float("nan"), 4.0]),
 ])
 def test_config_rejects_invalid_predictor_architecture(key, value):
     with pytest.raises(ValueError, match=key):
@@ -761,7 +777,7 @@ def test_prepare_cache_and_train_four_stages(tmp_path, monkeypatch):
     baseline = train({**second, "output": str(tmp_path / "baseline"), "max_steps": 4},
                      2, init_from=first["checkpoint"])
     a, b = (torch.load(run["checkpoint"], weights_only=True) for run in (continued, baseline))
-    assert a["version"] == b["version"] == 14
+    assert a["version"] == b["version"] == 15
     assert {key: a["settings"][key] for key in architecture} == architecture
     assert a["progress"] == b["progress"]
     assert torch.equal(a["ranks"][0]["cpu_rng"], b["ranks"][0]["cpu_rng"])
@@ -870,10 +886,36 @@ def test_compile_helper_local_backward_and_flex_attention_routing(monkeypatch):
     model = WorldModel(settings, 8, (1, 1, 1))
     # head_dim=16 在 CPU 上也应安全回退 SDPA。
     assert model.prepare_flex_attention(torch.device("cpu")) is False
-    # 非 2 的幂次 head_dim 即使在 CUDA 下也安全回退。
+    # 非 2 的幂次或超出 [16, 256] 范围的 head_dim 即使在 CUDA 下也安全回退。
     odd_settings = {**load_config()["world3d_world_model"], "layers": 2, "dim": 40, "heads": 2, "no_rope_heads": 0}
     odd_model = WorldModel(odd_settings, 8, (1, 1, 1))
     assert odd_model.prepare_flex_attention(torch.device("cuda")) is False
+    wide_settings = {**load_config()["world3d_world_model"], "layers": 2, "dim": 512, "heads": 1, "no_rope_heads": 0}
+    wide_model = WorldModel(wide_settings, 8, (1, 1, 1))
+    assert wide_model.prepare_flex_attention(torch.device("cuda")) is False
+
+    # 真实 BlockMask 与 flex_attention 输出应与显式块因果掩码 SDPA 一致。
+    from torch.nn.attention.flex_attention import create_block_mask, flex_attention as eager_flex
+
+    voxels = 2
+    seq_len = 9 * voxels
+    block_mask = create_block_mask(
+        lambda _b, _h, q_idx, kv_idx: (q_idx // voxels) >= (kv_idx // voxels),
+        B=None, H=None, Q_LEN=seq_len, KV_LEN=seq_len, device="cpu", _compile=False,
+    )
+    frame_index = torch.arange(seq_len) // voxels
+    dense_mask = frame_index[:, None] >= frame_index[None, :]
+    q_cmp = torch.randn(2, 4, seq_len, 16)
+    k_cmp = torch.randn(2, 4, seq_len, 16)
+    v_cmp = torch.randn(2, 4, seq_len, 16)
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", message="flex_attention called without torch.compile", category=UserWarning)
+        flex_out = eager_flex(q_cmp, k_cmp, v_cmp, block_mask=block_mask)
+    sdpa_out = torch.nn.functional.scaled_dot_product_attention(q_cmp, k_cmp, v_cmp, attn_mask=dense_mask)
+    torch.testing.assert_close(flex_out, sdpa_out, rtol=1e-5, atol=1e-5)
+
+    # _compiled_flex_attention 缓存唯一可调用对象，且 BlockMask 分支正确路由。
+    assert wm_model._compiled_flex_attention() is wm_model._compiled_flex_attention()
 
     # 当 mask 为 BlockMask 实例时 SpaceTimeAttention 应走 flex_attention 分支。
     class FakeBlockMask:
@@ -895,6 +937,45 @@ def test_compile_helper_local_backward_and_flex_attention_routing(monkeypatch):
     out, _ = forward("forward_step", torch.zeros(1, 8, 8, 1, 1, 1), torch.zeros(1, 2, 7))
     assert invoked == [True] and out.shape == (1, 8, 1, 1, 1)
     assert list(model.state_dict().keys()) == keys_before
+
+
+def test_qk_norm_preserves_rope_shift_invariance_and_scale_invariance():
+    from src.model.world3d.world_model.model import _rotate
+
+    settings = {**load_config()["world3d_world_model"], "layers": 1}
+    model = WorldModel(settings, 8, (6, 6, 3))
+    attention = model.blocks[0].attention
+    with torch.no_grad():
+        attention.q_norm.weight.copy_(torch.linspace(0.5, 1.5, attention.head_dim))
+        attention.k_norm.weight.copy_(torch.linspace(1.5, 0.5, attention.head_dim))
+    q_raw = torch.randn(1, 2, 12, attention.head_dim)
+    torch.testing.assert_close(attention.q_norm(q_raw * 5.0), attention.q_norm(q_raw), rtol=1e-4, atol=1e-4)
+
+    # 相同内容特征在整体平移 (ΔT, ΔX, ΔY, ΔZ) 后，先 QK-Norm 再 RoPE 应严格保持内积不变。
+    feat_a = torch.randn(attention.head_dim)
+    feat_b = torch.randn(attention.head_dim)
+    q_vec = attention.q_norm(feat_a[None, None, None])[0, 0, 0]
+    k_vec = attention.k_norm(feat_b[None, None, None])[0, 0, 0]
+    coords = torch.tensor([[1, 1, 2, 0], [3, 4, 3, 1], [4, 2, 3, 1], [6, 5, 4, 2]])
+    phase = _phase(coords, attention.head_dim // 8, settings["rope_base"])
+    cos, sin = phase.cos(), phase.sin()
+    q_rot = _rotate(q_vec.expand(4, -1), cos, sin)
+    k_rot = _rotate(k_vec.expand(4, -1), cos, sin)
+    dot_first = (q_rot[0] * k_rot[1]).sum()
+    dot_shifted = (q_rot[2] * k_rot[3]).sum()
+    torch.testing.assert_close(dot_first, dot_shifted, rtol=1e-5, atol=1e-5)
+
+
+def test_4d_rope_per_axis_bases_balance_band_utilization():
+    settings = load_config()["world3d_world_model"]
+    assert settings["rope_base"] == [32.0, 16.0, 16.0, 4.0]
+    spans = torch.tensor([9, 6, 6, 3])
+    max_coords = torch.diag(spans - 1)
+    pairs_per_axis = (settings["dim"] // settings["heads"]) // 8
+    phase = _phase(max_coords, pairs_per_axis, settings["rope_base"])
+    lowest_band_angles = [phase[axis, axis * pairs_per_axis + (pairs_per_axis - 1)].item() for axis in range(4)]
+    assert all(angle >= 0.5 for angle in lowest_band_angles)
+    assert lowest_band_angles[3] == pytest.approx(2.0 * 4.0 ** (-0.75), rel=1e-6)
 
 
 @pytest.mark.parametrize(("key", "value"), [

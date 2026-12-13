@@ -97,3 +97,11 @@ MeanFlow 改用共享调度和进程组管理后通过 78 项 CPU 回归。文�
 - **多时间尺度保留率**：纯偏置驱动的关联扫描验证 `high_gate` 最慢通道在第 30、100、200、300 步的状态保留率依次为 `0.9048`、`0.7165`、`0.5134`、`0.3679`（精确匹配 `exp(-t / 300)`）。
 
 80 项 3DWS 预测器、分布式续训、缓存 I/O 与配置 CPU 回归全部通过（含新增并联对称性与梯度均衡测试、300 步长程偏置保留测试，以及对 `v1`–`v13` 检查点的拒绝校验）。真实叠布数据的长程收敛与 CUDA/NCCL 表现仍待实际训练验证。
+
+### v15 QK-Norm、分轴 4D RoPE 与动态编译 FlexAttention
+
+在 `SpaceTimeAttention` 中为 `Q`、`K` 全部头在 RoPE 旋转前加入 FP32 累加的 `RMSNorm(head_dim, eps=1e-6)`（12 层共新增 `768` 参数，默认 `(6,6,3)` 网格总参数量由 `27,804,096` 增至 `27,804,864`），将 `world3d_world_model.rope_base` 由标量 `100.0` 升级为 `(T,X,Y,Z)` 四轴基数 `[32.0, 16.0, 16.0, 4.0]`（默认网格下 `Z` 轴最低频带满跨度转角由 `0.063 rad` 提升至 `0.707 rad`），并在 CUDA 路径上配合 `torch.compile(..., dynamic=True)` 与 `BlockMask` 覆盖 `16 <= head_dim <= 256` 2 的幂次范围（非外层编译的 CUDA `BlockMask` 调用经缓存动态编译分派）。预测器检查点版本升至 `v15`，v4 latent 缓存继续复用。
+
+- **CPU 回归与数值等价**：`tests/world3d/test_world_model.py`、`tests/world3d/test_training_ddp.py`、`tests/world3d/test_training_io.py` 与 `tests/test_config_loading.py` 共 `99` 项测试全部通过，覆盖 QK-Norm 放缩不变性及非均匀权重下的 RoPE 平移不变性、四轴最低频带满跨度均衡性（均 `>= 0.5 rad`）、`BlockMask` 与显式块因果掩码 SDPA 数值等价（`rtol=1e-5, atol=1e-5`）、`head_dim > 256` 回退、`v1`–`v14` 检查点拒绝及合成四阶段/双进程 Gloo 续训。
+- **默认网格 BF16 冒烟**：以 `-W error::UserWarning` 对默认 12 层 `(6,6,3)` 模型启用 `activation_checkpointing=True` 执行 CPU BF16 autocast 前向与反向，零警告通过且全参数梯度有限。
+- **待实机验证项**：本机无可用 NVIDIA CUDA 设备（`torch 2.15.0+xpu`），真实 CUDA + Triton 环境下 `flex_attention` 内核编译、显存探测与吞吐表现以及真实叠布长程自回归收敛待在目标 CUDA GPU 上实测。

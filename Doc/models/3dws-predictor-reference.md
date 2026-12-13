@@ -8,7 +8,7 @@
 
 八帧历史 latent 经线性投影后，与第九个时刻的可学习查询拼接。每个体素的独立查询宽度为 `dim`，默认有 108 个 384 维查询，供所有样本和预测步骤共用。每层把窗口按 `(T,X,Y,Z)` 展平，使用一组 QKV 和一次 SDPA。每帧可读取本帧和所有过去帧的全部体素，因此查询可以读取 972 个 token，历史只能读取各自的因果前缀。
 
-默认前 10 个注意力头对 Q、K 应用联合时空 RoPE。每头的 T、X、Y、Z 依次各分配 `(dim // heads) // 8` 个旋转对，余下通道原样传递。默认每头 32 维，每轴 4 对，基数为 100。最后 `no_rope_heads` 个头直接在 Q、K 上做内容匹配，默认 2 个，所有头共用帧级因果掩码。
+默认前 10 个注意力头对 Q、K 应用联合时空 RoPE。注意力在旋转前先对 Q、K 全部头的每头 `head_dim` 通道施加 FP32 累加的 `RMSNorm(head_dim, eps=1e-6)`（QK-Norm），保留 RoPE 的相对位置平移不变性。每头的 T、X、Y、Z 依次各分配 `(dim // heads) // 8` 个旋转对，余下通道原样传递。默认每头 32 维，每轴 4 对，`rope_base` 设为 `[32.0, 16.0, 16.0, 4.0]`（依次对应 T、X、Y、Z），使默认 `(9,6,6,3)` 网格下 Z 轴最低频带满跨度旋转角从 `0.063 rad` 提升至 `0.707 rad`（四轴最低频带均处于 `34°–41°` 区间）。最后 `no_rope_heads` 个头在 QK-Norm 后直接做内容匹配，默认 2 个，所有头共用帧级因果掩码。
 
 使用 `world3d_world_model` 配置节和训练命令的 `--config` 覆盖实验参数。默认 12 层、`dim: 384`、`heads: 12`、`ffn_mult: 2` 和 `film_hidden: 96`。注意力与 FFN 使用 Pre-Norm。主干 FFN 和预测头的 SwiGLU 各分支宽度为 `int(dim * ffn_mult)`，默认 768。每个注意力头至少 8 维，且至少保留一个 RoPE 头。
 
@@ -24,7 +24,7 @@
 
 ## 四阶段训练、检查点与续训
 
-默认 384 维预测器从第 1 阶段开始训练，四个阶段可以复用同一份 v4 latent 缓存。使用 v12 自编码器检查点运行 `prepare-3dws-world-model` 可从原始点云归档生成该缓存。推理、阶段迁移与精确续训均要求 v14 检查点。
+默认 384 维预测器从第 1 阶段开始训练，四个阶段可以复用同一份 v4 latent 缓存。使用 v12 自编码器检查点运行 `prepare-3dws-world-model` 可从原始点云归档生成该缓存。推理、阶段迁移与精确续训均要求 v15 检查点。
 
 [离线编码与四阶段训练命令](3dws-predictor.zh-CN.md#缓存与四阶段训练)
 
@@ -36,10 +36,10 @@
 
 `world3d_world_model` 控制训练默认值。`stage_learning_rate_scales` 将基础学习率缩放为各阶段峰值，每阶段按计划优化器步数独立预热并余弦衰减。`--max-steps` 只限制当前运行的停止点。阶段迁移加载上一阶段检查点的 `model` 并新建优化器、EMA 和调度器。同阶段用 `--resume latest` 恢复在线权重、AdamW、调度器、随机状态、数据划分、游标、各 rank 的活跃流和显存选批结果，要求相同的 world size 与训练日程。
 
-CUDA 默认用 BF16 autocast，参数、优化器和损失为 FP32；`latent_cache_dtype: auto` 同步以 BF16 存储并驻留 latent 缓存，多卡 DDP 时每卡仅驻留本 rank 所属分片。默认第 4 阶段最后 4 个 epoch 切到完整 FP32 运算（4 小时预设为最后 2 个 epoch），关闭 TF32，仅在微批读取边界将当前微批转为 FP32。`compile: auto` 在具备 Triton 的 CUDA 设备上对 `forward_windows`/`forward_step` 启用 `torch.compile`，并在 `head_dim` 为大于等于 16 的 2 的幂次时启用 `flex_attention` 块稀疏因果掩码。CUDA 切换时使用继承状态和当前反传跨度探测微批量，DDP 采用各 rank 都能运行的批量。CPU 路径使用 FP32。DDP 按流分片和全局有效预测目标数汇总梯度。
+CUDA 默认用 BF16 autocast，参数、优化器和损失为 FP32；`latent_cache_dtype: auto` 同步以 BF16 存储并驻留 latent 缓存，多卡 DDP 时每卡仅驻留本 rank 所属分片。默认第 4 阶段最后 4 个 epoch 切到完整 FP32 运算（4 小时预设为最后 2 个 epoch），关闭 TF32，仅在微批读取边界将当前微批转为 FP32。`compile: auto` 在具备 Triton 的 CUDA 设备上对 `forward_windows`/`forward_step` 启用动态形状 `torch.compile(..., dynamic=True)`，并在 `head_dim` 为 `[16, 256]` 范围内的 2 的幂次时启用 `flex_attention` 块稀疏因果掩码（`BlockMask` 在 CUDA 非外层编译路径下亦经独立动态编译调用）。CUDA 切换时使用继承状态和当前反传跨度探测微批量，DDP 采用各 rank 都能运行的批量。CPU 路径使用 FP32。DDP 按流分片和全局有效预测目标数汇总梯度。
 
 完整 epoch、轮内 `validate_every` 周期验证（若配置为正整数）和阶段末长程验证使用 FP32 评估 EMA，`ema_decay: 0` 时评估在线权重。`last.pt` 滚动保存，`best.pt` 记录历次验证最低的 `validation.loss`，验证集为空时跳过。两者的 `model` 均对应实际参与验证的权重。
 
 `last.pt` 在优化器步边界原子更新，`metrics.jsonl` 保存完整 epoch 和当前部分 epoch 的指标。`src.training.world3d.world_model.load_model` 提供推理加载，返回模型的 `encoder_sha256` 对应其训练用 Encoder。逐帧对齐、动作布局及缓存身份见 [动作对齐与 latent 缓存契约](../architecture/world3d-latents.md)。
 
-[当前预测器 CPU 验收](../validation/3dws-predictor.md#v14-并联记忆-film-与多时间尺度门控)
+[当前预测器 CPU 验收](../validation/3dws-predictor.md#v15-qk-norm分轴-4d-rope-与动态编译-flexattention)

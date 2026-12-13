@@ -6,6 +6,7 @@
 对外接口: WorldModel
 """
 
+from functools import lru_cache
 import math
 
 import torch
@@ -19,7 +20,7 @@ except ImportError:
     BlockMask = create_block_mask = flex_attention = None
 
 from config.checks.world3d_world_model import ACTION_CONDITION_DIM, HISTORY_FRAMES
-from src.model.meanflow.layers import FeedForward
+from src.model.meanflow.layers import FeedForward, RMSNorm
 from src.model.world3d.encoder_decoder import normalize_latent
 
 from .checks import validate_inputs
@@ -30,11 +31,18 @@ CONDITION_FEATURE_DIM = 2 * ((ACTION_CONDITION_DIM - 1) * len(POSE_FOURIER_MULTI
 MEMORY_FILM_OUTPUT_SCALE = 0.1
 LOW_MEMORY_TIMESCALE = (1.5, float(HISTORY_FRAMES))
 HIGH_MEMORY_TIMESCALE = (float(HISTORY_FRAMES), 300.0)
+QK_NORM_EPS = 1e-6
 
 
-def _phase(coordinates, pairs_per_axis, base):
-    frequency = base ** (-torch.arange(pairs_per_axis).float() / pairs_per_axis)
-    return (coordinates.float()[..., None] * frequency).flatten(-2)
+def _phase(coordinates, pairs_per_axis, bases):
+    exponents = -torch.arange(pairs_per_axis, dtype=torch.float32) / pairs_per_axis
+    frequencies = torch.as_tensor(bases, dtype=torch.float32)[:, None] ** exponents[None, :]
+    return (coordinates.float()[..., None] * frequencies).flatten(-2)
+
+
+@lru_cache(maxsize=1)
+def _compiled_flex_attention():
+    return torch.compile(flex_attention, dynamic=True)
 
 
 def _rotate(values, cosine, sine):
@@ -153,12 +161,17 @@ class SpaceTimeAttention(nn.Module):
         self.head_dim = dim // heads
         self.rope_heads = heads - no_rope_heads
         self.qkv = nn.Linear(dim, 3 * dim, bias=False)
+        self.q_norm = RMSNorm(self.head_dim, QK_NORM_EPS)
+        self.k_norm = RMSNorm(self.head_dim, QK_NORM_EPS)
         self.output = nn.Linear(dim, dim, bias=False)
 
     def forward(self, x, rotary, mask):
         tokens = x.flatten(1, 2)
         q, k, v = self.qkv(tokens).unflatten(-1, (3, self.heads, self.head_dim)).unbind(2)
-        q, k, v = q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)
+        # QK-Norm 位于 RoPE 之前，避免通道缩放破坏旋转相对位置不变性。
+        q = self.q_norm(q).transpose(1, 2)
+        k = self.k_norm(k).transpose(1, 2)
+        v = v.transpose(1, 2)
         cosine, sine = (value.to(q.dtype) for value in rotary)
         query = _rotate(q[:, :self.rope_heads], cosine, sine)
         key = _rotate(k[:, :self.rope_heads], cosine, sine)
@@ -166,7 +179,10 @@ class SpaceTimeAttention(nn.Module):
             query = torch.cat((query, q[:, self.rope_heads:]), dim=1)
             key = torch.cat((key, k[:, self.rope_heads:]), dim=1)
         if BlockMask is not None and isinstance(mask, BlockMask):
-            result = flex_attention(query, key, v, block_mask=mask)
+            # 外层已编译时直接融合，CUDA 急切路径（如显存探测）走独立动态编译避免退化为未融合实现。
+            runner = (flex_attention if (torch.compiler.is_compiling() or not query.is_cuda)
+                      else _compiled_flex_attention())
+            result = runner(query, key, v, block_mask=mask)
         else:
             result = F.scaled_dot_product_attention(query, key, v, attn_mask=mask)
         return self.output(result.transpose(1, 2).reshape_as(x))
@@ -240,11 +256,11 @@ class WorldModel(nn.Module):
         self.register_buffer("attention_mask", frames[:, None] >= frames[None, :], persistent=False)
 
     def prepare_flex_attention(self, device=None):
-        """在 CUDA 且头维为 >=16 的 2 的幂次时预构建块稀疏帧级因果掩码。"""
+        """在 CUDA 且头维为 [16, 256] 范围内的 2 的幂次时预构建块稀疏帧级因果掩码。"""
         device = self.attention_mask.device if device is None else torch.device(device)
         head_dim = self.blocks[0].attention.head_dim
         if (flex_attention is None or create_block_mask is None or device.type != "cuda"
-                or head_dim < 16 or (head_dim & (head_dim - 1)) != 0):
+                or head_dim < 16 or head_dim > 256 or (head_dim & (head_dim - 1)) != 0):
             self._block_mask = self._block_mask_device = None
             return False
         voxels = self.voxel_count
@@ -254,7 +270,7 @@ class WorldModel(nn.Module):
 
         self._block_mask = create_block_mask(
             frame_causal, B=None, H=None, Q_LEN=self.sequence_length,
-            KV_LEN=self.sequence_length, device=device,
+            KV_LEN=self.sequence_length, device=device, _compile=False,
         )
         self._block_mask_device = device
         return True

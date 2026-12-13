@@ -153,14 +153,14 @@
 - `data/world3d/latent_pack.py` — 原子构建共享连续 latent 缓存，提供映射、常驻或页锁定组批。
 - `src/model/world3d/world_model/__init__.py` — 导出双臂动作条件预测器。
 - `src/model/world3d/world_model/checks/__init__.py` — 校验历史 latent 和双臂条件的输入形状。
-- `src/model/world3d/world_model/model.py` — 实现全时空因果注意力、联合时空 RoPE、Fourier 动作编码、两级记忆和 RMSNorm 预测头。
+- `src/model/world3d/world_model/model.py` — 实现全时空因果注意力（含 QK-Norm 与 FlexAttention 分派）、分轴 4D RoPE、Fourier 动作编码、两级记忆和 RMSNorm 预测头。
 - `src/training/precision.py` — 共享 FP32 算术作用域及保持有效批量的显存选批逻辑。
 - `src/training/world3d/world_model/__init__.py` — 导出离线编码、训练和推理加载接口。
 - `src/training/world3d/world_model/engine.py` — 管理离线编码与共享缓存、分布式四阶段训练、流式续训及验证。
 - `src/training/world3d/world_model/latent_residency.py` — 估算可用内存并选择 CUDA、RAM 或内存映射驻留层级。
 - `src/training/world3d/world_model/rollout.py` — 实现教师强制、自回归、按体素 RMS 加噪、分段反传及显存探测。
 - `src/training/world3d/world_model/stream.py` — 将连续轨迹切块，调度活跃流、微批和跨更新的模型状态。
-- `tests/world3d/test_world_model.py` — 验证预测器默认维度、时空掩码、RoPE 与内容头、记忆、激活检查点、v4 缓存和 CPU 四阶段续训。
+- `tests/world3d/test_world_model.py` — 验证预测器默认维度、QK-Norm 与分轴 RoPE、FlexAttention 分派与掩码等价、记忆、激活检查点、v4 缓存和 CPU 四阶段续训。
 - `tests/world3d/test_training_io.py` — 验证连续缓存发布、读值、容量回退和点云多进程预取。
 - `tests/world3d/test_training_ddp.py` — 验证双进程分片、精确续训、EMA 检查点和共享调度。
 

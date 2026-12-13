@@ -97,8 +97,8 @@ def test_distributed_ema_and_exact_resume(tmp_path):
         predictor["manifest"] = prepare(predictor)["manifest"]
         previous = train_predictor({**predictor, "output": str(tmp_path / "previous"), "max_steps": 1}, 1)
         legacy = _checkpoint(previous["checkpoint"])
-        legacy.update(version=14, stage=2)
-        predictor["previous"] = str(tmp_path / "predictor-v14.pt")
+        legacy.update(version=15, stage=2)
+        predictor["previous"] = str(tmp_path / "predictor-v15.pt")
         torch.save(legacy, predictor["previous"])
         mp.spawn(_worker, args=(encoder, predictor, (tmp_path / "rendezvous").as_uri()), nprocs=2, join=True)
 
