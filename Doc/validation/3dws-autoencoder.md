@@ -187,3 +187,7 @@ Windows、Python 3.12、PyTorch 2.15 CPU 读取基准。使用 128 个独立 HDF
 项目环境 Python 3.12.9、PyTorch 2.15.0 的 CPU 路径通过 111 项 3DWS 与配置回归。合成小网格下，CPU BF16 autocast 对非空和空点云完成双视图前后向，坐标、单位四元数和重建损失为 FP32。FP32 不足批次累积与完整批次梯度相符，仍按视图释放解码图。
 
 双进程 CPU/Gloo 在合成归档上覆盖不足累积组和空验证分片。中断恢复训练与连续训练的在线权重、EMA、AdamW、调度器和随机状态逐值一致。单进程重载 `best.pt`、最新 epoch 检查点和提前停止的 `last.pt` 可复算各自的验证分数。测试也覆盖检查点轮转、空验证集、EMA 关闭和最优点发布中断后的恢复。CUDA BF16、NCCL、默认网格的显存和吞吐及真实数据长训待验证。
+
+### v11 各向同性点邻域与相对位移
+
+3DWS 核心回归测试集（`test_encoder_decoder.py`、`test_world_model.py`、`test_training_io.py`、`test_training_ddp.py`）在 CPU 上通过 112 项（78.87 秒），覆盖混合各向异性比例与精确截断并列的分级近邻暴力参考、默认工作区（12.08 / 11.25 / 12.92 mm 体素边长）下基于最短体素边长 `e` 的米制各向同性邻域选择与 `PointBlock` 相对位移、工作区等比缩放不变性、`encode_normalized` 边界校验、v11 检查点（拒绝 v10）与 `encoding_revision: 2` v4 缓存身份、以及双进程 CPU/Gloo EMA 续训。文件索引（`tools/check_index.py`，199 个文件）与 `git diff --check` 通过。CUDA 路径与真实数据长程训练未在本地验证。

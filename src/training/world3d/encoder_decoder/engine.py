@@ -29,8 +29,8 @@ from src.training.schedule import warmup_cosine
 from .cloud_batches import SAMPLING_KEYS, CloudOrder, cloud_loader
 
 
-VERSION = 10
-INFERENCE_VERSIONS = (9, VERSION)
+VERSION = 11
+INFERENCE_VERSIONS = (VERSION,)
 TRAINING_OBJECTIVE_VERSION = 5
 
 
@@ -91,16 +91,16 @@ def _step(model, targets, settings, profile=None, *, sample_weight=None, precisi
 
     start = perf_counter()
     inputs = [(target.normalized_xyz, target.input_rgb) for target in targets]
+    bounds = torch.stack([target.bounds for target in targets])
     views = []
     for _ in range(2 if training else 1):
         clouds = [augmented_view(*data, settings) for data in inputs] if training else inputs
         with torch.autocast(device.type, dtype=torch.bfloat16, enabled=precision == "bf16"):
-            views.append(forward("encode_normalized", *zip(*clouds), profile=profile))
+            views.append(forward("encode_normalized", *zip(*clouds), bounds, profile=profile))
     _elapsed(device, start, "encode", profile)
     weights = settings["loss_weights"]
     reports = {}
     latent_grads = []
-    bounds = torch.stack([target.bounds for target in targets])
     for latent in views:
         start = perf_counter()
         decoder_latent = latent.detach().requires_grad_(True) if training else latent
@@ -238,7 +238,7 @@ def _train(settings, resume, run, lock):
         if saved.get("training_objective_version") != TRAINING_OBJECTIVE_VERSION:
             raise ValueError("检查点训练目标与当前版本不兼容，请使用原训练代码续训")
         if saved["version"] != VERSION:
-            raise ValueError(f"精确续训需要 v{VERSION} 检查点，v9 可用于推理和离线编码: {path}")
+            raise ValueError(f"精确续训需要 v{VERSION} 检查点: {path}")
         saved_channels = saved["settings"]["latent_channels"]
         if settings["latent_channels"] != saved_channels:
             raise ValueError(f"续训需设置 latent_channels: {saved_channels}，与检查点保持一致")

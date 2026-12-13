@@ -14,7 +14,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-from .checks import validate_cloud, validate_decode_bounds, validate_latent
+from .checks import validate_bounds, validate_cloud, validate_decode_bounds, validate_latent
 from .sparse import (PointBlock, SparseBlock, SparseDownsample, flat_index, grid_coordinates, mean_by_index,
                      point_neighborhood, pool_points, voxel_coordinates)
 
@@ -53,6 +53,14 @@ def voxel_centers(size, reference):
 def shortest_voxel_edge(span, size):
     """用最短米制体素边长作为任意旋转方向共用的尺度基准。"""
     return (span / span.new_tensor(size)).amin(dim=-1)
+
+
+def voxel_scales(bounds, size):
+    """返回各轴米制体素边长相对最短体素边长的比例 [...,3]。"""
+    dtype = torch.promote_types(torch.float32, bounds.dtype)
+    bounds = bounds.to(dtype=dtype)
+    edges = (bounds[..., 1, :] - bounds[..., 0, :]) / bounds.new_tensor(size)
+    return edges / edges.amin(dim=-1, keepdim=True)
 
 
 def pixel_shuffle_3d(values, channels):
@@ -106,7 +114,7 @@ class PointCloudAutoencoder(nn.Module):
     """仅用 RGB 点云学习逐体素 RMS 归一化的稠密 latent。"""
 
     # 离线缓存按推理编码实现区分分片。
-    encoding_revision = 1
+    encoding_revision = 2
 
     def __init__(self, settings):
         super().__init__()
@@ -146,7 +154,7 @@ class PointCloudAutoencoder(nn.Module):
         phase = xyz[..., None] * self.frequencies
         return torch.cat((phase.sin(), phase.cos()), dim=-1).flatten(-2)
 
-    def _encode_packed(self, xyz, rgb, lengths, profile):
+    def _encode_packed(self, xyz, rgb, bounds, lengths, profile):
         start = perf_counter()
         batch_size = len(lengths)
         size = self.sizes[0]
@@ -156,11 +164,14 @@ class PointCloudAutoencoder(nn.Module):
         keys, inverse = (batch * math.prod(size) + flat_index(coordinates, size)).unique(
             sorted=True, return_inverse=True)
         if len(xyz):
-            positions = (xyz + 1) * (xyz.new_tensor(size) / 2)
-            local = 2 * (positions - coordinates) - 1
+            coord_dtype = torch.promote_types(torch.float32, xyz.dtype)
+            voxel_pos = (xyz.to(coord_dtype) + 1) * (xyz.new_tensor(size, dtype=coord_dtype) / 2)
+            local = (2 * (voxel_pos - coordinates) - 1).to(xyz.dtype)
+            scales = voxel_scales(bounds, size).to(device=xyz.device, dtype=coord_dtype)
+            positions = voxel_pos * scales[batch]
             rgb = (rgb.float() / 255 - self.rgb_mean) / self.rgb_std
             features = self.point_input(torch.cat((rgb, xyz, local, self._position(xyz)), dim=-1))
-            neighbors = point_neighborhood(positions, keys, inverse, size, batch_size)
+            neighbors = point_neighborhood(positions, keys, inverse, size, batch_size, scales)
             for index, block in enumerate(self.point_blocks, start=1):
                 features = block(features, positions, neighbors)
                 if index == 2:
@@ -189,11 +200,13 @@ class PointCloudAutoencoder(nn.Module):
         dense = dense.index_copy(0, empty_keys, fill.to(dense.dtype))
         return dense.view(batch_size, *size, features.shape[1]).movedim(-1, 1)
 
-    def encode_normalized(self, xyz, rgb, profile=None):
-        """训练入口接收已经归一化的变长点云视图。"""
+    def encode_normalized(self, xyz, rgb, bounds, profile=None):
+        """训练入口接收已归一化的变长点云视图及对应工作区 [B,2,3]。"""
         clouds = tuple(zip(xyz, rgb, strict=True))
+        validate_bounds(bounds, len(clouds), "Encoder 工作区")
         points, colors = zip(*clouds)
-        dense = self._encode_packed(torch.cat(points), torch.cat(colors), [len(cloud) for cloud in points], profile)
+        dense = self._encode_packed(torch.cat(points), torch.cat(colors), bounds,
+                                    [len(cloud) for cloud in points], profile)
         for conv in self.fuse:
             dense = dense + F.gelu(conv(dense))
         values = self.latent(dense)
@@ -201,11 +214,13 @@ class PointCloudAutoencoder(nn.Module):
 
     def encode(self, xyz, rgb, bounds):
         """接受三个等长批序列，输出 [B,latent_channels,X/8,Y/8,Z/8]。"""
-        normalized = []
+        normalized, boxes = [], []
         for points, colors, box in zip(xyz, rgb, bounds, strict=True):
             validate_cloud(points, colors, box)
-            normalized.append(normalize_xyz(points.float(), box.float()))
-        return self.encode_normalized(normalized, rgb)
+            box = box.float()
+            normalized.append(normalize_xyz(points.float(), box))
+            boxes.append(box)
+        return self.encode_normalized(normalized, rgb, torch.stack(boxes))
 
     def decode(self, latent, bounds):
         """给定米制工作区 [B,2,3]，解码米制 Gaussian 及四级占用 logits。"""

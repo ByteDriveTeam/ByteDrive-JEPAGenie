@@ -17,9 +17,14 @@ def validate_latent(latent, channels, size):
         raise ValueError(f"latent 需要浮点 [B,{channels},{size[0]},{size[1]},{size[2]}]")
 
 
+def validate_bounds(bounds, batch_size, name="工作区"):
+    """校验每个样本对应一组有效的米制工作区边界 [B,2,3]。"""
+    if bounds.shape != (batch_size, 2, 3) or not bounds.is_floating_point():
+        raise ValueError(f"{name}需要浮点 [{batch_size},2,3]")
+    if not (torch.isfinite(bounds).all() & (bounds[:, 1] > bounds[:, 0]).all()):
+        raise ValueError(f"{name}边界必须有限，且各轴上界必须大于下界")
+
+
 def validate_decode_bounds(bounds, batch_size):
     """Decoder 为每个样本接收一组有效的米制工作区边界。"""
-    if bounds.shape != (batch_size, 2, 3) or not bounds.is_floating_point():
-        raise ValueError(f"Decoder 工作区需要浮点 [{batch_size},2,3]")
-    if not (torch.isfinite(bounds).all() & (bounds[:, 1] > bounds[:, 0]).all()):
-        raise ValueError("Decoder 工作区边界必须有限，且各轴上界必须大于下界")
+    validate_bounds(bounds, batch_size, "Decoder 工作区")

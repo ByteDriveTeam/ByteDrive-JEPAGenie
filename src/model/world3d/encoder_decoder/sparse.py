@@ -107,17 +107,35 @@ def _merge_shell(positions, queries, width, neighbors, rows, population, starts,
     best_ids[queries] = ids
 
 
-def _outside_distance(positions, coords, shape, radius):
+def _outside_distance(positions, coords, shape, radius, voxel_scale=None):
     # 搜索立方体外的最近位置在仍有网格余量的一侧面上。
     lower, upper = coords - radius, coords + radius + 1
-    left = (positions - lower).masked_fill(lower <= 0, torch.inf)
-    right = (upper - positions).masked_fill(upper >= shape, torch.inf)
+    lower_bound, upper_bound = lower, upper
+    if voxel_scale is not None:
+        lower_bound = lower * voxel_scale
+        upper_bound = upper * voxel_scale
+    left = (positions - lower_bound).clamp_min(0).masked_fill(lower <= 0, torch.inf)
+    right = (upper_bound - positions).clamp_min(0).masked_fill(upper >= shape, torch.inf)
     return left.minimum(right).amin(-1).square()
 
 
+def _normalize_voxel_scale(voxel_scale, batch_size, positions):
+    if voxel_scale is None:
+        return None
+    scale = torch.as_tensor(voxel_scale, device=positions.device, dtype=positions.dtype)
+    if scale.shape == (3,):
+        scale = scale.expand(batch_size, 3)
+    elif scale.shape != (batch_size, 3):
+        raise ValueError(f"voxel_scale 需要形状 (3,) 或 ({batch_size}, 3)，实际为 {tuple(scale.shape)}")
+    if not (torch.isfinite(scale).all() & (scale > 0).all()):
+        raise ValueError("voxel_scale 必须有限且为正")
+    return scale
+
+
 @torch.no_grad()
-def point_neighborhood(positions, keys, inverse, size, batch_size=1):
+def point_neighborhood(positions, keys, inverse, size, batch_size=1, voxel_scale=None):
     """在同一样本的 ±3 格内找最近的至多 16 点，返回 [N,16] 索引，空槽为 -1。"""
+    scale = _normalize_voxel_scale(voxel_scale, batch_size, positions)
     best_ids = inverse.new_full((len(positions), _POINT_NEIGHBORS), -1)
     if not len(positions):
         return best_ids
@@ -152,13 +170,15 @@ def point_neighborhood(positions, keys, inverse, size, batch_size=1):
                 _merge_shell(positions, part, width, neighbors, rows, population, starts, order,
                              best_distances, best_ids)
         if radius < len(_POINT_VOXEL_SHELLS):
-            limit = _outside_distance(positions[queries], coords[inverse[queries]], shape, radius)
+            query_voxels = inverse[queries]
+            query_scale = None if scale is None else scale[batches[query_voxels]]
+            limit = _outside_distance(positions[queries], coords[query_voxels], shape, radius, query_scale)
             queries = queries[best_distances[queries].amax(-1) >= limit]
     return best_ids.masked_fill_(~best_distances.isfinite(), -1)
 
 
 class PointBlock(nn.Module):
-    """用体素单位的相对坐标产生逐通道权重，再做逐点通道混合。"""
+    """用最短体素边长单位的各向同性相对坐标产生逐通道权重，再做逐点通道混合。"""
 
     def __init__(self, channels):
         super().__init__()

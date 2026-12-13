@@ -112,7 +112,7 @@ def test_packed_encoder_builds_one_rulebook_per_level(monkeypatch):
     xyz = torch.tensor([[.1, .2, .3], [-.2, -.3, -.4]])
     rgb = torch.zeros_like(xyz, dtype=torch.uint8)
     with torch.no_grad():
-        model.encode_normalized((xyz, xyz[:0]), (rgb, rgb[:0]))
+        model.encode_normalized((xyz, xyz[:0]), (rgb, rgb[:0]), UNIT_BOUNDS.expand(2, -1, -1))
     assert builders == [blocks[0] for blocks in model.sparse]
     assert len(model.sparse[2]) == 4
 
@@ -195,6 +195,110 @@ def test_point_neighborhood_expands_at_exact_cutoff_tie(monkeypatch):
     assert 0 in result[0] and len(result[0].unique()) == 16
 
 
+@pytest.mark.parametrize("pair_budget", [19, 262144])
+def test_point_neighborhood_anisotropic_matches_metric_brute_force(monkeypatch, pair_budget):
+    monkeypatch.setattr(sparse, "_POINT_PAIR_BUDGET", pair_budget)
+    actual_distances = sparse._point_distances
+    s2_query = 40 + 17
+    s2_outer_examined = []
+
+    def check_budget(sites, queries, candidates, valid):
+        assert candidates.numel() <= pair_budget
+        s2_outer_examined.append(((candidates == s2_query + 16) & valid & (queries[:, None] == s2_query)).any().item())
+        return actual_distances(sites, queries, candidates, valid)
+
+    monkeypatch.setattr(sparse, "_point_distances", check_budget)
+    size = (8, 8, 8)
+    volume = 8 * 8 * 8
+    scales = torch.tensor([[1.074074, 1.0, 1.148148], [3.0, 1.0, 1.0], [1.0, 2.5, 1.5]])
+    random = torch.Generator().manual_seed(7)
+    sample0 = 8 * torch.rand(40, 3, generator=random)
+    # 样本 1：1 格壳内已有 16 点但 X 轴缩放导致物理更远，迫使扩展到 2 格壳选入 Y 轴点。
+    sample1 = torch.cat((
+        torch.tensor([[3.5, 3.5, 3.5]]),
+        torch.tensor([[2.6, 3.5, 3.5]]).expand(15, -1),
+        torch.tensor([[3.5, 5.1, 3.5]]),
+    ))
+    # 样本 2：1 格壳截断距离与 2 格壳外点精确相等时仍继续搜索外层壳。
+    sample2 = torch.cat((
+        torch.tensor([[3.5, 3.5, 3.5]]),
+        torch.tensor([[2.0, 3.5, 3.5]]).expand(15, -1),
+        torch.tensor([[5.0, 3.5, 3.5]]),
+    ))
+    clouds = (sample0, sample1, sample2)
+    voxel_pos = torch.cat(clouds)
+    batches = torch.arange(len(clouds)).repeat_interleave(torch.tensor([len(c) for c in clouds]))
+    coords = voxel_pos.long().clamp_min(0).minimum(torch.tensor(size) - 1)
+    positions = voxel_pos * scales[batches]
+    keys, inverse = (batches * volume + flat_index(coords, size)).unique(sorted=True, return_inverse=True)
+    neighborhoods = point_neighborhood(positions, keys, inverse, size, batch_size=len(clouds), voxel_scale=scales)
+    same_batch = batches[:, None] == batches[None, :]
+    allowed = same_batch & ((coords[:, None] - coords).abs() <= 3).all(-1)
+    distances = (positions[:, None] - positions).square().sum(-1)
+    distances.fill_diagonal_(-1)
+    expected = distances.masked_fill(~allowed, torch.inf).sort().values[:, :16]
+    for index, row in enumerate(expected):
+        neighbors = neighborhoods[index][neighborhoods[index] >= 0]
+        assert len(neighbors) == len(neighbors.unique()) and index in neighbors
+        assert allowed[index, neighbors].all()
+        torch.testing.assert_close(distances[index, neighbors].sort().values, row[row.isfinite()])
+    assert (len(sample0) + 16) in neighborhoods[len(sample0)]
+    assert any(s2_outer_examined)
+    assert len(neighborhoods[s2_query].unique()) == 16
+    with pytest.raises(ValueError, match="voxel_scale"):
+        point_neighborhood(positions, keys, inverse, size, batch_size=3, voxel_scale=scales[:2])
+    with pytest.raises(ValueError, match="voxel_scale"):
+        point_neighborhood(positions, keys, inverse, size, batch_size=3, voxel_scale=torch.tensor([1.0, 0.0, 1.0]))
+
+
+def test_encoder_point_neighborhood_and_delta_are_isotropic_in_world_meters():
+    cfg = load_config()
+    workspace = cfg["world3d"]["workspace"]
+    bounds = torch.tensor([workspace["lower"], workspace["upper"]], dtype=torch.float32)
+    model = PointCloudAutoencoder(cfg["world3d_encoder_decoder"]).eval()
+    size = torch.tensor(model.sizes[0], dtype=torch.float32)
+    edge = (bounds[1] - bounds[0]).div(size).amin()
+    query = torch.tensor([[0.0, 0.0, 0.10]])
+    near = torch.tensor([[0.001, 0.0, 0.10]]).expand(14, -1)
+    y_candidate = torch.tensor([[0.0, 0.0110, 0.10]])
+    z_candidate = torch.tensor([[0.0, 0.0, 0.1118]])
+    xyz = torch.cat((query, near, y_candidate, z_candidate))
+    rgb = torch.full(xyz.shape, 128, dtype=torch.uint8)
+    captured_inputs, captured_edges = [], []
+    input_hook = model.point_input.register_forward_pre_hook(lambda _m, args: captured_inputs.append(args[0]))
+    block_hook = model.point_blocks[0].register_forward_pre_hook(lambda _m, args: captured_edges.append(args[1:]))
+    with torch.no_grad():
+        latent = model.encode([xyz], [rgb], [bounds])
+    input_hook.remove()
+    block_hook.remove()
+
+    local = captured_inputs[0][:, 6:9]
+    norm_xyz = normalize_xyz(xyz, bounds)
+    voxel_pos = (norm_xyz + 1) * (size / 2)
+    expected_local = 2 * (voxel_pos - voxel_coordinates(norm_xyz, model.sizes[0])) - 1
+    torch.testing.assert_close(local, expected_local)
+    assert local.abs().max() <= 1.0
+
+    positions, neighbors = captured_edges[0]
+    row0 = set(neighbors[0].tolist())
+    assert 15 in row0 and 16 not in row0
+    valid = neighbors >= 0
+    target = torch.arange(len(xyz))[:, None].expand_as(neighbors)
+    source = neighbors[valid]
+    destination = target[valid]
+    torch.testing.assert_close(positions[source] - positions[destination],
+                               (xyz[source] - xyz[destination]) / edge, atol=1e-5, rtol=1e-5)
+
+    scaled_edges = []
+    block_hook = model.point_blocks[0].register_forward_pre_hook(lambda _m, args: scaled_edges.append(args[1:]))
+    with torch.no_grad():
+        scaled_latent = model.encode([xyz * 2.0], [rgb], [bounds * 2.0])
+    block_hook.remove()
+    torch.testing.assert_close(scaled_edges[0][0], positions, atol=1e-5, rtol=1e-5)
+    assert torch.equal(scaled_edges[0][1], neighbors)
+    torch.testing.assert_close(scaled_latent, latent, atol=1e-6, rtol=1e-6)
+
+
 def test_point_layout_gap_and_full_decode():
     cfg = settings()
     cfg["grid_size"] = [16, 16, 16]
@@ -221,13 +325,13 @@ def test_point_layout_gap_and_full_decode():
     second_hook = model.fill.register_forward_pre_hook(lambda _module, args: fills.append(args[0]))
     point_hook = model.point_blocks[0].register_forward_pre_hook(lambda _module, args: edges.append(args[1:]))
     with model.latent.register_forward_hook(lambda _module, _args, result: projections.append(result)):
-        latent = model.encode_normalized([xyz, other, xyz[:0]], [rgb, rgb, rgb[:0]])
+        latent = model.encode_normalized([xyz, other, xyz[:0]], [rgb, rgb, rgb[:0]], bounds.expand(3, -1, -1))
     first_hook.remove()
     second_hook.remove()
     point_hook.remove()
     positions, neighbors = edges[0]
     assert [set(row.tolist()) for row in neighbors] == [{-1, 0, 1}] * 2 + [{-1, 2, 3}] * 2
-    torch.testing.assert_close(positions, 8 * (torch.cat((xyz, other)) + 1))
+    torch.testing.assert_close(positions, 8 * (torch.cat((xyz, other)) + 1) * torch.tensor([1., 2., 4.]))
     assert latent.shape == (3, 64, 2, 2, 2) and latent.dtype == torch.float32
     assert not torch.allclose(latent[0], latent[1])
     assert len(last) == len(fills) == 1
@@ -244,6 +348,10 @@ def test_point_layout_gap_and_full_decode():
         model.decode(torch.zeros_like(latent), bounds[None])
     with pytest.raises(ValueError, match="上界必须大于下界"):
         model.decode(torch.zeros_like(latent), bounds.flip(0).expand(3, -1, -1))
+    with pytest.raises(ValueError, match=r"\[3,2,3\]"):
+        model.encode_normalized([xyz, other, xyz[:0]], [rgb, rgb, rgb[:0]], bounds[None])
+    with pytest.raises(ValueError, match="上界必须大于下界"):
+        model.encode_normalized([xyz, other, xyz[:0]], [rgb, rgb, rgb[:0]], bounds.flip(0).expand(3, -1, -1))
     with pytest.raises(ValueError, match="latent_channels"):
         load_config(overrides={"world3d_encoder_decoder": {"latent_channels": 0}})
     assert [value.shape[-3:] for value in decoded.occupancy] == list(reversed(model.sizes))
@@ -274,9 +382,14 @@ def test_packed_encoder_matches_individual_outputs_and_gradients():
     second = torch.cat((first[:8], torch.tensor([[.95, .94, 1.], [-1., -1., 1.]])))
     xyz = [first.requires_grad_(), first[:0].detach(), second.requires_grad_()]
     rgb = [torch.randint(256, points.shape, dtype=torch.uint8) for points in xyz]
-    actual = model.encode_normalized(xyz, rgb)
-    expected = torch.cat([model.encode_normalized([points], [colors])
-                          for points, colors in zip(xyz, rgb, strict=True)])
+    bounds = torch.tensor([
+        [[-0.29, -0.27, -0.03], [0.29, 0.27, 0.28]],
+        [[0.0, 0.0, 0.0], [1.0, 2.0, 4.0]],
+        [[-1.0, 0.5, -2.0], [3.0, 1.5, 0.0]],
+    ])
+    actual = model.encode_normalized(xyz, rgb, bounds)
+    expected = torch.cat([model.encode_normalized([points], [colors], box[None])
+                          for points, colors, box in zip(xyz, rgb, bounds, strict=True)])
     torch.testing.assert_close(actual, expected, rtol=2e-5, atol=2e-6)
     weight = torch.randn_like(actual)
     inputs = (first, second, model.point_input.weight, model.point_blocks[3].kernel[2].weight,
@@ -284,7 +397,7 @@ def test_packed_encoder_matches_individual_outputs_and_gradients():
     actual_grads = torch.autograd.grad((actual * weight).sum(), inputs)
     expected_grads = torch.autograd.grad((expected * weight).sum(), inputs)
     torch.testing.assert_close(actual_grads, expected_grads, rtol=1e-4, atol=3e-5)
-    all_empty = model.encode_normalized([xyz[1]] * 2, [rgb[1]] * 2)
+    all_empty = model.encode_normalized([xyz[1]] * 2, [rgb[1]] * 2, bounds[:2])
     torch.testing.assert_close(all_empty, expected[1:2].expand_as(all_empty))
 
 
@@ -304,13 +417,13 @@ def test_third_fusion_layer_carries_local_context_and_normalizes_after_projectio
         model.latent.weight.zero_()
         model.latent.weight[0, 0, 0, 0, 0] = 1
         model.latent.bias.zero_()
-        latents = model.encode_normalized([empty], [empty.byte()])
+        latents = model.encode_normalized([empty], [empty.byte()], UNIT_BOUNDS[None])
     transferred = F.gelu(F.gelu(F.gelu(torch.tensor(2.))))
     expected = transferred / (transferred.square() / 64 + 1e-5).sqrt()
     torch.testing.assert_close(latents[0, 0, 3, 0, 0], expected)
     with torch.no_grad():
         model.fuse[2].weight.zero_()
-    without_third_hop = model.encode_normalized([empty], [empty.byte()])
+    without_third_hop = model.encode_normalized([empty], [empty.byte()], UNIT_BOUNDS[None])
     assert not without_third_hop[:, :, 3].any()
     without_third_hop[:, 0, 3].sum().backward()
     torch.testing.assert_close(model.latent.bias.grad[0], torch.tensor(1e-5).rsqrt())
@@ -647,7 +760,7 @@ def test_viewwise_backward_matches_joint_gradients_and_releases_decoder(monkeypa
 
     torch.manual_seed(23)
     latents = tuple(reference.encode_normalized(*zip(*(augmented_view(t.normalized_xyz, t.input_rgb, cfg)
-                                                       for t in targets))) for _ in range(2))
+                                                       for t in targets)), bounds) for _ in range(2))
     consistency = consistency_loss(*latents, targets)
     combined = sum(map(reconstruction, latents)) / 2 + cfg["loss_weights"]["consistency"] * consistency
     combined.backward()
@@ -761,7 +874,7 @@ def test_epoch_rotation_mid_epoch_resume_and_reload(tmp_path):
     uninterrupted = train({**cfg, "max_steps": 0, "output": str(tmp_path / "baseline")})
     left = torch.load(continued["checkpoint"], weights_only=True)
     right = torch.load(uninterrupted["checkpoint"], weights_only=True)
-    assert left["version"] == right["version"] == 10
+    assert left["version"] == right["version"] == 11
     assert left["training_objective_version"] == right["training_objective_version"] == 5
     assert left["settings"]["latent_channels"] == 16
     assert continued["step"] == uninterrupted["step"] == 12
@@ -809,8 +922,8 @@ def test_epoch_rotation_mid_epoch_resume_and_reload(tmp_path):
     assert torch.equal(resumed_state["ranks"][0]["cpu_rng"], baseline_state["ranks"][0]["cpu_rng"])
     assert all(torch.equal(value, baseline_state["model"][key]) for key, value in resumed_state["model"].items())
     legacy = tmp_path / "legacy.pt"
-    torch.save({"kind": "world3d_encoder_decoder", "version": 8}, legacy)
-    with pytest.raises(ValueError, match="版本 8.*当前版本为 v10"):
+    torch.save({"kind": "world3d_encoder_decoder", "version": 10}, legacy)
+    with pytest.raises(ValueError, match="版本 10.*当前版本为 v11"):
         train(cfg, resume=legacy)
-    with pytest.raises(ValueError, match="版本 8.*当前版本为 v10"):
+    with pytest.raises(ValueError, match="版本 10.*当前版本为 v11"):
         load_model(legacy, "cpu")

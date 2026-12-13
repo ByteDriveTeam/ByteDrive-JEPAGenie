@@ -12,11 +12,11 @@
 
 ## 缓存格式与窗口索引
 
-离线 HDF5 缓存 v4 每回合保存源帧号、每帧 `[2,7]` 条件、FP32 latent 和窗口索引。默认每帧 latent 为 `[64,6,6,3]`，由 v9 Encoder 在投影后逐体素做 RMSNorm 生成。需用 v9 自编码器重新生成旧缓存，分片写入 `v4/` 目录，manifest 按含版本的内容摘要命名。
+离线 HDF5 缓存 v4 每回合保存源帧号、每帧 `[2,7]` 条件、FP32 latent 和窗口索引。默认每帧 latent 为 `[64,6,6,3]`，由自编码器 Encoder 在投影后逐体素做 RMSNorm 生成，分片写入 `v4/` 目录，manifest 按含版本的内容摘要命名。
 
 一个预测 `H` 步的训练窗口读出 `8+H` 帧 latent 和 `H` 组动作条件，从末个历史帧的命令开始。观测须连续等间隔，构造预测条件的相邻命令须有效。终止观测可作为监督目标。窗口索引保留全部有效起点，每条记录的长度字段截到 16 步。读取时按同一回合中连续有效起点的数量恢复完整长度，以支持超过 16 步的第 4 阶段。缓存身份包含源回合、Encoder 权重摘要、网格、通道、编码设备及 PyTorch 版本。manifest 按固定阈值保存窗口计数，准备命令另按本次配置报告各阶段可用窗口数。
 
-打包 Encoder 生成的 v4 缓存身份另含 `encoding_revision: 1`。原 v4 manifest 可直接用在对应的预测器训练链。同一训练链应使用同一个 manifest。
+各向同性点邻域 Encoder（v11）生成的 v4 缓存身份含 `encoding_revision: 2`。原 v4 manifest 可直接用在对应的预测器训练链。同一训练链应使用同一个 manifest。
 
 预测器训练从 `packed-v1/<manifest 名称>/` 读取派生缓存。准备命令或使用已有 manifest 的第一次训练逐回合解压 v4 分片，生成连续的 `latents.npy` 和 `conditions.npy`、窗口数组 `windows.npy` 以及每回合帧和窗口偏移 `index.json`。派生缓存按 manifest 身份加锁构建并原子发布。同一 manifest 的训练集、验证集和四个阶段共享一份连续缓存。原 manifest 仍是检查点中的数据身份。
 
