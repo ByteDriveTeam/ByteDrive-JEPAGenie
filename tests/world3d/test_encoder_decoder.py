@@ -77,26 +77,158 @@ def test_sparse_convolutions_and_shuffle_match_dense(kernel_size):
     assert shuffled.shape == (1, 1, 2, 2, 2) and shuffled.flatten().tolist() == list(range(8))
 
 
-def test_sparse_rulebook_matches_dense_across_chunks_and_batch_items():
+def test_sparse_rulebook_matches_dense_across_chunks_and_batch_items(monkeypatch):
     shape = (8, 10, 8)
     volume = 640
     keys = torch.cat((torch.arange(520), 2 * volume + torch.tensor([0, 1, 511, 512, 639])))
     features = torch.randn(len(keys), 3, dtype=torch.float64, requires_grad=True)
     blocks = [SparseBlock(3, 2, 3).double() for _ in range(2)]
-    rulebook = blocks[0].build_rulebook(keys, shape, batch_size=3)
-    assert len(rulebook) == 2
-    actual = expected = features
+    dense_rb = blocks[0].build_rulebook(keys, shape, batch_size=3)
+    assert isinstance(dense_rb, sparse._DenseRulebook)
+    actual_dense = expected = features
     for block in blocks:
-        actual = block(actual, rulebook=rulebook)
+        actual_dense = block(actual_dense, rulebook=dense_rb)
         dense = expected.new_zeros((3 * volume, 3)).index_copy(0, keys, expected)
         dense = dense.view(3, *shape, 3).movedim(-1, 1)
         kernel = block.kernel.T.reshape(3, 1, 3, 3, 3)
         spatial = F.conv3d(dense, kernel, padding=1, groups=3).movedim(1, -1).reshape(-1, 3)
         expected = expected + block.mix(spatial[keys])
-    torch.testing.assert_close(actual, expected)
+    torch.testing.assert_close(actual_dense, expected)
     inputs = (features, *(block.kernel for block in blocks))
-    torch.testing.assert_close(torch.autograd.grad(actual.square().sum(), inputs),
+    torch.testing.assert_close(torch.autograd.grad(actual_dense.square().sum(), inputs, retain_graph=True),
+                               torch.autograd.grad(expected.square().sum(), inputs, retain_graph=True))
+
+    monkeypatch.setattr(sparse, "_SPARSE_DENSE_BUDGET", 0)
+    monkeypatch.setattr(sparse, "_SPARSE_PAIR_BUDGET", 27 * 256)
+    sparse_rb = blocks[0].build_rulebook(keys, shape, batch_size=3)
+    assert isinstance(sparse_rb, sparse._SparseRulebook)
+    assert len(sparse_rb.chunks) == 3
+    actual_sparse = features
+    for block in blocks:
+        actual_sparse = block(actual_sparse, rulebook=sparse_rb)
+    torch.testing.assert_close(actual_sparse, expected)
+    torch.testing.assert_close(torch.autograd.grad(actual_sparse.square().sum(), inputs),
                                torch.autograd.grad(expected.square().sum(), inputs))
+
+
+def test_sparse_empty_inputs_and_ncdhw_gather_path(monkeypatch):
+    block = SparseBlock(4, 2, 3).double()
+    down = SparseDownsample(4, 6).double()
+    empty_features = torch.empty(0, 4, dtype=torch.float64, requires_grad=True)
+    empty_keys = torch.empty(0, dtype=torch.long)
+    block_out = block(empty_features, empty_keys, (4, 4, 4), batch_size=2)
+    assert block_out.shape == (0, 4)
+    down_out, parents = down(empty_features, empty_keys, (4, 4, 4))
+    assert down_out.shape == (0, 6) and len(parents) == 0
+    assert torch.autograd.grad(block_out.sum() + down_out.sum(), (empty_features,))[0].shape == (0, 4)
+
+    shape = (8, 8, 8)
+    keys = torch.tensor([0, 7, 65, 511])
+    features = torch.randn(len(keys), 4, dtype=torch.float64, requires_grad=True)
+    expected = block(features, keys, shape)
+    orig_conv3d = F.conv3d
+    monkeypatch.setattr(F, "conv3d", lambda *args, **kwargs: orig_conv3d(*args, **kwargs).contiguous())
+    observed = block(features, keys, shape)
+    torch.testing.assert_close(observed, expected)
+    torch.testing.assert_close(
+        torch.autograd.grad(observed.square().sum(), (features, block.kernel)),
+        torch.autograd.grad(expected.square().sum(), (features, block.kernel)),
+    )
+
+
+def test_encoder_avoids_sync_and_small_kernel_bottlenecks(monkeypatch):
+    cfg = {**settings(), "grid_size": [16, 16, 16]}
+    model = PointCloudAutoencoder(cfg).eval()
+    gen = torch.Generator().manual_seed(17)
+    xyz = [torch.rand((180, 3), generator=gen) * 1.8 - 0.9,
+           torch.rand((190, 3), generator=gen) * 1.8 - 0.9]
+    rgb = [torch.randint(256, pts.shape, dtype=torch.uint8, generator=gen) for pts in xyz]
+    bounds = UNIT_BOUNDS.expand(2, -1, -1)
+
+    # 直接通过 encode_normalized 对照点邻域与同步计数。
+    stats = {"pn_unique": 0, "total_unique": 0, "rb_where": 0, "down_bool_index": 0}
+    in_pn = False
+    in_rb = False
+    in_down = False
+    orig_unique = torch.Tensor.unique
+    orig_where = torch.where
+    orig_getitem = torch.Tensor.__getitem__
+    orig_pn = sparse.point_neighborhood
+    orig_rb = SparseBlock.build_rulebook
+    orig_down = SparseDownsample.forward
+
+    def tracked_unique(self, *args, **kwargs):
+        stats["total_unique"] += 1
+        if in_pn:
+            stats["pn_unique"] += 1
+        return orig_unique(self, *args, **kwargs)
+
+    def tracked_where(*args, **kwargs):
+        if in_rb and len(args) == 1:
+            stats["rb_where"] += 1
+        return orig_where(*args, **kwargs)
+
+    def tracked_getitem(self, key):
+        if in_down and isinstance(key, torch.Tensor) and key.dtype == torch.bool:
+            stats["down_bool_index"] += 1
+        return orig_getitem(self, key)
+
+    def tracked_pn(*args, **kwargs):
+        nonlocal in_pn
+        in_pn = True
+        try:
+            return orig_pn(*args, **kwargs)
+        finally:
+            in_pn = False
+
+    def tracked_rb(self, *args, **kwargs):
+        nonlocal in_rb
+        in_rb = True
+        try:
+            return orig_rb(self, *args, **kwargs)
+        finally:
+            in_rb = False
+
+    def tracked_down(self, *args, **kwargs):
+        nonlocal in_down
+        in_down = True
+        try:
+            return orig_down(self, *args, **kwargs)
+        finally:
+            in_down = False
+
+    monkeypatch.setattr(torch.Tensor, "unique", tracked_unique)
+    monkeypatch.setattr(torch, "where", tracked_where)
+    monkeypatch.setattr(torch.Tensor, "__getitem__", tracked_getitem)
+    monkeypatch.setattr(sparse, "point_neighborhood", tracked_pn)
+    monkeypatch.setattr("src.model.world3d.encoder_decoder.model.point_neighborhood", tracked_pn)
+    monkeypatch.setattr(SparseBlock, "build_rulebook", tracked_rb)
+    monkeypatch.setattr(SparseDownsample, "forward", tracked_down)
+
+    with torch.no_grad():
+        latent = model.encode_normalized(xyz, rgb, bounds)
+    assert latent.shape == (2, cfg["latent_channels"], 2, 2, 2)
+    assert stats["pn_unique"] == 0
+    assert stats["total_unique"] == 1 + len(model.down)
+    assert stats["rb_where"] == 0
+    assert stats["down_bool_index"] == 0
+
+    # 验证 >256 点的邻域搜索结果与暴力距离完全一致。
+    positions = torch.cat(xyz) * 8.0
+    batches = torch.arange(2).repeat_interleave(torch.tensor([len(p) for p in xyz]))
+    voxel_coords = voxel_coordinates(torch.cat(xyz), (16, 16, 16))
+    keys, inverse = (batches * 4096 + flat_index(voxel_coords, (16, 16, 16))).unique(
+        sorted=True, return_inverse=True)
+    neighborhoods = point_neighborhood(positions, keys, inverse, (16, 16, 16), batch_size=2)
+    same_batch = batches[:, None] == batches[None, :]
+    allowed = same_batch & ((voxel_coords[:, None] - voxel_coords).abs() <= 3).all(-1)
+    distances = (positions[:, None] - positions).square().sum(-1)
+    distances.fill_diagonal_(-1)
+    expected = distances.masked_fill(~allowed, torch.inf).sort().values[:, :16]
+    for idx, row in enumerate(expected):
+        nbrs = neighborhoods[idx][neighborhoods[idx] >= 0]
+        assert len(nbrs) == len(nbrs.unique()) and idx in nbrs
+        torch.testing.assert_close(distances[idx, nbrs].sort().values, row[row.isfinite()])
 
 
 def test_packed_encoder_builds_one_rulebook_per_level(monkeypatch):

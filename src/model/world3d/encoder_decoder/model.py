@@ -171,7 +171,8 @@ class PointCloudAutoencoder(nn.Module):
             positions = voxel_pos * scales[batch]
             rgb = (rgb.float() / 255 - self.rgb_mean) / self.rgb_std
             features = self.point_input(torch.cat((rgb, xyz, local, self._position(xyz)), dim=-1))
-            neighbors = point_neighborhood(positions, keys, inverse, size, batch_size, scales)
+            neighbors = point_neighborhood(positions, keys, inverse, size, batch_size, scales,
+                                           validate_scale=False)
             for index, block in enumerate(self.point_blocks, start=1):
                 features = block(features, positions, neighbors)
                 if index == 2:

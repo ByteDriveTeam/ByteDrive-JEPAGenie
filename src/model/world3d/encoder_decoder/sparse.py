@@ -6,6 +6,7 @@
 对外接口: voxel_coordinates, point_neighborhood, pool_points, PointBlock, SparseBlock, SparseDownsample
 """
 
+from dataclasses import dataclass
 from itertools import product
 import math
 
@@ -45,10 +46,11 @@ def pool_points(features, inverse, count):
 
 
 _POINT_NEIGHBORS = 16
-_POINT_PAIR_BUDGET = 262144
+_POINT_PAIR_BUDGET = 2_097_152
 _POINT_EDGE_BUDGET = 262144
-_VOXEL_LOOKUP_BUDGET = 262144
-_SPARSE_CHUNK = 512
+_VOXEL_LOOKUP_BUDGET = 2_097_152
+_SPARSE_DENSE_BUDGET = 67_108_864
+_SPARSE_PAIR_BUDGET = 1_048_576
 _POINT_VOXEL_SHELLS = tuple(
     tuple(offset for offset in product(range(-radius, radius + 1), repeat=3)
           if radius == 1 or max(map(abs, offset)) == radius)
@@ -69,37 +71,75 @@ def _point_distances(positions, queries, candidates, valid):
     return distances.masked_fill_(~valid, torch.inf)
 
 
-def _candidate_groups(queries, counts, point_count):
-    # 点数相近的查询一起算，减少距离矩阵的补齐。
-    widths = [0, 8, 12, 16]
+def _coalesce_buckets(nonzero, pair_budget):
+    # 在 CPU 上合并相邻非空小桶，减少小核发射次数并控制补齐膨胀。
+    merged = []
+    for idx, number, width in nonzero:
+        if merged:
+            prev_idxs, prev_n, prev_w = merged[-1]
+            new_n = prev_n + number
+            new_w = max(prev_w, width)
+            old_cost = prev_n * prev_w + number * width
+            new_cost = new_n * new_w
+            if new_cost <= pair_budget and (new_cost <= old_cost * 1.25
+                                            or min(prev_n * prev_w, number * width) < pair_budget // 8):
+                merged[-1] = (prev_idxs + [idx], new_n, new_w)
+                continue
+        merged.append(([idx], number, width))
+    return merged
+
+
+def _candidate_groups(indices, counts, point_count, *, voxel_weights=None, point_voxels=None):
+    # 点数相近的查询一起算，减少距离矩阵的补齐与核发射开销。
+    if len(indices) <= 256:
+        width = int(counts.max().item())
+        if width > 0:
+            yield indices, width
+        return
+    widths = [0, 16]
     while widths[-1] < point_count:
-        widths.append(widths[-1] * 3 // 2)
-    buckets = torch.bucketize(counts, counts.new_tensor(widths))
-    sizes = torch.bincount(buckets, minlength=len(widths))
-    maxima = counts.new_zeros(len(widths)).scatter_reduce_(0, buckets, counts, reduce="amax")
+        widths.append(widths[-1] * 2)
+    counts_contig = counts.contiguous()
+    boundaries = counts.new_tensor(widths)
+    if voxel_weights is not None:
+        voxel_buckets = torch.bucketize(counts_contig, boundaries)
+        sizes = counts.new_zeros(len(widths)).scatter_add_(0, voxel_buckets, voxel_weights)
+        maxima = counts.new_zeros(len(widths)).scatter_reduce_(0, voxel_buckets, counts_contig, reduce="amax")
+    else:
+        buckets = torch.bucketize(counts_contig, boundaries)
+        sizes = torch.bincount(buckets, minlength=len(widths))
+        maxima = counts.new_zeros(len(widths)).scatter_reduce_(0, buckets, counts_contig, reduce="amax")
     specs = torch.stack((sizes, maxima), dim=-1).tolist()
+    nonzero = [(idx, number, width) for idx, (number, width) in enumerate(specs) if number and width]
+    if not nonzero:
+        return
+    if len(nonzero) == 1 and nonzero[0][1] == len(indices):
+        yield indices, nonzero[0][2]
+        return
+    if voxel_weights is not None:
+        buckets = voxel_buckets[point_voxels]
     groups = buckets.argsort().split([number for number, _ in specs])
-    for (_, width), rows in zip(specs, groups, strict=True):
-        if width:
-            yield queries[rows], width
+    for idxs, _, width in _coalesce_buckets(nonzero, _POINT_PAIR_BUDGET):
+        rows = groups[idxs[0]] if len(idxs) == 1 else torch.cat([groups[i] for i in idxs])
+        yield indices[rows], width
 
 
-def _merge_shell(positions, queries, width, neighbors, rows, population, starts, order,
+def _merge_shell(positions, queries, width, neighbors, nb_counts, nb_ends, starts, order,
                  best_distances, best_ids):
-    counts = population[neighbors]
-    ends = counts.cumsum(-1)
     distances, ids = best_distances[queries], best_ids[queries]
+    base = starts[neighbors] + nb_counts - nb_ends
     candidate_chunk = min(width, _POINT_PAIR_BUDGET)
+    total = nb_ends[:, -1:]
+    last_col = neighbors.shape[1] - 1
     for start in range(0, width, candidate_chunk):
         ranks = torch.arange(start, min(start + candidate_chunk, width), device=positions.device)
-        ranks = ranks.expand(len(neighbors), -1).contiguous()
-        columns = torch.searchsorted(ends, ranks, right=True).clamp_max(neighbors.shape[1] - 1)
-        valid = ranks < ends[:, -1:]
+        ranks = ranks.expand(len(queries), -1).contiguous()
+        columns = torch.searchsorted(nb_ends, ranks, right=True).clamp_max(last_col)
+        valid = ranks < total
         # 在按体素排序的点列表中定位候选点。
-        indices = ranks - ends.gather(1, columns) + counts.gather(1, columns)
-        indices += starts[neighbors.gather(1, columns)]
-        candidates = order[indices.masked_fill_(~valid, 0)][rows]
-        values = _point_distances(positions, queries, candidates, valid[rows])
+        indices = ranks + base.gather(1, columns)
+        candidates = order[indices.masked_fill_(~valid, 0)]
+        values = _point_distances(positions, queries, candidates, valid)
         distances, nearest = torch.cat((distances, values), dim=-1).topk(
             _POINT_NEIGHBORS, dim=-1, largest=False, sorted=False)
         ids = torch.cat((ids, candidates), dim=-1).gather(-1, nearest)
@@ -119,7 +159,7 @@ def _outside_distance(positions, coords, shape, radius, voxel_scale=None):
     return left.minimum(right).amin(-1).square()
 
 
-def _normalize_voxel_scale(voxel_scale, batch_size, positions):
+def _normalize_voxel_scale(voxel_scale, batch_size, positions, *, validate=True):
     if voxel_scale is None:
         return None
     scale = torch.as_tensor(voxel_scale, device=positions.device, dtype=positions.dtype)
@@ -127,15 +167,15 @@ def _normalize_voxel_scale(voxel_scale, batch_size, positions):
         scale = scale.expand(batch_size, 3)
     elif scale.shape != (batch_size, 3):
         raise ValueError(f"voxel_scale 需要形状 (3,) 或 ({batch_size}, 3)，实际为 {tuple(scale.shape)}")
-    if not (torch.isfinite(scale).all() & (scale > 0).all()):
+    if validate and not (torch.isfinite(scale).all() & (scale > 0).all()):
         raise ValueError("voxel_scale 必须有限且为正")
     return scale
 
 
 @torch.no_grad()
-def point_neighborhood(positions, keys, inverse, size, batch_size=1, voxel_scale=None):
+def point_neighborhood(positions, keys, inverse, size, batch_size=1, voxel_scale=None, *, validate_scale=True):
     """在同一样本的 ±3 格内找最近的至多 16 点，返回 [N,16] 索引，空槽为 -1。"""
-    scale = _normalize_voxel_scale(voxel_scale, batch_size, positions)
+    scale = _normalize_voxel_scale(voxel_scale, batch_size, positions, validate=validate_scale)
     best_ids = inverse.new_full((len(positions), _POINT_NEIGHBORS), -1)
     if not len(positions):
         return best_ids
@@ -156,19 +196,66 @@ def point_neighborhood(positions, keys, inverse, size, batch_size=1, voxel_scale
         if not len(queries):
             break
         offsets = keys.new_tensor(shell)
-        voxels, rows = inverse[queries].unique(sorted=True, return_inverse=True)
-        voxel_chunk = _VOXEL_LOOKUP_BUDGET // len(shell)
-        counts = torch.cat([
-            population[_neighbor_voxels(coords[part], batches[part], offsets, lookup, size, shape)].sum(-1)
-            for part in voxels.split(voxel_chunk)
-        ])
-        for group, width in _candidate_groups(queries, counts[rows], len(positions)):
-            query_chunk = min(voxel_chunk, max(1, _POINT_PAIR_BUDGET // width))
-            for part in group.split(query_chunk):
-                voxels, rows = inverse[part].unique(sorted=True, return_inverse=True)
-                neighbors = _neighbor_voxels(coords[voxels], batches[voxels], offsets, lookup, size, shape)
-                _merge_shell(positions, part, width, neighbors, rows, population, starts, order,
-                             best_distances, best_ids)
+        voxel_chunk = max(1, _VOXEL_LOOKUP_BUDGET // len(shell))
+        if radius == 1:
+            if len(keys) * len(shell) <= _VOXEL_LOOKUP_BUDGET:
+                nb_all = _neighbor_voxels(coords, batches, offsets, lookup, size, shape)
+                nb_counts_all = population[nb_all]
+                nb_ends_all = nb_counts_all.cumsum(-1)
+                voxel_totals = nb_ends_all[:, -1].contiguous()
+                precomputed = True
+            else:
+                voxel_totals = torch.cat([
+                    population[_neighbor_voxels(coords[part], batches[part], offsets, lookup, size, shape)].sum(-1)
+                    for part in torch.arange(len(keys), device=keys.device).split(voxel_chunk)
+                ])
+                precomputed = False
+            for group, width in _candidate_groups(
+                    queries, voxel_totals, len(positions),
+                    voxel_weights=population[:len(keys)], point_voxels=inverse):
+                query_chunk = max(1, _POINT_PAIR_BUDGET // width)
+                if not precomputed:
+                    query_chunk = min(voxel_chunk, query_chunk)
+                for part in group.split(query_chunk):
+                    pv = inverse[part]
+                    if precomputed:
+                        nb, nbc, nbe = nb_all[pv], nb_counts_all[pv], nb_ends_all[pv]
+                    else:
+                        nb = _neighbor_voxels(coords[pv], batches[pv], offsets, lookup, size, shape)
+                        nbc = population[nb]
+                        nbe = nbc.cumsum(-1)
+                    _merge_shell(positions, part, width, nb, nbc, nbe, starts, order,
+                                 best_distances, best_ids)
+        else:
+            qv = inverse[queries]
+            if len(queries) * len(shell) <= _VOXEL_LOOKUP_BUDGET:
+                nb_all = _neighbor_voxels(coords[qv], batches[qv], offsets, lookup, size, shape)
+                nb_counts_all = population[nb_all]
+                nb_ends_all = nb_counts_all.cumsum(-1)
+                counts = nb_ends_all[:, -1].contiguous()
+                precomputed = True
+            else:
+                counts = torch.cat([
+                    population[_neighbor_voxels(coords[part], batches[part], offsets, lookup, size, shape)].sum(-1)
+                    for part in qv.split(voxel_chunk)
+                ])
+                precomputed = False
+            local_ids = torch.arange(len(queries), device=keys.device)
+            for group_local, width in _candidate_groups(local_ids, counts, len(positions)):
+                query_chunk = max(1, _POINT_PAIR_BUDGET // width)
+                if not precomputed:
+                    query_chunk = min(voxel_chunk, query_chunk)
+                for part_local in group_local.split(query_chunk):
+                    part = queries[part_local]
+                    if precomputed:
+                        nb, nbc, nbe = nb_all[part_local], nb_counts_all[part_local], nb_ends_all[part_local]
+                    else:
+                        pv = qv[part_local]
+                        nb = _neighbor_voxels(coords[pv], batches[pv], offsets, lookup, size, shape)
+                        nbc = population[nb]
+                        nbe = nbc.cumsum(-1)
+                    _merge_shell(positions, part, width, nb, nbc, nbe, starts, order,
+                                 best_distances, best_ids)
         if radius < len(_POINT_VOXEL_SHELLS):
             query_voxels = inverse[queries]
             query_scale = None if scale is None else scale[batches[query_voxels]]
@@ -214,11 +301,27 @@ class PointBlock(nn.Module):
         return features + self.mix(aggregate)
 
 
+@dataclass(frozen=True)
+class _DenseRulebook:
+    keys: torch.Tensor
+    size: tuple
+    batch_size: int
+    batches: torch.Tensor
+    voxels: torch.Tensor
+
+
+@dataclass(frozen=True)
+class _SparseRulebook:
+    chunk_size: int
+    chunks: tuple
+
+
 class SparseBlock(nn.Module):
     """在固定有效坐标上实现等价于零填充的深度卷积。"""
 
     def __init__(self, channels, expansion, kernel_size):
         super().__init__()
+        self.kernel_size = kernel_size
         radius = kernel_size // 2
         self.register_buffer("offsets", torch.tensor(tuple(product(range(-radius, radius + 1), repeat=3))),
                              persistent=False)
@@ -230,29 +333,52 @@ class SparseBlock(nn.Module):
 
     @torch.no_grad()
     def build_rulebook(self, keys, size, batch_size=1):
-        """为同级块生成 (源索引, 块内目标索引, 核偏移索引)，沿用打包键的批隔离。"""
+        """常规网格直接返回零同步稠密描述符；超大网格退回分块稀疏规则表。"""
         volume = math.prod(size)
+        if batch_size * volume * self.kernel.shape[1] <= _SPARSE_DENSE_BUDGET:
+            return _DenseRulebook(keys, tuple(size), batch_size, keys // volume, keys % volume)
         lookup = keys.new_full((batch_size * volume,), -1)
         lookup[keys] = torch.arange(len(keys), device=keys.device)
         lookup = lookup.view(batch_size, volume)
         coords = grid_coordinates(keys % volume, size)
         batches = keys // volume
         shape = keys.new_tensor(size)
-        rulebook = []
-        for positions, ids in zip(coords.split(_SPARSE_CHUNK), batches.split(_SPARSE_CHUNK), strict=True):
+        chunk_size = max(1, _SPARSE_PAIR_BUDGET // len(self.offsets))
+        chunks = []
+        for positions, ids in zip(coords.split(chunk_size), batches.split(chunk_size), strict=True):
             indices = _neighbor_voxels(positions, ids, self.offsets, lookup, size, shape)
             row, offset = torch.where(indices >= 0)
-            rulebook.append((indices[row, offset], row, offset))
-        return tuple(rulebook)
+            chunks.append((indices[row, offset], row, offset))
+        return _SparseRulebook(chunk_size, tuple(chunks))
+
+    def _dense_depthwise(self, features, rulebook):
+        channels = features.shape[1]
+        volume = math.prod(rulebook.size)
+        dense = features.new_zeros((rulebook.batch_size * volume, channels)).index_copy(
+            0, rulebook.keys, features)
+        dense = dense.view(rulebook.batch_size, *rulebook.size, channels).movedim(-1, 1)
+        weight = self.kernel.T.reshape(channels, 1, self.kernel_size, self.kernel_size, self.kernel_size)
+        spatial = F.conv3d(dense, weight, padding=self.kernel_size // 2, groups=channels)
+        channels_last = spatial.movedim(1, -1)
+        if channels_last.is_contiguous():
+            return channels_last.view(-1, channels)[rulebook.keys]
+        return spatial.flatten(2)[rulebook.batches, :, rulebook.voxels]
 
     def forward(self, features, keys=None, size=None, batch_size=1, *, rulebook=None):
+        if not len(features):
+            return features + self.mix(features)
         if rulebook is None:
             rulebook = self.build_rulebook(keys, size, batch_size)
-        parts = []
-        for chunk, (source, destination, offset) in zip(features.split(_SPARSE_CHUNK), rulebook, strict=True):
-            contributions = features[source] * self.kernel[offset]
-            parts.append(contributions.new_zeros(chunk.shape).index_add(0, destination, contributions))
-        return features + self.mix(torch.cat(parts))
+        if isinstance(rulebook, _DenseRulebook):
+            spatial = self._dense_depthwise(features, rulebook)
+        else:
+            parts = []
+            for chunk, (source, destination, offset) in zip(features.split(rulebook.chunk_size), rulebook.chunks,
+                                                            strict=True):
+                contributions = features[source] * self.kernel[offset]
+                parts.append(contributions.new_zeros(chunk.shape).index_add(0, destination, contributions))
+            spatial = torch.cat(parts)
+        return features + self.mix(spatial)
 
 
 class SparseDownsample(nn.Module):
@@ -272,9 +398,8 @@ class SparseDownsample(nn.Module):
         parent_keys = keys // volume * math.prod(parent_size) + flat_index(coordinates // 2, parent_size)
         parents, inverse = parent_keys.unique(sorted=True, return_inverse=True)
         offsets = flat_index(coordinates % 2, (2, 2, 2))
-        pooled = features.new_zeros((len(parents), self.projections.shape[1]))
-        for number, weights in enumerate(self.projections):
-            selected = offsets == number
-            projected = F.linear(features[selected], weights)
-            pooled = pooled.index_add(0, inverse[selected], projected.to(pooled.dtype))
+        slots = features.new_zeros((len(parents) * 8, features.shape[1])).index_copy(
+            0, inverse * 8 + offsets, features).view(len(parents), 8 * features.shape[1])
+        weight = self.projections.permute(1, 0, 2).reshape(self.projections.shape[1], -1)
+        pooled = F.linear(slots, weight)
         return self.norm(pooled), parents

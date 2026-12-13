@@ -191,3 +191,9 @@ Windows、Python 3.12、PyTorch 2.15 CPU 读取基准。使用 128 个独立 HDF
 ### v11 各向同性点邻域与相对位移
 
 3DWS 核心回归测试集（`test_encoder_decoder.py`、`test_world_model.py`、`test_training_io.py`、`test_training_ddp.py`）在 CPU 上通过 112 项（78.87 秒），覆盖混合各向异性比例与精确截断并列的分级近邻暴力参考、默认工作区（12.08 / 11.25 / 12.92 mm 体素边长）下基于最短体素边长 `e` 的米制各向同性邻域选择与 `PointBlock` 相对位移、工作区等比缩放不变性、`encode_normalized` 边界校验、v11 检查点（拒绝 v10）与 `encoding_revision: 2` v4 缓存身份、以及双进程 CPU/Gloo EMA 续训。文件索引（`tools/check_index.py`，199 个文件）与 `git diff --check` 通过。CUDA 路径与真实数据长程训练未在本地验证。
+
+### v11 稀疏前端与编码器同步及小核优化
+
+3DWS 与配置回归测试集（`test_encoder_decoder.py`、`test_training_io.py`、`test_training_ddp.py`、`test_world_model.py`、`test_config_loading.py`）在 CPU 上通过 116 项（103.12 秒），新增覆盖 `SparseBlock` 稠密快速路径与分块稀疏回退双路径的前反向梯度一致性、空张量与连续 `NCDHW` 聚集路径、以及编码器同步/小核计数回归断言（`point_neighborhood` 内部 `unique` 为 0、`SparseBlock.build_rulebook` 单参 `torch.where` 为 0、`SparseDownsample.forward` 布尔掩码索引为 0）。
+
+在本地 CPU（FP32，合成表面点云 `B=8`，每样本 20,890 点，默认 `48×48×24` 网格）上，同一权重与输入的单视图 `encode_normalized` 对比优化前后（含预热后的计次）：`Tensor.unique` 由 113 次降至 4 次（仅体素化 1 次 + 下采样 3 次），单参 `torch.where` 由 61 次降至 1 次（仅最粗层空体素填充），`_merge_shell`/`_point_distances` 循环调用由 107 次降至 14 次，`SparseDownsample` 布尔掩码索引完全消除；CPU 实测耗时中 `sparse_backbone` 由 2.13 秒降至 0.44 秒、`point_convolution` 由 7.51 秒降至 5.75 秒（总耗时 9.69 秒→6.25 秒），输出 latent 与分块稀疏规则表参考的最大绝对差为 `3.46×10⁻⁶`。本机无 CUDA GPU，目标 CUDA 训练机的吞吐、峰值显存及 `cudaStreamSynchronize` 表现待在目标环境实测。
