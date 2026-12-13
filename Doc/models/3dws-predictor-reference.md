@@ -24,7 +24,7 @@
 
 ## 四阶段训练、检查点与续训
 
-默认 384 维预测器从第 1 阶段开始训练，四个阶段可以复用同一份 v4 latent 缓存。使用 v9 自编码器检查点运行 `prepare-3dws-world-model` 可从原始点云归档生成该缓存。推理、阶段迁移和续训都要求 v12 预测器检查点。推理按检查点保存的架构参数构建模型，阶段迁移和续训要求与检查点的架构参数一致。
+默认 384 维预测器从第 1 阶段开始训练，四个阶段可以复用同一份 v4 latent 缓存。使用 v9 或 v10 自编码器检查点运行 `prepare-3dws-world-model` 可从原始点云归档生成该缓存。推理按检查点内的架构构建模型，推理和阶段迁移接受 v12 或 v13，精确续训要求 v13。
 
 [离线编码与四阶段训练命令](3dws-predictor.zh-CN.md#缓存与四阶段训练)
 
@@ -34,8 +34,12 @@
 
 损失及复制末帧基线使用 FP32 半均方误差，按有效目标等权汇总。教师强制基线每步复制最新真实观测，自回归基线在整条流中复制初始历史的最后一帧。常规验证遵循训练流长度。第 3、4 阶段完成时另在最多八个留出回合的连续段执行开环验证，`long_validation` 给出第 100、200、300 步的误差与有效样本数。缺少该长度的连续段时，样本数为零，误差为 `null`。
 
-`world3d_world_model` 控制训练默认值。阶段迁移只加载前一阶段模型权重并新建 AdamW。同阶段用相同的流长度、反传配置和 `--resume latest` 恢复优化器、随机状态、数据划分、更新游标、活跃流和显存选批结果。`--max-steps` 只限制当前运行的停止点，计划训练日程按配置的 epoch 数计算。CUDA 默认用 BF16 autocast，参数、优化器和损失为 FP32。默认第 4 阶段最后 4 个 epoch 切到完整 FP32 运算，关闭 TF32。CUDA 切换时用继承状态及当前反传跨度探测微批量，显存预算包含活跃流状态。CPU 路径使用 FP32。
+`world3d_world_model` 控制训练默认值。`stage_learning_rate_scales` 将基础学习率缩放为各阶段峰值，每阶段按计划优化器步数独立预热并余弦衰减。`--max-steps` 只限制当前运行的停止点。阶段迁移加载上一阶段检查点的 `model` 并新建优化器、EMA 和调度器。同阶段用 `--resume latest` 恢复在线权重、AdamW、调度器、随机状态、数据划分、游标、各 rank 的活跃流和显存选批结果，要求相同的 world size 与训练日程。
+
+CUDA 默认用 BF16 autocast，参数、优化器和损失为 FP32。默认第 4 阶段最后 4 个 epoch 切到完整 FP32 运算，关闭 TF32。CUDA 切换时使用继承状态和当前反传跨度探测微批量，DDP 采用各 rank 都能运行的批量。CPU 路径使用 FP32。DDP 按流分片和全局有效预测目标数汇总梯度。
+
+完整 epoch 和阶段末长程验证使用 FP32 评估 EMA，`ema_decay: 0` 时评估在线权重。`last.pt` 滚动保存，`best.pt` 记录完整 epoch 最低的 `validation.loss`，验证集为空时跳过。两者的 `model` 均对应实际参与验证的权重。
 
 `last.pt` 在优化器步边界原子更新，`metrics.jsonl` 保存完整 epoch 和当前部分 epoch 的指标。`src.training.world3d.world_model.load_model` 提供推理加载，返回模型的 `encoder_sha256` 对应其训练用 Encoder。逐帧对齐、动作布局及缓存身份见 [动作对齐与 latent 缓存契约](../architecture/world3d-latents.md)。
 
-[当前预测器 CPU 验收](../validation/3dws-predictor.md#v12-384-维预测器)
+[当前预测器 CPU 验收](../validation/3dws-predictor.md#v13-调度ema-与分布式续训)

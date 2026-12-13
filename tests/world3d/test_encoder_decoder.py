@@ -20,7 +20,7 @@ from torch.nn import functional as F
 
 from config import load_config
 from data import ArrayArchiveWriter
-from data.world3d import split_episodes
+from data.world3d import CloudFrames, split_episodes
 from src.model.world3d.encoder_decoder import PointCloudAutoencoder
 from src.model.world3d.encoder_decoder import losses, sparse
 from src.model.world3d.encoder_decoder.losses import (PointTargets, augmented_view, consistency_loss, coordinate_loss,
@@ -29,7 +29,9 @@ from src.model.world3d.encoder_decoder.model import normalize_xyz, pixel_shuffle
 from src.model.world3d.encoder_decoder.sparse import (PointBlock, SparseBlock, SparseDownsample, flat_index,
                                                      point_neighborhood, voxel_coordinates)
 from src.training.world3d.encoder_decoder import load_model, train
-from src.training.world3d.encoder_decoder.engine import _step
+from src.training.distributed import DistributedRun
+from src.training.world3d.encoder_decoder.cloud_batches import cloud_loader
+from src.training.world3d.encoder_decoder.engine import _evaluate, _step
 
 
 UNIT_BOUNDS = torch.tensor([[-1., -1., -1.], [1., 1., 1.]])
@@ -661,7 +663,9 @@ def test_viewwise_backward_matches_joint_gradients_and_releases_decoder(monkeypa
 
     monkeypatch.setattr(losses, "_coordinate_matches", record)
     torch.manual_seed(23)
-    report = _step(model, targets, cfg, optimizer)
+    report = _step(model, targets, cfg, sample_weight=1.0)
+    torch.nn.utils.clip_grad_norm_(model.parameters(), cfg["clip_grad"])
+    optimizer.step()
     assert len(decoded) == 2 and len(encoder_backward) == 1
     assert selections == [2, 2]
     assert saved and all(item() is None for item in saved)
@@ -670,6 +674,49 @@ def test_viewwise_backward_matches_joint_gradients_and_releases_decoder(monkeypa
     for observed, expected in zip(model.parameters(), reference.parameters(), strict=True):
         torch.testing.assert_close(observed.grad, expected.grad, atol=1e-7, rtol=1e-4)
         torch.testing.assert_close(observed, expected, atol=3e-6, rtol=1e-4)
+
+
+@pytest.mark.parametrize("empty", [False, True])
+def test_bf16_geometry_and_supervision_stay_fp32(empty, monkeypatch):
+    from src.training.world3d.encoder_decoder import engine
+
+    cfg = settings()
+    model = PointCloudAutoencoder(cfg)
+    xyz = torch.tensor([[.2, .1, .05], [-.2, -.1, -.05]])
+    if empty:
+        xyz = xyz[:0]
+    targets = [PointTargets(xyz, torch.zeros(len(xyz), 3, dtype=torch.uint8), model.sizes, UNIT_BOUNDS)]
+    observed = []
+
+    def supervise(outputs, targets, config, profile=None):
+        gaussians = outputs.gaussians
+        assert all(t.dtype == torch.float32 for t in (targets[0].normalized_xyz, gaussians.center,
+                                                      gaussians.rotation, *outputs.occupancy))
+        torch.testing.assert_close(gaussians.rotation.norm(dim=-1), torch.ones_like(gaussians.opacity))
+        terms, metrics = reconstruction_terms(outputs, targets, config, profile=profile)
+        assert all(value.dtype == torch.float32 and value.isfinite() for value in terms.values())
+        observed.append(True)
+        return terms, metrics
+
+    monkeypatch.setattr(engine, "reconstruction_terms", supervise)
+    report = _step(model, targets, cfg, sample_weight=1.0, precision="bf16")
+    assert len(observed) == 2 and report["total"] >= 0
+    assert all(p.grad is None or p.grad.isfinite().all() for p in model.parameters())
+    assert model.decoder_input.weight.grad is not None
+
+
+def test_uneven_accumulation_matches_full_batch_gradients():
+    cfg = {**settings(), "mask_fraction": 0.0, "noise_std": 0.0}
+    model = PointCloudAutoencoder(cfg)
+    reference = deepcopy(model)
+    points = torch.tensor([[.2, .1, .05]])
+    colors = torch.full((1, 3), 127, dtype=torch.uint8)
+    targets = [PointTargets(points + .1 * index, colors, model.sizes, UNIT_BOUNDS) for index in range(3)]
+    _step(model, targets[:2], cfg, sample_weight=2 / 3)
+    _step(model, targets[2:], cfg, sample_weight=1 / 3)
+    _step(reference, targets, cfg, sample_weight=1.0)
+    for parameter, expected in zip(model.parameters(), reference.parameters(), strict=True):
+        torch.testing.assert_close(parameter.grad, expected.grad, rtol=1e-3, atol=2e-6)
 
 
 def test_epoch_rotation_mid_epoch_resume_and_reload(tmp_path):
@@ -694,11 +741,18 @@ def test_epoch_rotation_mid_epoch_resume_and_reload(tmp_path):
     assert len({tuple(entry["identity"]) for batch in distinct.values() if len(batch) == 2 for entry in batch}) == 1
     duplicate.unlink()
     cfg = {**settings(), "data": str(data), "device": "cpu", "epochs": 6, "max_steps": 1,
-           "output": str(tmp_path / "resumed"), "latent_channels": 16}
+           "output": str(tmp_path / "resumed"), "latent_channels": 16, "warmup_fraction": .25}
     first = train(cfg)
     assert first["step"] == 1 and first["epoch"] == 0
     assert Path(first["checkpoint"]).name == "last.pt"
+    assert first["best_checkpoint"] is None
     assert load_model(first["checkpoint"], "cpu").decoder_input.in_channels == 16
+    state = torch.load(first["checkpoint"], weights_only=True)
+    device = torch.device("cpu")
+    with CloudFrames(state["manifest"]["validation"]) as validation:
+        report = _evaluate(load_model(first["checkpoint"], device), cloud_loader(validation, cfg, device), cfg,
+                           DistributedRun(device))
+        assert report == state["progress"]["partial_validation"] == first["validation"]
     with pytest.raises(ValueError, match="latent_channels: 16"):
         train({**cfg, "latent_channels": 32}, resume="latest")
     widened = train({**cfg, "latent_channels": 32, "output": str(tmp_path / "widened")})
@@ -707,16 +761,28 @@ def test_epoch_rotation_mid_epoch_resume_and_reload(tmp_path):
     uninterrupted = train({**cfg, "max_steps": 0, "output": str(tmp_path / "baseline")})
     left = torch.load(continued["checkpoint"], weights_only=True)
     right = torch.load(uninterrupted["checkpoint"], weights_only=True)
-    assert left["version"] == right["version"] == 9
+    assert left["version"] == right["version"] == 10
     assert left["training_objective_version"] == right["training_objective_version"] == 5
     assert left["settings"]["latent_channels"] == 16
     assert continued["step"] == uninterrupted["step"] == 12
     assert all(torch.equal(tensor, right["model"][name]) for name, tensor in left["model"].items())
+    assert all(torch.equal(tensor, right["online_model"][name]) for name, tensor in left["online_model"].items())
+    assert left["scheduler"] == right["scheduler"]
+    assert left["scheduler"]["last_epoch"] == continued["step"]
+    assert any(not torch.equal(tensor, left["online_model"][name]) for name, tensor in left["model"].items())
     resume_dir = Path(cfg["output"])
-    assert sorted(p.name for p in resume_dir.glob("*.pt")) == [f"epoch_{i:06d}.pt" for i in range(2, 7)]
+    assert sorted(p.name for p in resume_dir.glob("*.pt")) == ["best.pt", *(f"epoch_{i:06d}.pt" for i in range(2, 7))]
     logs = [json.loads(line) for line in (resume_dir / "metrics.jsonl").read_text().splitlines()]
     assert [row["epoch"] for row in logs] == list(range(1, 7))
     assert all(row["validation"]["color"] >= 0 for row in logs)
+    best = torch.load(continued["best_checkpoint"], weights_only=True)
+    assert best["progress"]["history"][-1]["validation"]["total"] == min(row["validation"]["total"] for row in logs)
+    with CloudFrames(best["manifest"]["validation"]) as validation:
+        for checkpoint in (continued["best_checkpoint"], continued["checkpoint"]):
+            state = torch.load(checkpoint, weights_only=True)
+            report = _evaluate(load_model(checkpoint, device), cloud_loader(validation, cfg, device), cfg,
+                               DistributedRun(device))
+            assert report == state["progress"]["history"][-1]["validation"]
     model = load_model(continued["checkpoint"], "cpu")
     assert (model.decode(torch.zeros(1, 16, 1, 1, 1), torch.tensor([bounds])).gaussians.opacity.shape
             == (1, 8, 8, 8, 2))
@@ -740,11 +806,11 @@ def test_epoch_rotation_mid_epoch_resume_and_reload(tmp_path):
     assert after["sampling"] == {"shuffle_mode": "global"}
     resumed_state, baseline_state = (torch.load(result["checkpoint"], weights_only=True)
                                      for result in (after, comparison))
-    assert torch.equal(resumed_state["cpu_rng"], baseline_state["cpu_rng"])
+    assert torch.equal(resumed_state["ranks"][0]["cpu_rng"], baseline_state["ranks"][0]["cpu_rng"])
     assert all(torch.equal(value, baseline_state["model"][key]) for key, value in resumed_state["model"].items())
     legacy = tmp_path / "legacy.pt"
     torch.save({"kind": "world3d_encoder_decoder", "version": 8}, legacy)
-    with pytest.raises(ValueError, match="版本 8.*当前版本为 v9"):
+    with pytest.raises(ValueError, match="版本 8.*当前版本为 v10"):
         train(cfg, resume=legacy)
-    with pytest.raises(ValueError, match="版本 8.*当前版本为 v9"):
+    with pytest.raises(ValueError, match="版本 8.*当前版本为 v10"):
         load_model(legacy, "cpu")

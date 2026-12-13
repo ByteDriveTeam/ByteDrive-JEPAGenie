@@ -3,13 +3,17 @@
 import math
 import re
 
+from .training import validate_training
+
 
 def validate_encoder_decoder(settings):
     prefix = "world3d_encoder_decoder"
+    validate_training(settings, prefix)
     grid = settings["grid_size"]
     if not isinstance(grid, list) or len(grid) != 3 or any(type(n) is not int or n < 8 or n % 8 for n in grid):
         raise ValueError(f"{prefix}.grid_size: 三个轴须为 8 的正整数倍")
-    for key in ("latent_channels", "position_bands", "gaussians_per_voxel", "epochs", "batch_size", "checkpoint_every",
+    for key in ("latent_channels", "position_bands", "gaussians_per_voxel", "epochs", "batch_size",
+                "accumulation_steps", "checkpoint_every",
                 "color_top_k", "color_chunk", "seed", "max_steps", "num_workers", "prefetch_batches",
                 "open_files_per_worker", "shuffle_block_frames", "shuffle_buffer_blocks"):
         minimum = 0 if key in ("seed", "max_steps", "num_workers") else 2 if key == "gaussians_per_voxel" else 1

@@ -1,7 +1,7 @@
 """窗口训练、精度退火与显存选批、预测头冻结、DDP、确定性续训及采样。
 
 模块: src/training/meanflow/engine.py
-依赖: torch, numpy, config, data, src.model, src.training.precision, 标准库
+依赖: torch, numpy, config, data, src.model, src.training, 标准库
 读取配置: model, training
 对外接口: train, validate_checkpoint, sample_episode, load_model
 说明: 只加载本项目可信的训练检查点；不启动MuJoCo仿真或渲染。
@@ -11,28 +11,28 @@ from contextlib import nullcontext
 from copy import deepcopy
 import json
 import math
-import os
 from pathlib import Path
 import random
 import time
 import numpy as np
 import torch
 from torch import distributed as dist
-from torch.nn.parallel import DistributedDataParallel
 from torch.utils.data import DataLoader, DistributedSampler
 
 from config import project_path
 from data import ArrayArchiveReader, EpisodeDataset, collate_episodes, load_statistics
 from data.meanflow.learning import window_frames
 from src.model import WorldModel, MODEL_VERSION
+from src.training.distributed import distributed_run
 from src.training.precision import fp32_math as _fp32_math, select_batch as _select_batch
+from src.training.schedule import warmup_cosine
 
 
 def _device(name):
     if name == "auto":
         name = "cuda" if torch.cuda.is_available() else "cpu"
     result = torch.device(name)
-    if result.type == "cuda":
+    if result.type == "cuda" and result.index is not None:
         torch.cuda.set_device(result)
     return result
 
@@ -219,23 +219,12 @@ def _evaluate(model, dataset, cfg, device, rank=0, world=1):
 
 def train(cfg, resume=None):
     """torchrun环境下自动DDP；检查点仅在优化器步边界保存。"""
-    rank, world = int(os.environ.get("RANK", 0)), int(os.environ.get("WORLD_SIZE", 1))
-    owns_group = world > 1 and not dist.is_initialized()
-    requested = cfg["training"]["device"]
-    if world > 1 and (requested == "auto" or requested.startswith("cuda")) and torch.cuda.is_available():
-        requested = "cuda:" + os.environ.get("LOCAL_RANK", "0")
-    device = _device(requested)
-    if owns_group:
-        dist.init_process_group("nccl" if device.type == "cuda" else "gloo")
-    try:
-        with _fp32_math(device):
-            return _train(cfg, resume, device, rank, world)
-    finally:
-        if owns_group:
-            dist.destroy_process_group()
+    with distributed_run(cfg["training"]["device"], _device) as run, _fp32_math(run.device):
+        return _train(cfg, resume, run)
 
 
-def _train(cfg, resume, device, rank, world):
+def _train(cfg, resume, run):
+    device, rank, world = run.device, run.rank, run.size
     c = cfg["training"]
     output = project_path(c["output"])
     output.mkdir(parents=True, exist_ok=True)
@@ -254,15 +243,7 @@ def _train(cfg, resume, device, rank, world):
     samples = math.ceil(len(training) / world)
     effective = c["batch_size"] * c["accumulation_steps"]
     total = math.ceil(samples / effective) * c["epochs"]
-    warmup = int(total * c["warmup_fraction"])
-
-    def schedule(step):
-        if warmup and step < warmup:
-            return (step + 1) / warmup
-        progress = min(1.0, max(0.0, (step - warmup) / max(1, total - warmup)))
-        return .5 * (1 + math.cos(math.pi * progress))
-
-    scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, schedule)
+    scheduler = warmup_cosine(optimizer, total, c["warmup_fraction"])
     step, first_epoch, first_batch, clipped_steps = 0, 0, 0, 0
     phase_plans, active_phase = {}, None
     if resume:
@@ -308,8 +289,7 @@ def _train(cfg, resume, device, rank, world):
                 phase_plans[phase["phase"]] = _batch_plan(
                     phase, model, optimizer, training, cfg, device, world, samples)
             active_phase = phase["phase"]
-            wrapped = DistributedDataParallel(model, device_ids=[device.index] if device.type == "cuda" else None) \
-                if world > 1 else model
+            wrapped = run.wrap(model)
             if rank == 0:
                 print(json.dumps({"training_phase": phase_plans[active_phase], "epoch": epoch,
                                   "effective_batch_size": effective * world}), flush=True)

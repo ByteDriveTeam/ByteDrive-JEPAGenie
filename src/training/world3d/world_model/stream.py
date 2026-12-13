@@ -66,12 +66,13 @@ class StreamSchedule:
 
 
 def stream_group(model, dataset, group, active, microbatch, device, precision, tbptt_steps, *,
-                 teacher_forcing, training=False, augment=None, group_by_age=False):
+                 teacher_forcing, training=False, augment=None, group_by_age=False, group_targets=None, forward=None):
     """运行一轮流，按步长和状态是否就绪组合微批。"""
     buckets = defaultdict(list)
     for lane, chunk in group.items():
         buckets[chunk.steps, chunk.age if group_by_age else bool(chunk.age)].append(lane)
-    group_targets = sum(chunk.steps for chunk in group.values()) if training else None
+    if training and group_targets is None:
+        group_targets = sum(chunk.steps for chunk in group.values())
     next_active, reports = {}, []
     for lanes in buckets.values():
         for offset in range(0, len(lanes), microbatch):
@@ -96,7 +97,7 @@ def stream_group(model, dataset, group, active, microbatch, device, precision, t
                 baseline = torch.stack([state[2] for state in states]) if warm else history[:, -1]
             totals, memory, history = rollout(model, history, targets, actions, precision, group_targets,
                                               teacher_forcing=teacher_forcing, augment=augment,
-                                              tbptt_steps=tbptt_steps, memory=memory, baseline=baseline)
+                                              tbptt_steps=tbptt_steps, memory=memory, baseline=baseline, forward=forward)
             reports.append((chunks, totals))
             for index, (lane, chunk) in enumerate(zip(batch, chunks, strict=True)):
                 if chunk.continues:

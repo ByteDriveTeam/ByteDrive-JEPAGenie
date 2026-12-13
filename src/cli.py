@@ -8,6 +8,7 @@
 
 import argparse
 import json
+import os
 import sys
 from config import load_config,project_path
 from config.checks.world3d_world_model import STAGE_COUNT
@@ -109,7 +110,9 @@ def main(argv=None):
         overrides = {name: getattr(args, name) for name in ('data', 'output', 'device', 'max_steps')
                      if getattr(args, name) is not None}
         settings = load_config(args.config, {key: overrides})[key]
-        print(json.dumps(train(settings, args.resume), ensure_ascii=False, indent=2))
+        result = train(settings, args.resume)
+        if os.environ.get("RANK", "0") == "0":
+            print(json.dumps(result, ensure_ascii=False, indent=2))
         return
     if args.command in ('prepare-3dws-world-model', 'train-3dws-world-model'):
         from src.training.world3d.world_model import prepare, train
@@ -119,7 +122,8 @@ def main(argv=None):
         settings = load_config(args.config, {key: overrides})[key]
         result = (prepare(settings) if args.command == 'prepare-3dws-world-model'
                   else train(settings, args.stage, args.resume, args.init_from))
-        print(json.dumps(result, ensure_ascii=False, indent=2))
+        if args.command == 'prepare-3dws-world-model' or os.environ.get("RANK", "0") == "0":
+            print(json.dumps(result, ensure_ascii=False, indent=2))
         return
     if args.command in ('stats', 'train', 'validate', 'sample'):
         if args.command in ('stats', 'train'):

@@ -1,0 +1,184 @@
+"""真实双进程 CPU 验证 3DWS 分片、EMA 验证和精确续训。
+
+模块: tests/world3d/test_training_ddp.py
+依赖: pytest, numpy, torch.distributed, config, data, src.training
+读取配置: world3d_encoder_decoder, world3d_world_model（合成小模型）
+对外接口: —
+"""
+
+from datetime import timedelta
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+torch = pytest.importorskip("torch")
+pytest.importorskip("scipy")
+from torch import distributed as dist, multiprocessing as mp
+
+from config import load_config
+from data import ArrayArchiveWriter
+from data.world3d.latent_windows import LatentWindows, load_manifest
+from data.world3d.point_clouds import split_episode_groups
+from src.model.world3d.encoder_decoder import PointCloudAutoencoder
+from src.training import checkpoints
+from src.training.schedule import warmup_cosine
+from src.training.world3d.encoder_decoder import train as train_encoder
+from src.training.world3d.world_model import load_model, prepare, train as train_predictor
+from src.training.world3d.world_model.engine import _evaluate
+from test_world_model import _archive
+
+
+def _checkpoint(path):
+    return torch.load(path, map_location="cpu", weights_only=True)
+
+
+def _worker(rank, encoder, predictor, store):
+    torch.set_num_threads(1)
+    dist.init_process_group("gloo", init_method=store, rank=rank, world_size=2,
+                            timeout=timedelta(seconds=60))
+    try:
+        train_encoder({**encoder, "max_steps": 1})
+        train_encoder(encoder, resume="latest")
+        train_encoder({**encoder, "output": encoder["output"] + "-baseline"})
+        train_predictor({**predictor, "max_steps": 1}, 3, init_from=predictor["previous"])
+        train_predictor(predictor, 3, resume="latest")
+        train_predictor({**predictor, "output": predictor["output"] + "-baseline"}, 3,
+                        init_from=predictor["previous"])
+    finally:
+        dist.destroy_process_group()
+
+
+def _encoder_archive(root, archive):
+    root.mkdir()
+    validation = np.random.default_rng(0).permutation(2)[0]
+    for seed in range(2):
+        description = {"task": {"workspace": [[0, 0, 0], [1, 1, 1]]}}
+        attributes = {"pipeline": "world3d", "task": "cloth", "seed": seed, "bundle_id": f"{seed:064x}"}
+        with ArrayArchiveWriter(root / f"{seed}.h5", archive, description, attributes) as writer:
+            for frame in range(1 if seed == validation else 5):
+                points = np.array([[.1, .1, .1], [.13, .14, .15], [.52, .52, .52]], np.float32)
+                colors = np.full_like(points, 20 + frame * 40, dtype=np.uint8)
+                writer.write(frame, {"point_cloud/xyz": points + frame / 100, "point_cloud/color": colors}, {}, {})
+
+
+def _assert_resumed(state, baseline):
+    assert state["world_size"] == baseline["world_size"] == 2
+    for name in ("online_model", "model", "optimizer", "scheduler", "ranks"):
+        torch.testing.assert_close(state[name], baseline[name], rtol=0, atol=0)
+    assert state["scheduler"]["last_epoch"] == state["progress"]["step"]
+
+
+@pytest.mark.skipif(not dist.is_available() or not dist.is_gloo_available(), reason="需要 Gloo")
+def test_distributed_ema_and_exact_resume(tmp_path):
+    config = load_config()
+    archive = config["storage"]["numeric_export"]
+    source = tmp_path / "clouds"
+    _encoder_archive(source, archive)
+    encoder = {**config["world3d_encoder_decoder"], "grid_size": [8, 8, 8], "latent_channels": 8,
+               "gaussians_per_voxel": 2, "output": str(tmp_path / "encoder"), "num_workers": 0,
+               "batch_size": 1, "accumulation_steps": 2, "epochs": 2, "device": "cpu",
+               "data": str(source), "ema_decay": .9}
+    model_checkpoint = tmp_path / "encoder-v9.pt"
+    torch.save({"kind": "world3d_encoder_decoder", "version": 9, "settings": encoder,
+                "model": PointCloudAutoencoder(encoder).state_dict()}, model_checkpoint)
+    episodes = tmp_path / "episodes"
+    episodes.mkdir()
+    for seed in range(3):
+        _archive(episodes / f"{seed}.h5", archive, seed)
+    predictor = {**config["world3d_world_model"], "dim": 16, "heads": 2, "layers": 2, "film_hidden": 8,
+                 "no_rope_heads": 1, "data": str(episodes), "device": "cpu", "latent_residency": "mmap",
+                 "encoder_checkpoint": str(model_checkpoint), "cache": str(tmp_path / "cache"),
+                 "epochs": 2, "batch_size": 1, "accumulation_steps": 1, "tbptt_steps": 2, "ema_decay": .9,
+                 "output": str(tmp_path / "predictor")}
+    previous_threads = torch.get_num_threads()
+    torch.set_num_threads(1)
+    try:
+        predictor["manifest"] = prepare(predictor)["manifest"]
+        previous = train_predictor({**predictor, "output": str(tmp_path / "previous"), "max_steps": 1}, 1)
+        legacy = _checkpoint(previous["checkpoint"])
+        legacy.update(version=12, stage=2)
+        predictor["previous"] = str(tmp_path / "predictor-v12.pt")
+        torch.save(legacy, predictor["previous"])
+        mp.spawn(_worker, args=(encoder, predictor, (tmp_path / "rendezvous").as_uri()), nprocs=2, join=True)
+
+        latest = "epoch_000002.pt"
+        state = _checkpoint(Path(encoder["output"]) / latest)
+        _assert_resumed(state, _checkpoint(Path(encoder["output"] + "-baseline") / latest))
+        assert state["progress"]["step"] == 4
+        assert min(row["validation"]["total"] for row in state["progress"]["history"]) == (
+            _checkpoint(Path(encoder["output"]) / "best.pt")["progress"]["best_score"])
+        excluded = {**encoder, "validation_fraction": 0, "ema_decay": 0, "epochs": 1,
+                    "output": str(tmp_path / "encoder-no-validation")}
+        empty = train_encoder(excluded)
+        assert empty["validation"] is None and empty["best_checkpoint"] is None
+        assert not (Path(excluded["output"]) / "best.pt").exists()
+        state = _checkpoint(empty["checkpoint"])
+        torch.testing.assert_close(state["model"], state["online_model"], rtol=0, atol=0)
+
+        root = Path(predictor["output"])
+        state = _checkpoint(root / "last.pt")
+        _assert_resumed(state, _checkpoint(Path(predictor["output"] + "-baseline") / "last.pt"))
+        assert state["progress"]["step"] == 6
+        assert all(row["validation"]["per_step_counts"] == [3] * 4 + [2] * 4
+                   for row in state["progress"]["history"])
+        path, manifest = load_manifest(predictor["manifest"])
+        splits = split_episode_groups(manifest["episodes"], predictor["validation_fraction"], predictor["seed"])
+        device = torch.device("cpu")
+        with LatentWindows(path.parent, splits["validation"], 3, (8, 1, 1, 1), settings=predictor) as validation:
+            for name in ("best.pt", "last.pt"):
+                checkpoint = root / name
+                row = _checkpoint(checkpoint)["progress"]["history"][-1]
+                report = _evaluate(load_model(checkpoint, device), validation, 1, device, "fp32", 3, predictor)
+                assert report["per_step_counts"] == row["validation"]["per_step_counts"]
+                assert report["loss"] == pytest.approx(row["validation"]["loss"], rel=1e-7)
+    finally:
+        torch.set_num_threads(previous_threads)
+
+
+def test_shared_warmup_cosine_tracks_optimizer_steps():
+    parameter = torch.nn.Parameter(torch.zeros(()))
+    optimizer = torch.optim.SGD([parameter], lr=1.0)
+    schedule = warmup_cosine(optimizer, 8, .25)
+    rates = []
+    for _ in range(8):
+        rates.append(optimizer.param_groups[0]["lr"])
+        optimizer.step()
+        schedule.step()
+    assert rates[:3] == [0.5, 1.0, 1.0]
+    assert rates[2:] == sorted(rates[2:], reverse=True)
+    assert rates[-1] > 0 and optimizer.param_groups[0]["lr"] == 0
+
+
+def test_best_recovered_after_publication_interruption(tmp_path, monkeypatch):
+    latest = tmp_path / "last.pt"
+    best = tmp_path / "best.pt"
+    progress = {"step": 1, "cursor": 0}
+    checkpoints.update_best(progress, 1.0)
+    checkpoints.save_checkpoint(latest, {"progress": progress})
+    progress["step"] = 2
+    checkpoints.update_best(progress, 1.0)
+    assert progress["best_step"] == 1
+    checkpoints.update_best(progress, .9)
+    with monkeypatch.context() as broken:
+        def fail(*_args):
+            raise OSError("best publication interrupted")
+
+        broken.setattr(checkpoints, "copyfile", fail)
+        with pytest.raises(OSError, match="interrupted"):
+            checkpoints.save_checkpoint(latest, {"progress": progress})
+    assert _checkpoint(best)["progress"]["best_step"] == 1
+    checkpoints.recover_best(latest, _checkpoint(latest)["progress"])
+    assert best.read_bytes() == latest.read_bytes()
+
+
+@pytest.mark.parametrize(("section", "key", "value"), [
+    ("world3d_encoder_decoder", "accumulation_steps", 0),
+    ("world3d_encoder_decoder", "precision", "fp16"),
+    ("world3d_encoder_decoder", "ema_decay", 1.0),
+    ("world3d_world_model", "warmup_fraction", -.2),
+    ("world3d_world_model", "stage_learning_rate_scales", [1, 1, 0, .25]),
+])
+def test_training_settings_validation(section, key, value):
+    with pytest.raises(ValueError, match=key):
+        load_config(overrides={section: {key: value}})

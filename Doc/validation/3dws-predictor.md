@@ -78,3 +78,11 @@ Windows CPU 合成读取基准使用 96 个回合、每回合 40 帧 `[64,6,6,3]
 基准测量读取与组批，mmap 使用已由打包读取和写入载入系统页缓存的文件。合成回归覆盖跨进程构建、磁盘不足、构建中断、逐值读取、CUDA 分配失败的模拟回退，以及 mmap 到 RAM 的精确续训。目标 GPU 驻留和训练吞吐待验证。
 
 CUDA 显存、吞吐和真实数据长程预测质量待验证。
+
+### v13 调度、EMA 与分布式续训
+
+111 项 3DWS 与配置 CPU 回归通过，覆盖合成归档的四阶段训练、Stage 3/4 峰值学习率，以及 v4 缓存和 v12 阶段迁移。双进程 CPU/Gloo 验证 Stage 3 分流、TBPTT、空验证分片和活跃流恢复。中断续训与连续运行的在线权重、EMA、AdamW、调度器和各 rank 状态逐值一致。重新加载 `last.pt` 和 `best.pt` 后可复算各自保存的 FP32 验证损失与目标计数。
+
+MeanFlow 改用共享调度和进程组管理后通过 78 项 CPU 回归。文件索引与 `git diff --check` 通过。目标 CUDA/NCCL、显存、吞吐及真实数据收敛待验证。
+
+本机 Windows 构建缺少 libuv。两条训练 CLI 均以两个 CPU rank 通过一轮合成训练，从 rank 0 输出一份 JSON 并发布最优点。此次 `torchrun` 使用 c10d 文件集合点（`--rdzv-conf=store_type=file`），进程环境设 `TORCH_DISABLE_SHARE_RDZV_TCP_STORE=1` 和 `USE_LIBUV=0`。

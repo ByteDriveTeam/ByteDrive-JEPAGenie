@@ -1,17 +1,16 @@
 """准备冻结 Encoder 缓存并流式训练、验证和恢复 3DWS 预测器。
 
 模块: src/training/world3d/world_model/engine.py
-依赖: numpy, torch, config, data.world3d, src.model.world3d, src.training.world3d.encoder_decoder, .latent_residency
+依赖: numpy, torch, config, data.world3d, src.model.world3d, src.training, .latent_residency
 读取配置: world3d_world_model
 对外接口: prepare, train, load_model
 """
 
-from contextlib import contextmanager, ExitStack
+from contextlib import ExitStack
 from functools import partial
 import hashlib
 from itertools import islice
 import json
-import os
 
 import numpy as np
 import torch
@@ -22,6 +21,11 @@ from data.world3d.latent_pack import PackedLatents, ensure_pack
 from data.world3d.latent_windows import LatentWindows, cache_episode, load_manifest, publish_manifest
 from data.world3d.point_clouds import cloud_episodes, split_episode_groups
 from src.model.world3d.world_model import WorldModel
+from src.training.checkpoints import (EMA, output_lock as _lock_output, recover_best, restore_rng, rng_state,
+                                      save_checkpoint, seed_torch, update_best)
+from src.training.checks import require_cuda_bf16
+from src.training.distributed import DistributedRun, LocalBackward, distributed_run, synchronize_gradients
+from src.training.schedule import warmup_cosine
 from src.training.world3d.encoder_decoder import load_model as load_encoder, select_device
 
 from .latent_residency import place_latents
@@ -29,7 +33,8 @@ from .rollout import calibrate_batch, epoch_precision, noisy_history
 from .stream import StreamSchedule, stream_group
 
 
-VERSION = 12
+VERSION = 13
+INFERENCE_VERSIONS = (12, VERSION)
 KIND = "world3d_world_model"
 MODEL_SETTINGS = ("layers", "rope_base", "dim", "heads", "ffn_mult", "film_hidden", "no_rope_heads")
 LONG_VALIDATION_STEPS = (100, 200, 300)
@@ -91,7 +96,7 @@ def _load(path):
     state = torch.load(path, map_location="cpu", weights_only=True)
     if state.get("kind") != KIND:
         raise ValueError(f"不支持的 3DWS 预测器检查点: {path}")
-    if state.get("version") != VERSION:
+    if state.get("version") not in INFERENCE_VERSIONS:
         raise ValueError(f"3DWS 预测器检查点版本 {state.get('version')} 不兼容，"
                          f"当前版本为 v{VERSION}，请使用匹配的 latent 缓存从第 1 阶段训练: {path}")
     return state
@@ -128,24 +133,39 @@ def _accumulate(reports, totals, counts):
         counts[:steps] += len(chunks)
 
 
-def _evaluate(model, validation, batch_size, device, precision, stage, settings):
+def _local_group(group, run):
+    return {lane: chunk for lane, chunk in group.items() if lane % run.size == run.rank}
+
+
+def _global_totals(totals, counts, run):
+    packed = torch.cat((totals, torch.as_tensor(counts, device=run.device).unsqueeze(0)))
+    *values, counts = run.sum(packed).cpu().tolist()
+    return values, [int(count) for count in counts]
+
+
+def _evaluate(model, validation, batch_size, device, precision, stage, settings, run=None):
     if not validation.runs:
         return None
     model.eval()
-    schedule = StreamSchedule(validation.runs, validation.horizon, batch_size, settings["stream_chunks"])
-    totals = torch.zeros(2, validation.horizon, device=device)
+    run = run or DistributedRun(device)
+    schedule = StreamSchedule(validation.runs, validation.horizon, settings["batch_size"] * run.size,
+                              settings["stream_chunks"])
+    totals = torch.zeros(2, validation.horizon, device=device, dtype=torch.float64)
     counts = np.zeros(validation.horizon, dtype=np.int64)
     active = {}
-    for group in schedule.groups(settings["seed"]):
-        reports, active = stream_group(model, validation, group, active, batch_size, device, precision,
-                                       settings["tbptt_steps"], teacher_forcing=stage <= TEACHER_FORCING_STAGES)
-        _accumulate(reports, totals, counts)
-    if not torch.isfinite(totals).all():
+    with run.check_local():
+        for group in schedule.groups(settings["seed"]):
+            reports, active = stream_group(model, validation, _local_group(group, run), active, batch_size,
+                                           device, precision, settings["tbptt_steps"],
+                                           teacher_forcing=stage <= TEACHER_FORCING_STAGES)
+            _accumulate(reports, totals, counts)
+    values, counts = _global_totals(totals, counts, run)
+    if not np.isfinite(values).all():
         raise FloatingPointError("3DWS 验证损失出现非有限值")
-    return _report(totals.cpu().tolist(), counts.tolist())
+    return _report(values, counts)
 
 
-def _evaluate_long(model, validation, batch_size, device, precision, settings):
+def _evaluate_long(model, validation, batch_size, device, precision, settings, run=None):
     model.eval()
     # 每个留出回合最多取一个连续段，优先选能覆盖更多报告步数的回合。
     runs = {}
@@ -153,22 +173,25 @@ def _evaluate_long(model, validation, batch_size, device, precision, settings):
         if length < LONG_VALIDATION_STEPS[0] or len(runs) == LONG_VALIDATION_EPISODES:
             break
         runs.setdefault(episode, (episode, start, min(length, LONG_VALIDATION_STEPS[-1])))
-    schedule = StreamSchedule(runs.values(), validation.horizon, batch_size)
-    totals = torch.zeros(2, len(LONG_VALIDATION_STEPS), device=device)
+    run = run or DistributedRun(device)
+    schedule = StreamSchedule(runs.values(), validation.horizon, batch_size * run.size)
+    totals = torch.zeros(2, len(LONG_VALIDATION_STEPS), device=device, dtype=torch.float64)
     counts = [0] * len(LONG_VALIDATION_STEPS)
     active = {}
-    for group in schedule.groups(settings["seed"]):
-        reports, active = stream_group(model, validation, group, active, batch_size, device, precision,
-                                       settings["tbptt_steps"], teacher_forcing=False, group_by_age=True)
-        for chunks, losses in reports:
-            age = chunks[0].age
-            for index, step in enumerate(LONG_VALIDATION_STEPS):
-                if age < step <= age + losses.shape[1]:
-                    totals[:, index] += losses[:, step - age - 1]
-                    counts[index] += len(chunks)
-    if not torch.isfinite(totals).all():
+    with run.check_local():
+        for group in schedule.groups(settings["seed"]):
+            reports, active = stream_group(model, validation, _local_group(group, run), active, batch_size,
+                                           device, precision, settings["tbptt_steps"],
+                                           teacher_forcing=False, group_by_age=True)
+            for chunks, losses in reports:
+                age = chunks[0].age
+                for index, step in enumerate(LONG_VALIDATION_STEPS):
+                    if age < step <= age + losses.shape[1]:
+                        totals[:, index] += losses[:, step - age - 1]
+                        counts[index] += len(chunks)
+    (prediction, baseline), counts = _global_totals(totals, counts, run)
+    if not np.isfinite((prediction, baseline)).all():
         raise FloatingPointError("3DWS 长程验证损失出现非有限值")
-    prediction, baseline = totals.cpu().tolist()
     return {str(step): {"count": count, "loss": value / count if count else None,
                         "copy_last": reference / count if count else None}
             for step, count, value, reference in zip(LONG_VALIDATION_STEPS, counts, prediction, baseline, strict=True)}
@@ -181,14 +204,17 @@ def _move_streams(active, device):
             for lane, (memory, history, baseline) in active.items()}
 
 
-def _save(output, model, optimizer, contract, progress, active, device):
-    state = {**contract, "kind": KIND, "version": VERSION, "model": model.state_dict(),
-             "optimizer": optimizer.state_dict(), "progress": progress, "streams": _move_streams(active, "cpu"),
-             "cpu_rng": torch.get_rng_state(),
-             "device_rng": torch.cuda.get_rng_state(device) if device.type == "cuda" else None}
-    temporary = output / "last.tmp"
-    torch.save(state, temporary)
-    temporary.replace(output / "last.pt")
+def _save(output, model, ema, optimizer, scheduler, contract, progress, active, run):
+    ranks = run.gather({**rng_state(run.device), "streams": _move_streams(active, "cpu")})
+
+    def publish():
+        state = {**contract, "kind": KIND, "version": VERSION, "model": ema.model.state_dict(),
+                 "online_model": model.state_dict(), "optimizer": optimizer.state_dict(),
+                 "scheduler": scheduler.state_dict(), "progress": progress, "ranks": ranks}
+        save_checkpoint(output / "last.pt", state)
+        _write_metrics(output, progress)
+
+    run.primary(publish)
 
 
 def _write_metrics(output, progress):
@@ -203,94 +229,91 @@ def _write_metrics(output, progress):
     temporary.replace(output / "metrics.jsonl")
 
 
-@contextmanager
-def _lock_output(output):
-    # 文件锁随句柄关闭而释放，进程意外退出后仍可直接续训。
-    with (output / ".train.lock").open("a+b") as stream:
-        try:
-            if os.name == "nt":
-                import msvcrt
-                stream.seek(0)
-                msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
-            else:
-                import fcntl
-                fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError as exc:
-            raise RuntimeError(f"输出目录正在被另一个训练进程使用: {output}") from exc
-        yield
-
-
-def _resume_contract(settings, stage, horizon, path, manifest, splits, device):
+def _resume_contract(settings, stage, horizon, path, manifest, splits, run):
     # 精度和噪声复用原阶段的轮数及有效批量。
     runtime = ("seed", "epochs", "batch_size", "accumulation_steps", "learning_rate", "weight_decay",
                "clip_grad", "precision", "fp32_epochs", "adaptive_batch", "memory_fraction",
-               "noise_max", "noise_ramp_fraction", "tbptt_steps", "stream_chunks", "activation_checkpointing")
+               "noise_max", "noise_ramp_fraction", "tbptt_steps", "stream_chunks", "activation_checkpointing",
+               "warmup_fraction", "ema_decay", "stage_learning_rate_scales")
     return {"settings": {key: settings[key] for key in (*MODEL_SETTINGS, *runtime)}, "stage": stage, "horizon": horizon,
-            "encoder": manifest["encoder"], "manifest": path.stem, "device": str(device),
+            "encoder": manifest["encoder"], "manifest": path.stem, "device": run.device.type, "world_size": run.size,
             "split": {name: [entry["shard"] for entry in episodes] for name, episodes in splits.items()}}
 
 
-def _restore(checkpoint, resume, contract, model, optimizer, device):
+def _restore(checkpoint, resume, contract, model, optimizer, scheduler, run):
     epoch_totals = np.zeros((2, contract["horizon"])).tolist()
     progress = {"epoch": 0, "cursor": 0, "step": 0, "totals": epoch_totals, "history": [],
                 "counts": [0] * contract["horizon"], "run": {}, "partial_validation": None, "fp32_batch_size": None}
     if checkpoint is None:
-        return progress, {}
+        return progress, {}, None
     state = _load(checkpoint)
     if resume is not None:
+        if state["version"] != VERSION:
+            raise ValueError(f"精确续训需要 v{VERSION} 检查点，v12 可用于推理及阶段迁移: {checkpoint}")
         if any(state.get(key) != value for key, value in contract.items()):
-            raise ValueError("续训要求同一阶段、步数、设备、模型、训练日程、缓存及划分")
-        model.load_state_dict(state["model"])
+            raise ValueError("续训要求同一阶段、步数、设备类型、模型、训练日程、world size、缓存及划分")
+        model.load_state_dict(state["online_model"])
         optimizer.load_state_dict(state["optimizer"])
-        torch.set_rng_state(state["cpu_rng"])
-        if state["device_rng"] is not None:
-            torch.cuda.set_rng_state(state["device_rng"], device)
-        return state["progress"], _move_streams(state["streams"], device)
+        scheduler.load_state_dict(state["scheduler"])
+        local = state["ranks"][run.rank]
+        return state["progress"], _move_streams(local["streams"], run.device), (state["model"], local)
     if (state["stage"] != contract["stage"] - 1
             or any(state["settings"][key] != contract["settings"][key] for key in MODEL_SETTINGS)
             or any(state[key] != contract[key] for key in ("encoder", "manifest", "split"))):
         raise ValueError("阶段迁移要求上一阶段的同架构检查点及相同缓存和划分")
     model.load_state_dict(state["model"])
-    return progress, {}
+    return progress, {}, None
 
 
-def _train_epoch(model, optimizer, training, schedule, settings, stage, progress, active, device, effective):
+def _train_epoch(model, forward, ema, optimizer, scheduler, training, schedule, settings, stage, progress, active, run):
+    device = run.device
+    effective = settings["batch_size"] * settings["accumulation_steps"]
     epoch = progress["epoch"]
     precision = epoch_precision(settings, stage, epoch, device)
     microbatch = settings["batch_size"]
     teacher_forcing = stage <= TEACHER_FORCING_STAGES
     planned_steps = schedule.rounds * settings["epochs"]
     model.train()
-    if precision == "bf16" and not torch.cuda.is_bf16_supported():
-        raise RuntimeError("目标 CUDA 设备不支持 BF16，请配置 precision: fp32")
+    with run.check_local():
+        require_cuda_bf16(device, precision)
     if precision == "fp32" and device.type == "cuda" and settings["adaptive_batch"]:
         if progress["fp32_batch_size"] is None:
             augment = partial(noisy_history, step=1, total=planned_steps, settings=settings) if stage == 2 else None
-            progress["fp32_batch_size"] = calibrate_batch(model, optimizer, training[0], settings,
-                                                           stage, device, len(schedule.lanes), augment)
+            with run.check_local():
+                local_batch_size = calibrate_batch(model, optimizer, training[0], settings, stage, device,
+                                                   max(1, len(schedule.lanes[run.rank::run.size])), augment)
+            progress["fp32_batch_size"] = run.minimum(local_batch_size)
         microbatch = progress["fp32_batch_size"]
     progress["run"] = {"stage": stage, "horizon": training.horizon, "precision": precision, "batch_size": microbatch,
-                       "accumulation_steps": effective // microbatch, "effective_batch_size": effective}
+                       "accumulation_steps": effective // microbatch, "effective_batch_size": effective * run.size}
     groups = schedule.groups(settings["seed"] + epoch)
     for group in islice(groups, progress["cursor"], None):
         optimizer.zero_grad(set_to_none=True)
         augment = (partial(noisy_history, step=progress["step"], total=planned_steps, settings=settings)
                    if stage == 2 else None)
-        reports, active = stream_group(model, training, group, active, microbatch, device, precision,
-                                       settings["tbptt_steps"], teacher_forcing=teacher_forcing,
-                                       training=True, augment=augment)
-        totals = torch.zeros(2, training.horizon, device=device)
-        counts = np.array(progress["counts"], dtype=np.int64)
+        with run.check_local(), forward.no_sync():
+            reports, active = stream_group(model, training, _local_group(group, run), active, microbatch,
+                                           device, precision, settings["tbptt_steps"], teacher_forcing=teacher_forcing,
+                                           training=True, augment=augment, forward=forward,
+                                           group_targets=sum(chunk.steps for chunk in group.values()))
+        totals = torch.zeros(2, training.horizon, device=device, dtype=torch.float64)
+        counts = np.zeros(training.horizon, dtype=np.int64)
         _accumulate(reports, totals, counts)
-        if not torch.isfinite(totals).all():
+        totals, counts = _global_totals(totals, counts, run)
+        if not np.isfinite(totals).all():
             raise FloatingPointError("3DWS 训练损失出现非有限值")
+        synchronize_gradients(model, run)
         torch.nn.utils.clip_grad_norm_(model.parameters(), settings["clip_grad"], error_if_nonfinite=True)
+        progress["run"]["learning_rate"] = optimizer.param_groups[0]["lr"]
         optimizer.step()
-        progress["totals"] = (np.asarray(progress["totals"]) + totals.cpu().numpy()).tolist()
-        progress["counts"] = counts.tolist()
+        ema.update(model)
+        scheduler.step()
+        optimizer.zero_grad(set_to_none=True)
+        progress["totals"] = (np.asarray(progress["totals"]) + totals).tolist()
+        progress["counts"] = [total + count for total, count in zip(progress["counts"], counts, strict=True)]
         progress["cursor"] += 1
         progress["step"] += 1
-        yield precision, microbatch, active
+        yield microbatch, active
 
 
 def train(settings, stage, resume=None, init_from=None):
@@ -301,82 +324,101 @@ def train(settings, stage, resume=None, init_from=None):
         raise ValueError("需要阶段 1–4。阶段 2–4 使用 --init-from 或 --resume")
     if not settings["manifest"].strip():
         raise ValueError("训练需要 --manifest")
+    with distributed_run(settings["device"], select_device) as run:
+        return _train(settings, stage, resume, init_from, run)
+
+
+def _train(settings, stage, resume, init_from, run):
     path, manifest = load_manifest(settings["manifest"])
     splits = split_episode_groups(manifest["episodes"], settings["validation_fraction"], settings["seed"])
     output = project_path(settings["output"])
-    device = select_device(settings["device"])
-    if device.type == "cuda":
-        torch.cuda.set_device(device)
-        device = torch.device("cuda", torch.cuda.current_device())
+    device = run.device
     horizon = rollout_steps(settings)[stage - 1]
-    contract = _resume_contract(settings, stage, horizon, path, manifest, splits, device)
+    contract = _resume_contract(settings, stage, horizon, path, manifest, splits, run)
     encoder = manifest["encoder"]
     shape = (encoder["latent_channels"], *encoder["grid_size"])
-    torch.random.default_generator.manual_seed(settings["seed"])
-    if device.type == "cuda":
-        torch.cuda.manual_seed(settings["seed"])
+    seed_torch(settings["seed"] + run.rank, device)
     model = _model(settings, encoder, activation_checkpointing=settings["activation_checkpointing"]).to(device)
-    optimizer = torch.optim.AdamW(model.parameters(), lr=settings["learning_rate"],
+    peak_rate = settings["learning_rate"] * settings["stage_learning_rate_scales"][stage - 1]
+    optimizer = torch.optim.AdamW(model.parameters(), lr=peak_rate,
                                   weight_decay=settings["weight_decay"])
     checkpoint = output / "last.pt" if resume == "latest" else None
     if checkpoint is None and (resume or init_from):
         checkpoint = project_path(resume or init_from)
     same_output = bool(resume and checkpoint == output / "last.pt")
-    effective = settings["batch_size"] * settings["accumulation_steps"]
+    effective = settings["batch_size"] * settings["accumulation_steps"] * run.size
     limit = settings["max_steps"]
-    cache_directory, cache_reused = ensure_pack(path, manifest)
+    cache_directory, cache_reused = run.primary(ensure_pack, path, manifest)
     with (PackedLatents(cache_directory, path, manifest) as packed,
           LatentWindows(path.parent, splits["train"], stage, shape, settings=settings, packed=packed) as training,
           LatentWindows(path.parent, splits["validation"], stage, shape, settings=settings, packed=packed) as validation,
-          ExitStack() as run):
+          ExitStack() as lock):
         schedule = StreamSchedule(training.runs, horizon, effective, settings["stream_chunks"])
         validation_schedule = StreamSchedule(validation.runs, horizon, effective, settings["stream_chunks"])
         if not schedule.rounds:
             raise ValueError(f"阶段 {stage} 的训练划分没有完整的 {horizon} 步窗口")
         if same_output:
-            run.enter_context(_lock_output(output))
-        progress, active = _restore(checkpoint, resume, contract, model, optimizer, device)
-        latent_io = place_latents(packed, model, optimizer, lambda: training[0], settings, stage, device, progress,
-                                  max(len(schedule.lanes), len(validation_schedule.lanes)))
+            run.primary(lock.enter_context, _lock_output(output))
+        scheduler = warmup_cosine(optimizer, schedule.rounds * settings["epochs"], settings["warmup_fraction"])
+        with run.check_local():
+            progress, active, saved = _restore(checkpoint, resume, contract, model, optimizer, scheduler, run)
+        forward = LocalBackward(model, run)
+        ema = EMA(model, settings["ema_decay"], saved[0] if saved is not None else None)
+        if saved is not None:
+            restore_rng(saved[1], device)
+            del saved
+            if same_output:
+                run.primary(recover_best, checkpoint, progress)
+            else:
+                progress.pop("best_step", None)
+                progress.pop("best_score", None)
+        residency = {**settings, "latent_ram_fraction": settings["latent_ram_fraction"] / run.local_size}
+        lanes = max(len(schedule.lanes[run.rank::run.size]), len(validation_schedule.lanes[run.rank::run.size]), 1)
+        with run.check_local():
+            latent_io = place_latents(packed, model, optimizer, lambda: training[0], residency, stage, device,
+                                      progress, lanes)
         latent_io.update(path=str(cache_directory), reused=cache_reused)
         if not same_output:
-            output.mkdir(parents=True, exist_ok=False)
-            run.enter_context(_lock_output(output))
+            run.primary(output.mkdir, parents=True)
+            run.primary(lock.enter_context, _lock_output(output))
         while progress["epoch"] < settings["epochs"] and (not limit or progress["step"] < limit):
-            for precision, microbatch, active in _train_epoch(model, optimizer, training, schedule, settings, stage,
-                                                              progress, active, device, effective):
+            for microbatch, active in _train_epoch(model, forward, ema, optimizer, scheduler,
+                                                   training, schedule, settings, stage, progress, active, run):
                 finished = progress["cursor"] == schedule.rounds
                 stopped = bool(limit and progress["step"] >= limit)
+                validation_batch = min(microbatch, settings["batch_size"])
                 if finished:
-                    report = _evaluate(model, validation, microbatch, device, precision, stage, settings)
+                    report = _evaluate(ema.model, validation, validation_batch, device, "fp32", stage, settings, run)
                     progress["epoch"] += 1
                     row = {"epoch": progress["epoch"], "step": progress["step"], **progress["run"],
                            "validation": report, "train": _report(progress["totals"], progress["counts"])}
                     if progress["epoch"] == settings["epochs"] and stage > TEACHER_FORCING_STAGES:
-                        row["long_validation"] = _evaluate_long(model, validation, microbatch, device, precision,
-                                                                settings)
+                        row["long_validation"] = _evaluate_long(ema.model, validation, validation_batch, device,
+                                                                "fp32", settings, run)
+                    update_best(progress, report["loss"] if report is not None else None)
                     progress["history"].append(row)
                     progress.update(cursor=0, totals=np.zeros((2, training.horizon)).tolist(),
                                     counts=[0] * training.horizon, partial_validation=None)
                     active = {}
                 elif stopped:
-                    progress["partial_validation"] = _evaluate(model, validation, microbatch, device, precision,
-                                                                 stage, settings)
+                    progress["partial_validation"] = _evaluate(ema.model, validation, validation_batch, device,
+                                                                 "fp32", stage, settings, run)
                 else:
                     progress["partial_validation"] = None
                 if finished or stopped or progress["step"] % settings["checkpoint_every"] == 0:
-                    _save(output, model, optimizer, contract, progress, active, device)
-                    _write_metrics(output, progress)
+                    _save(output, model, ema, optimizer, scheduler, contract, progress, active, run)
                 if finished or stopped:
                     break
-        if not (output / "last.pt").is_file():
-            _save(output, model, optimizer, contract, progress, active, device)
-        _write_metrics(output, progress)
+        if not run.primary((output / "last.pt").is_file):
+            _save(output, model, ema, optimizer, scheduler, contract, progress, active, run)
+        else:
+            run.primary(_write_metrics, output, progress)
     partial = bool(progress["cursor"])
     row = progress["history"][-1] if progress["history"] and not partial else {}
     training_report = _report(progress["totals"], progress["counts"]) if partial else row.get("train")
     return {"checkpoint": str(output / "last.pt"), "stage": stage, "horizon": horizon, "step": progress["step"],
-            "epoch": progress["epoch"], "device": str(device), "train_windows": schedule.windows,
+            "best_checkpoint": str(output / "best.pt") if "best_step" in progress else None,
+            "epoch": progress["epoch"], "device": str(device), "world_size": run.size, "train_windows": schedule.windows,
             "validation_windows": validation_schedule.windows, "train": training_report,
             "validation": progress["partial_validation"] if partial else row.get("validation"),
             "long_validation": row.get("long_validation"), "latent_io": latent_io}

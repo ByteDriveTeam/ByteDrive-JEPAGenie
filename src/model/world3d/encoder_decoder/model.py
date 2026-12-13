@@ -105,7 +105,7 @@ class DenseBlock(nn.Module):
 class PointCloudAutoencoder(nn.Module):
     """仅用 RGB 点云学习逐体素 RMS 归一化的稠密 latent。"""
 
-    # 离线缓存按编码实现区分分片，模型权重仍沿用 v9。
+    # 离线缓存按推理编码实现区分分片。
     encoding_revision = 1
 
     def __init__(self, settings):
@@ -186,7 +186,7 @@ class PointCloudAutoencoder(nn.Module):
         positions = self._position(voxel_centers(size, xyz)[empty_keys % count])
         fill = self.fill(torch.cat((gap[empty_keys // count], positions), dim=-1))
         dense = features.new_zeros((batch_size * count, features.shape[1])).index_copy(0, keys, features)
-        dense = dense.index_copy(0, empty_keys, fill)
+        dense = dense.index_copy(0, empty_keys, fill.to(dense.dtype))
         return dense.view(batch_size, *size, features.shape[1]).movedim(-1, 1)
 
     def encode_normalized(self, xyz, rgb, profile=None):
@@ -217,9 +217,11 @@ class PointCloudAutoencoder(nn.Module):
             if level:
                 features = F.gelu(pixel_shuffle_3d(self.up[level - 1](features), head.in_channels))
             features = refine(features)
-            occupancy.append(head(features)[:, 0])
+            occupancy.append(head(features)[:, 0].to(head.weight.dtype))
         size = self.sizes[0]
-        raw = self.splat_head(features).movedim(1, -1).unflatten(-1, (-1, 23))
+        with torch.autocast(features.device.type, enabled=False):
+            features = features.to(self.splat_head.weight.dtype)
+            raw = self.splat_head(features).movedim(1, -1).unflatten(-1, (-1, 23))
         dtype = torch.promote_types(torch.float32, torch.promote_types(raw.dtype, bounds.dtype))
         bounds = bounds.to(device=raw.device, dtype=dtype)
         geometry = raw[..., :10].to(dtype)

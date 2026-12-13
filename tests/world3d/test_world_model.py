@@ -339,7 +339,7 @@ def test_activation_checkpoint_preserves_predictions_and_gradients(bf16):
 def test_load_rejects_prior_predictor_checkpoint(tmp_path, version):
     checkpoint = tmp_path / f"world-model-v{version}.pt"
     torch.save({"kind": "world3d_world_model", "version": version}, checkpoint)
-    with pytest.raises(ValueError, match="当前版本为 v12"):
+    with pytest.raises(ValueError, match="当前版本为 v13"):
         load_model(checkpoint, "cpu")
 
 
@@ -673,7 +673,7 @@ def test_prepare_cache_and_train_four_stages(tmp_path, monkeypatch):
     interrupted = train({**second, "latent_residency": "mmap"}, 2, init_from=first["checkpoint"])
     assert interrupted["latent_io"]["residency"] == "mmap"
     state = torch.load(interrupted["checkpoint"], weights_only=True)
-    assert state["streams"] and state["streams"][0][1:] == (None, None)
+    assert state["ranks"][0]["streams"] and state["ranks"][0]["streams"][0][1:] == (None, None)
     with pytest.raises(ValueError, match="续训要求.*模型"):
         train({**second, "no_rope_heads": 1}, 2, resume="latest")
     continued = train({**second, "max_steps": 4}, 2, resume="latest")
@@ -681,27 +681,32 @@ def test_prepare_cache_and_train_four_stages(tmp_path, monkeypatch):
     baseline = train({**second, "output": str(tmp_path / "baseline"), "max_steps": 4},
                      2, init_from=first["checkpoint"])
     a, b = (torch.load(run["checkpoint"], weights_only=True) for run in (continued, baseline))
-    assert a["version"] == b["version"] == 12
+    assert a["version"] == b["version"] == 13
     assert {key: a["settings"][key] for key in architecture} == architecture
     assert a["progress"] == b["progress"]
-    assert torch.equal(a["cpu_rng"], b["cpu_rng"])
+    assert torch.equal(a["ranks"][0]["cpu_rng"], b["ranks"][0]["cpu_rng"])
     assert all(torch.equal(a["model"][key], b["model"][key]) for key in a["model"])
+    assert all(torch.equal(a["online_model"][key], b["online_model"][key]) for key in a["online_model"])
+    assert a["scheduler"] == b["scheduler"]
     assert {int(value["step"]) for value in a["optimizer"]["state"].values()} == {3}
     third_settings = {**settings, "output": str(tmp_path / "stage3")}
     partial = train(third_settings, 3, init_from=continued["checkpoint"])
     state = torch.load(partial["checkpoint"], weights_only=True)
-    assert state["streams"][0][1].shape == (8, 64, 1, 1, 1)
-    assert state["streams"][0][2].shape == (64, 1, 1, 1)
+    assert state["ranks"][0]["streams"][0][1].shape == (8, 64, 1, 1, 1)
+    assert state["ranks"][0]["streams"][0][2].shape == (64, 1, 1, 1)
+    assert state["optimizer"]["param_groups"][0]["initial_lr"] == pytest.approx(1.5e-4)
     third = train({**third_settings, "max_steps": 0}, 3, resume="latest")
     third_baseline = train({**third_settings, "output": str(tmp_path / "stage3-baseline"), "max_steps": 0},
                            3, init_from=continued["checkpoint"])
     a, b = (torch.load(run["checkpoint"], weights_only=True) for run in (third, third_baseline))
-    assert a["progress"] == b["progress"] and a["streams"] == b["streams"] == {}
-    assert torch.equal(a["cpu_rng"], b["cpu_rng"])
+    assert a["progress"] == b["progress"] and a["ranks"][0]["streams"] == b["ranks"][0]["streams"] == {}
+    assert torch.equal(a["ranks"][0]["cpu_rng"], b["ranks"][0]["cpu_rng"])
     assert all(torch.equal(a["model"][key], b["model"][key]) for key in a["model"])
     for key, expected in b["optimizer"]["state"].items():
         assert all(torch.equal(a["optimizer"]["state"][key][name], value) for name, value in expected.items())
     fourth = train({**settings, "output": str(tmp_path / "stage4")}, 4, init_from=third["checkpoint"])
+    state = torch.load(fourth["checkpoint"], weights_only=True)
+    assert state["optimizer"]["param_groups"][0]["initial_lr"] == pytest.approx(7.5e-5)
     assert len(third["validation"]["per_step"]) == 8 and len(fourth["validation"]["per_step"]) == 16
     long = {**settings, "output": str(tmp_path / "stage4-long"), "stage4_rollout_steps": 17}
     longer = train(long, 4, init_from=third["checkpoint"])

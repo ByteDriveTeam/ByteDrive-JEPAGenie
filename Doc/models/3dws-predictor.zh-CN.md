@@ -6,7 +6,7 @@
 
 预测器读取连续八帧 latent，以及用相邻双臂命令构造的一组 `[B,2,7]` 动作条件，在冻结 Encoder 的网格上预测下一帧 latent。每臂输入六维归一化位姿差和当前积分区间的夹爪二值目标。准备数据要求连续等间隔的点云帧和同一源时间轴上的有效动作。深度点云应设 `world3d.point_cloud.depth_every: 1`，也可使用 `geometry`，两者都需保留 `robot/` 数组。
 
-v12 预测器默认使用 384 维特征和 12 个 32 维注意力头，其中 10 个头使用时间与 XYZ 联合 RoPE，2 个头直接做内容匹配。每帧可读取本帧和过去帧的全部体素。可用 `--config` 覆盖 `world3d_world_model` 下的 `dim`、`heads`、`ffn_mult`、`film_hidden` 和 `no_rope_heads`。
+预测器默认使用 384 维特征和 12 个 32 维注意力头，其中 10 个头使用时间与 XYZ 联合 RoPE，2 个头直接做内容匹配。每帧可读取本帧和过去帧的全部体素。可用 `--config` 覆盖 `world3d_world_model` 下的 `dim`、`heads`、`ffn_mult`、`film_hidden` 和 `no_rope_heads`。
 
 预测器使用 π、4π、16π 三档 Fourier 频带编码位姿差，并在偶数层使用两级时序记忆，两级状态均由首个实际输入初始化。窗口首帧跳过低级调制，每条流的首窗跳过高级调制。预测头投影后做逐体素 RMSNorm，默认输出 64 通道。`forward_step` 返回预测和可传给下一步的记忆，新流起始时传入 `None`。已知历史的多个窗口可用 `forward_windows` 处理。
 
@@ -14,19 +14,19 @@ v12 预测器默认使用 384 维特征和 12 个 32 维注意力头，其中 10
 
 ## 缓存与四阶段训练
 
-v12 预测器从第 1 阶段开始训练，可直接使用匹配的 v4 latent manifest，也可用原始回合与 v9 自编码器检查点运行 `prepare-3dws-world-model` 生成。第 1、2 阶段用教师强制，第 2 阶段加入输入噪声。第 3、4 阶段在块间继承高级记忆和最近八帧预测，连续自回归。四阶段使用同一个 manifest 和相同的架构配置，阶段间用 `--init-from` 继承上阶段权重，同阶段用 `--resume latest` 恢复训练及活跃流。
-
-准备命令在 manifest 同级目录下构建连续缓存。已有 v4 manifest 在首次训练时自动打包。额外磁盘空间为未压缩的 FP32 数组和窗口索引大小。`world3d_world_model.latent_residency: auto` 先校验 CUDA 训练预算，再检查物理内存，最后使用只读映射。`host` 从 RAM 开始检查，`mmap` 直接使用映射。训练结果的 `latent_io` 记录实际驻留层级和数据大小。[缓存契约](../architecture/world3d-latents.md)
+预测器从第 1 阶段开始训练，可直接使用匹配的 v4 latent manifest，也可用原始回合与 v9 或 v10 自编码器检查点运行 `prepare-3dws-world-model` 生成。第 1、2 阶段用教师强制，第 2 阶段加入输入噪声。第 3、4 阶段在块间继承高级记忆和最近八帧预测，连续自回归。
 
 准备命令在 manifest 同级目录下构建连续缓存。已有 v4 manifest 在首次训练时自动打包。额外磁盘空间为未压缩的 FP32 数组和窗口索引大小。`world3d_world_model.latent_residency: auto` 先校验 CUDA 训练预算，再检查物理内存，最后使用只读映射。`host` 从 RAM 开始检查，`mmap` 直接使用映射。训练结果的 `latent_io` 记录实际驻留层级和数据大小。[缓存契约](../architecture/world3d-latents.md)
 
 将缓存准备命令返回的 manifest 路径传给 `train-3dws-world-model --stage 1`。每次优化器更新为每条活跃流处理一个块，第 1–3 阶段每块 8 步，第 4 阶段默认每块 16 步。默认每条流连续四块，分别覆盖最多 32 或 64 个预测步。默认每 8 个预测步截断反传，并启用激活检查点。自回归阶段结束时报告留出数据第 100、200、300 步的误差和有效样本数。[`world3d_world_model`](../../config/default.yaml)
 
+每个阶段独立预热并余弦衰减，默认峰值依次为 `3e-4`、`3e-4`、`1.5e-4` 和 `7.5e-5`。`last.pt` 滚动保存，`best.pt` 对应完整轮次的最低验证损失。两者的推理权重均为验证时使用的 EMA。用 `--resume latest` 恢复当前阶段的在线权重、优化器、随机状态及活跃流。下一阶段用 `--init-from` 继承上阶段保存的推理权重，并沿用同一 manifest 和架构。精确续训要求 v13，v12 仍可用于推理和阶段迁移。
+
 以下示例读取四小时叠布预设产出的回合。使用其他采集结果时，将 `$data` 改为相应的原始回合目录。
 
 ```powershell
 $data = 'datasets_output/world3d-cloth-4h'
-$encoder = 'path/to/encoder-v9.pt'  # 改为自编码器检查点路径
+$encoder = 'path/to/encoder/best.pt'  # 改为自编码器检查点路径
 $manifest = (.\.venv\Scripts\python.exe -B -m src.cli prepare-3dws-world-model --data $data --encoder-checkpoint $encoder | ConvertFrom-Json).manifest
 .\.venv\Scripts\python.exe -B -m src.cli train-3dws-world-model --stage 1 --manifest $manifest --output output/training/3dws/stage1
 .\.venv\Scripts\python.exe -B -m src.cli train-3dws-world-model --stage 2 --manifest $manifest --init-from output/training/3dws/stage1/last.pt --output output/training/3dws/stage2
@@ -34,4 +34,6 @@ $manifest = (.\.venv\Scripts\python.exe -B -m src.cli prepare-3dws-world-model -
 .\.venv\Scripts\python.exe -B -m src.cli train-3dws-world-model --stage 4 --manifest $manifest --init-from output/training/3dws/stage3/last.pt --output output/training/3dws/stage4
 ```
 
-[训练细节与记忆接口](3dws-predictor-reference.md) · [训练自编码器](3dws-autoencoder.zh-CN.md) · [CPU 验收记录](../validation/3dws-predictor.md#v12-384-维预测器)
+在支持 CUDA/NCCL 的机器上，运行 `python -m torch.distributed.run --standalone --nproc-per-node=2 -m src.cli train-3dws-world-model --stage 1 --manifest $manifest --device cuda` 可用两个 rank 训练 Stage 1。批量和累积步数按 rank 配置。
+
+[训练细节与记忆接口](3dws-predictor-reference.md) · [训练自编码器](3dws-autoencoder.zh-CN.md) · [CPU 验收记录](../validation/3dws-predictor.md#v13-调度ema-与分布式续训)

@@ -37,8 +37,10 @@ Decoder 的各级块在该级上采样之后、占用预测之前执行。最高
 
 [训练命令](3dws-autoencoder.zh-CN.md#训练与检查点)支持显式 `--data`、`--output` 和 `--device cpu`。同一次训练可用 `--resume latest` 恢复。
 
-推理使用 v9 自编码器检查点，续训要求训练目标 v5 及匹配的训练配置。训练目标 v4 的 v9 检查点可用于推理。使用训练得到的 Encoder 发布 v4 latent 缓存，再[从第 1 阶段训练预测器](3dws-predictor.zh-CN.md#缓存与四阶段训练)。新生成的缓存分片以 `encoding_revision` 区分编码实现，已有 v4 manifest 可用于原预测器训练链。
+推理接受 v9 和 v10。v10 检查点的 `model` 是验证和推理使用的权重，`online_model` 连同 AdamW、调度器、各 rank 随机状态、源回合清单及全局样本游标用于精确续训。精确续训使用 v10、训练目标 v5 及相同的训练日程和 world size。从较早检查点恢复时指定另一个输出目录。可用 `src.training.world3d.encoder_decoder.load_model` 加载推理权重，再发布 v4 latent 缓存并[从第 1 阶段训练预测器](3dws-predictor.zh-CN.md#缓存与四阶段训练)。
 
-`world3d_encoder_decoder` 集中维护默认参数。坐标项提供辅助几何正则，`loss_weights.coordinates` 默认为 `0.1`。`metrics.jsonl` 中的 `coordinates` 记录加权前的损失。训练按回合划分验证集，同任务同种子的多个渲染版本进入同一组。单组数据可训练，验证报告为空。每个完整 epoch 写入 `epoch_XXXXXX.pt`，保留最近五份。每 100 步或 `--max-steps` 提前结束时写入 `last.pt`。检查点保存模型、优化器、随机状态、源回合清单和下一个批次位置。恢复时重新发布 `metrics.jsonl`，完整 epoch 日志包含各损失和四级占用指标。从较早检查点恢复时指定另一个输出目录。推理权重可通过 `src.training.world3d.encoder_decoder.load_model` 加载。
+训练按回合划分验证集，同任务同种子的多个渲染版本进入同一组。每个完整 epoch 保存 `epoch_XXXXXX.pt`，保留最近五份。轮内每隔 `checkpoint_every` 个优化器步或提前停止时保存 `last.pt`。验证用 FP32 运行保存的 EMA 权重，`ema_decay: 0` 时使用在线权重。`best.pt` 记录完整 epoch 的最低 `validation.total`，无验证样本时跳过。日志记录学习率、精度、各损失和四级占用指标。`coordinates` 为权重乘入前的坐标损失。
+
+CUDA 的 BF16 autocast 覆盖编码器与解码器主干。归一化坐标、体素索引、Gaussian 输出与四元数归一化、重建和一致性损失保持 FP32。训练在每个 rank 上累计实际微批，DDP 按全局实有样本数缩放梯度，尾组和验证均使用真实帧计数。
 
 [原始点云字段](../architecture/world3d-modalities.md#归档字段) · [自编码器 CPU 验收](../validation/3dws-autoencoder.md)

@@ -231,7 +231,7 @@ class SparseBlock(nn.Module):
         parts = []
         for chunk, (source, destination, offset) in zip(features.split(_SPARSE_CHUNK), rulebook, strict=True):
             contributions = features[source] * self.kernel[offset]
-            parts.append(torch.zeros_like(chunk).index_add(0, destination, contributions))
+            parts.append(contributions.new_zeros(chunk.shape).index_add(0, destination, contributions))
         return features + self.mix(torch.cat(parts))
 
 
@@ -255,5 +255,6 @@ class SparseDownsample(nn.Module):
         pooled = features.new_zeros((len(parents), self.projections.shape[1]))
         for number, weights in enumerate(self.projections):
             selected = offsets == number
-            pooled = pooled.index_add(0, inverse[selected], F.linear(features[selected], weights))
+            projected = F.linear(features[selected], weights)
+            pooled = pooled.index_add(0, inverse[selected], projected.to(pooled.dtype))
         return self.norm(pooled), parents

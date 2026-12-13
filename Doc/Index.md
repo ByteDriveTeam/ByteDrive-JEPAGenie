@@ -101,6 +101,7 @@
 - `config/checks/__init__.py` — 导出模型与训练配置静态约束。
 - `config/checks/meanflow/__init__.py` — 标识 MeanFlow 专属配置校验包。
 - `config/checks/meanflow/model_checks.py` — 校验模型维度、RoPE、分块及训练参数。
+- `config/checks/training.py` — 校验 3DWS 共用的预热、EMA 及精度设置。
 - `data/meanflow/__init__.py` — 标识 MeanFlow 专属数据处理包。
 - `data/meanflow/learning_preprocessing.py` — 预计算桌面力投影并统一连续量统计与输入预处理。
 - `data/meanflow/learning.py` — 冻结episode划分、离线标准化统计、按源频率切重叠窗口及批次补齐。
@@ -113,6 +114,10 @@
 - `src/training/__init__.py` — 导出训练、验证、检查点和采样接口。
 - `src/training/meanflow/__init__.py` — 标识 MeanFlow 训练实现包。
 - `src/training/meanflow/engine.py` — 管理窗口训练、FP32退火、显存选批与累积、预测头冻结、DDP、精确续训及采样。
+- `src/training/checkpoints.py` — 维护训练 EMA、随机状态、输出锁和原子最优检查点。
+- `src/training/checks/__init__.py` — 校验训练设备的 CUDA BF16 支持。
+- `src/training/distributed.py` — 管理训练进程组、DDP 包装、分片统计及优化器步边界的梯度归约。
+- `src/training/schedule.py` — 按计划优化器步数构建线性预热与余弦退火调度。
 - `scripts/meanflow/verify_world_model.py` — 使用显式真实短片段分别检查默认模型与训练联通。
 - `scripts/meanflow/__init__.py` — 标识 MeanFlow 验证脚本包。
 - `scripts/verify_world_model.py` — 保留 MeanFlow 真实片段验证的外部入口。
@@ -135,8 +140,8 @@
 - `src/model/world3d/encoder_decoder/losses.py` — 计算四级占用、局部双向最近邻、近邻 Gaussian 颜色与连续性及双视图半均方误差。
 - `src/training/world3d/__init__.py` — 标识 3DWS 训练组件包。
 - `src/training/world3d/encoder_decoder/__init__.py` — 导出点云自编码器训练、设备选择和检查点加载接口。
-- `src/training/world3d/encoder_decoder/cloud_batches.py` — 管理点云分块混洗、变长组批与并行预取。
-- `src/training/world3d/encoder_decoder/engine.py` — 管理预取批次、分视图反传、验证、检查点及采样游标恢复。
+- `src/training/world3d/encoder_decoder/cloud_batches.py` — 管理点云分块混洗、分布式采样、变长组批与并行预取。
+- `src/training/world3d/encoder_decoder/engine.py` — 管理分视图反传、混合精度、梯度累积、验证和采样游标恢复。
 - `tests/world3d/test_encoder_decoder.py` — 验证分级近邻、共享稀疏规则表、Gaussian 粗筛、分图反传、模型空间契约与确定性 CPU 续训。
 
 ## 3DWS 动作条件预测器
@@ -149,12 +154,13 @@
 - `src/model/world3d/world_model/model.py` — 实现全时空因果注意力、联合时空 RoPE、Fourier 动作编码、两级记忆和 RMSNorm 预测头。
 - `src/training/precision.py` — 共享 FP32 算术作用域及保持有效批量的显存选批逻辑。
 - `src/training/world3d/world_model/__init__.py` — 导出离线编码、训练和推理加载接口。
-- `src/training/world3d/world_model/engine.py` — 管理离线编码与共享缓存、四阶段训练、流式续训及验证。
+- `src/training/world3d/world_model/engine.py` — 管理离线编码与共享缓存、分布式四阶段训练、流式续训及验证。
 - `src/training/world3d/world_model/latent_residency.py` — 估算可用内存并选择 CUDA、RAM 或内存映射驻留层级。
 - `src/training/world3d/world_model/rollout.py` — 实现教师强制、自回归、按体素 RMS 加噪、分段反传及显存探测。
 - `src/training/world3d/world_model/stream.py` — 将连续轨迹切块，调度活跃流、微批和跨更新的模型状态。
 - `tests/world3d/test_world_model.py` — 验证预测器默认维度、时空掩码、RoPE 与内容头、记忆、激活检查点、v4 缓存和 CPU 四阶段续训。
 - `tests/world3d/test_training_io.py` — 验证连续缓存发布、读值、容量回退和点云多进程预取。
+- `tests/world3d/test_training_ddp.py` — 验证双进程分片、精确续训、EMA 检查点和共享调度。
 
 ## README 主题文档
 

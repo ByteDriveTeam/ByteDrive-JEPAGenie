@@ -35,7 +35,7 @@ def _distance(prediction, target):
 
 
 def rollout(model, history, targets, actions, precision, group_targets=None, *, tbptt_steps,
-            teacher_forcing=False, augment=None, memory=None, baseline=None):
+            teacher_forcing=False, augment=None, memory=None, baseline=None, forward=None):
     """按块预测并返回逐步损失和、末步高级状态及历史。"""
     if actions.shape[:2] != targets.shape[:2] or not targets.shape[1]:
         raise ValueError("动作序列的批大小和步数须与预测目标一致")
@@ -47,6 +47,8 @@ def rollout(model, history, targets, actions, precision, group_targets=None, *, 
     horizon = targets.shape[1]
     last_observation = history[:, -1].detach() if baseline is None else baseline
     frames = torch.cat((history, targets), dim=1) if teacher_forcing else None
+    method = "forward_windows" if teacher_forcing else "forward_step"
+    predict = getattr(model, method) if forward is None else partial(forward, method)
     prediction_totals, baseline_totals = [], []
     compute = fp32_math(device) if precision == "fp32" else nullcontext()
     with grad, compute:
@@ -56,12 +58,12 @@ def rollout(model, history, targets, actions, precision, group_targets=None, *, 
                 if teacher_forcing:
                     windows = [frames[:, index:index + HISTORY_FRAMES] for index in range(start, stop)]
                     inputs = torch.stack(windows if augment is None else [augment(window) for window in windows], dim=1)
-                    predictions, memory = model.forward_windows(inputs, actions[:, start:stop], memory)
+                    predictions, memory = predict(inputs, actions[:, start:stop], memory)
                     predictions = predictions.unbind(1)
                 else:
                     predictions = []
                     for index in range(start, stop):
-                        prediction, memory = model.forward_step(history, actions[:, index], memory)
+                        prediction, memory = predict(history, actions[:, index], memory)
                         predictions.append(prediction)
                         history = torch.cat((history[:, 1:], prediction.unsqueeze(1)), dim=1)
             losses = []

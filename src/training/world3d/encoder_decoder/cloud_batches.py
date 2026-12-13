@@ -21,9 +21,11 @@ SAMPLING_KEYS = ("shuffle_mode", "shuffle_block_frames", "shuffle_buffer_blocks"
 class CloudOrder(Sampler):
     """在主进程冻结当轮顺序，按已完成的样本游标迭代。"""
 
-    def __init__(self, ends, strategy):
+    def __init__(self, ends, strategy, rank=0, world_size=1):
         self.ends = ends
         self.strategy = strategy
+        self.rank = rank
+        self.world_size = world_size
         self.indices = np.empty(0, dtype=np.int64)
 
     def reset(self, seed, cursor):
@@ -42,7 +44,7 @@ class CloudOrder(Sampler):
                 rng.shuffle(indices)
                 groups.append(indices)
             order = np.concatenate(groups)
-        self.indices = order[cursor:]
+        self.indices = order[cursor + self.rank::self.world_size]
 
     def __len__(self):
         return len(self.indices)
@@ -63,9 +65,9 @@ def _collate(clouds):
     return torch.cat(xyz), torch.cat(rgb), torch.stack(bounds), lengths
 
 
-def cloud_loader(dataset, settings, device, sampler=None):
+def cloud_loader(dataset, settings, device, sampler=None, *, training=True):
     """返回支持 Windows spawn、页锁定和独立随机流的点云加载器。"""
-    workers = settings["num_workers"] if sampler is not None else 0
+    workers = settings["num_workers"] if sampler is not None and training else 0
     options = {"multiprocessing_context": "spawn", "prefetch_factor": settings["prefetch_batches"],
                "persistent_workers": True} if workers else {}
     generator = torch.Generator().manual_seed(settings["seed"])

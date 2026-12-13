@@ -3,6 +3,8 @@
 import math
 import re
 
+from .training import validate_training
+
 
 HISTORY_FRAMES = 8
 ACTION_CONDITION_DIM = 7
@@ -20,6 +22,7 @@ def rollout_steps(settings):
 
 def validate_world_model(settings):
     prefix = "world3d_world_model"
+    validate_training(settings, prefix)
     rollout_steps(settings)
     for key in ("dim", "heads", "film_hidden", "no_rope_heads", "layers", "encoding_batch_size", "batch_size",
                 "accumulation_steps", "epochs", "checkpoint_every", "max_steps", "seed", "tbptt_steps", "stream_chunks"):
@@ -61,5 +64,8 @@ def validate_world_model(settings):
             raise ValueError(f"{prefix}.{key}: 路径和设备须为字符串")
     if re.fullmatch(r"auto|cpu|cuda(?::\d+)?", settings["device"]) is None:
         raise ValueError(f"{prefix}.device: 需要 auto、cpu 或 cuda")
-    if settings["precision"] not in ("bf16", "fp32"):
-        raise ValueError(f"{prefix}.precision: 需要 bf16 或 fp32")
+    scales = settings["stage_learning_rate_scales"]
+    if (not isinstance(scales, list) or len(scales) != STAGE_COUNT
+            or any(type(x) not in (int, float) or not math.isfinite(x)
+                   or x <= 0 or not 0 < settings["learning_rate"] * x < math.inf for x in scales)):
+        raise ValueError(f"{prefix}.stage_learning_rate_scales: 需要四个产生有限正学习率的倍率")
