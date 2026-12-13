@@ -1,4 +1,4 @@
-"""打包编码彩色点云并从稠密 latent 解码带纹理的 3D Gaussian。
+"""用共享的稀疏规则表打包编码彩色点云，并解码带纹理的 3D Gaussian。
 
 模块: src/model/world3d/encoder_decoder/model.py
 依赖: torch, .sparse, .checks
@@ -171,8 +171,9 @@ class PointCloudAutoencoder(nn.Module):
             for level, blocks in enumerate(self.sparse):
                 if level:
                     features, keys = self.down[level - 1](features, keys, self.sizes[level - 1])
+                rulebook = blocks[0].build_rulebook(keys, self.sizes[level], batch_size)
                 for block in blocks:
-                    features = block(features, keys, self.sizes[level], batch_size)
+                    features = block(features, rulebook=rulebook)
             _record(xyz.device, start, "sparse_backbone", profile)
         else:
             features = xyz.new_empty((0, self.latent.in_channels))

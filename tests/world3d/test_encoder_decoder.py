@@ -1,4 +1,4 @@
-"""验证 3DWS 打包编码、模型空间契约和断点恢复。
+"""验证 3DWS 打包编码、Gaussian 监督、分图反传和断点恢复。
 
 模块: tests/world3d/test_encoder_decoder.py
 依赖: pytest, numpy, torch, config, data, src.model, src.training
@@ -6,9 +6,11 @@
 对外接口: —
 """
 
+from copy import deepcopy
 from dataclasses import replace
 import json
 from pathlib import Path
+import weakref
 
 import numpy as np
 import pytest
@@ -21,12 +23,13 @@ from data import ArrayArchiveWriter
 from data.world3d import split_episodes
 from src.model.world3d.encoder_decoder import PointCloudAutoencoder
 from src.model.world3d.encoder_decoder import losses, sparse
-from src.model.world3d.encoder_decoder.losses import (PointTargets, consistency_loss, coordinate_loss, point_color,
-                                                      reconstruction_terms, texture_sample)
+from src.model.world3d.encoder_decoder.losses import (PointTargets, augmented_view, consistency_loss, coordinate_loss,
+                                                      point_color, reconstruction_terms, texture_sample)
 from src.model.world3d.encoder_decoder.model import normalize_xyz, pixel_shuffle_3d, rotation_matrix
 from src.model.world3d.encoder_decoder.sparse import (PointBlock, SparseBlock, SparseDownsample, flat_index,
                                                      point_neighborhood, voxel_coordinates)
 from src.training.world3d.encoder_decoder import load_model, train
+from src.training.world3d.encoder_decoder.engine import _step
 
 
 UNIT_BOUNDS = torch.tensor([[-1., -1., -1.], [1., 1., 1.]])
@@ -70,6 +73,46 @@ def test_sparse_convolutions_and_shuffle_match_dense(kernel_size):
                                torch.autograd.grad(expected_down.square().sum(), values)[0])
     shuffled = pixel_shuffle_3d(torch.arange(8).view(1, 8, 1, 1, 1), 1)
     assert shuffled.shape == (1, 1, 2, 2, 2) and shuffled.flatten().tolist() == list(range(8))
+
+
+def test_sparse_rulebook_matches_dense_across_chunks_and_batch_items():
+    shape = (8, 10, 8)
+    volume = 640
+    keys = torch.cat((torch.arange(520), 2 * volume + torch.tensor([0, 1, 511, 512, 639])))
+    features = torch.randn(len(keys), 3, dtype=torch.float64, requires_grad=True)
+    blocks = [SparseBlock(3, 2, 3).double() for _ in range(2)]
+    rulebook = blocks[0].build_rulebook(keys, shape, batch_size=3)
+    assert len(rulebook) == 2
+    actual = expected = features
+    for block in blocks:
+        actual = block(actual, rulebook=rulebook)
+        dense = expected.new_zeros((3 * volume, 3)).index_copy(0, keys, expected)
+        dense = dense.view(3, *shape, 3).movedim(-1, 1)
+        kernel = block.kernel.T.reshape(3, 1, 3, 3, 3)
+        spatial = F.conv3d(dense, kernel, padding=1, groups=3).movedim(1, -1).reshape(-1, 3)
+        expected = expected + block.mix(spatial[keys])
+    torch.testing.assert_close(actual, expected)
+    inputs = (features, *(block.kernel for block in blocks))
+    torch.testing.assert_close(torch.autograd.grad(actual.square().sum(), inputs),
+                               torch.autograd.grad(expected.square().sum(), inputs))
+
+
+def test_packed_encoder_builds_one_rulebook_per_level(monkeypatch):
+    model = PointCloudAutoencoder(settings())
+    original = SparseBlock.build_rulebook
+    builders = []
+
+    def record(block, *args):
+        builders.append(block)
+        return original(block, *args)
+
+    monkeypatch.setattr(SparseBlock, "build_rulebook", record)
+    xyz = torch.tensor([[.1, .2, .3], [-.2, -.3, -.4]])
+    rgb = torch.zeros_like(xyz, dtype=torch.uint8)
+    with torch.no_grad():
+        model.encode_normalized((xyz, xyz[:0]), (rgb, rgb[:0]))
+    assert builders == [blocks[0] for blocks in model.sparse]
+    assert len(model.sparse[2]) == 4
 
 
 @pytest.mark.parametrize("pair_budget", [19, 262144])
@@ -317,8 +360,8 @@ def test_gaussian_axes_and_texture_are_in_world_meters():
     points = centers[0] + basis @ local
     expected = texture_sample(texture[0], 0.5 + 0.25 * local[:2])
     minimum_mass = 1.0
-    color, coverage = point_color(centers[0, :, None], scale[0, :, None], axes[:, None], opacity[0, :, None],
-                                  texture[0, :, None], points, expected, torch.arange(2)[:, None], minimum_mass)
+    color, coverage = point_color(centers[0], scale[0], axes, opacity[0], texture[0],
+                                  points, expected, torch.arange(2)[:, None], minimum_mass)
     torch.testing.assert_close(color, torch.zeros(()), atol=2e-6, rtol=0)
     mass = opacity[0] * torch.exp(-0.5 * local.square().sum())
     torch.testing.assert_close(coverage, (minimum_mass - mass).square().sum())
@@ -408,7 +451,7 @@ def test_chamfer_matches_dense_reference_with_shared_targets(monkeypatch, pair_b
     voxel = voxel_coordinates(xyz, size)
     valid = ((voxel[:, None] - anchors).abs() <= 1).all(-1).repeat_interleave(centers.shape[1], dim=1)
     cost = (xyz[:, None] - flat.detach()).square().sum(-1).masked_fill(~valid, torch.inf)
-    gaussian_ids, point_ids = losses._coordinate_matches(centers, target)
+    gaussian_ids, point_ids, _ = losses._coordinate_matches(centers, target)
     torch.testing.assert_close(gaussian_ids, cost.argmin(1))
     torch.testing.assert_close(point_ids, cost.argmin(0))
     assert gaussian_ids[0] == gaussian_ids[1] == 0
@@ -421,6 +464,56 @@ def test_chamfer_matches_dense_reference_with_shared_targets(monkeypatch, pair_b
     actual = coordinate_loss(centers, target)
     torch.testing.assert_close(actual, expected)
     torch.testing.assert_close(torch.autograd.grad(actual, centers)[0], torch.autograd.grad(expected, centers)[0])
+
+    candidate_count = 27 * centers.shape[1]
+    dense_cost = F.pad(cost.sort(dim=1).values, (0, max(0, candidate_count - len(flat))), value=torch.inf)
+    for top_k in (1, 32, 1000):
+        forward, reverse, retained = losses._coordinate_matches(centers, target, top_k)
+        torch.testing.assert_close(forward, gaussian_ids)
+        torch.testing.assert_close(reverse, point_ids)
+        assert retained.shape == (len(xyz), min(top_k, candidate_count))
+        actual_cost = cost.gather(1, retained.clamp_min(0)).masked_fill(retained < 0, torch.inf)
+        torch.testing.assert_close(actual_cost.sort(dim=1).values, dense_cost[:, :retained.shape[1]])
+        assert valid.gather(1, retained.clamp_min(0))[retained >= 0].all()
+        for row in retained:
+            chosen = row[row >= 0]
+            assert chosen.unique().numel() == chosen.numel()
+
+
+def test_point_color_matches_full_projection_and_limits_gradients():
+    random = torch.Generator().manual_seed(3)
+    centers = torch.rand(3, 2, 3, generator=random, requires_grad=True)
+    scale = (.2 + .5 * torch.rand(3, 2, 3, generator=random)).requires_grad_()
+    quaternions = F.normalize(torch.rand(3, 2, 4, generator=random), dim=-1).requires_grad_()
+    opacity = torch.full((3, 2), .1, requires_grad=True)
+    texture = torch.rand(3, 2, 2, 2, 3, generator=random, requires_grad=True)
+    points = torch.rand(2, 3, generator=random)
+    expected = torch.rand(2, 3, generator=random)
+    neighborhood = torch.tensor([[-1, 0, 2], [0, 1, -1]])
+    ids = neighborhood.clamp_min(0)
+    axes = rotation_matrix(quaternions)
+    offset = points[:, None, None, :] - centers[ids]
+    relative = torch.einsum("pnki,pnkij->pnkj", offset, axes[ids]) / scale[ids]
+    mass = opacity[ids].clamp_min(1e-8).log() - .5 * relative.square().sum(-1)
+    mass = mass.masked_fill(neighborhood[..., None] < 0, -torch.inf).flatten(1)
+    samples = texture_sample(texture[ids], (.5 + .25 * relative[..., :2]).clamp(0, 1)).flatten(1, 2)
+    gold_color = ((mass.softmax(1)[..., None] * samples).sum(1) - expected).abs().mean(-1).sum()
+    gold_continuity = (1 - mass.logsumexp(1).exp()).square().sum()
+
+    packed = tuple(field.flatten(0, 1) for field in (centers, scale, axes, opacity, texture))
+    candidates = (ids[..., None] * 2 + torch.arange(2)).masked_fill(neighborhood[..., None] < 0, -1).flatten(1)
+    color, continuity = point_color(*packed, points, expected, candidates, 1.)
+    torch.testing.assert_close((color, continuity), (gold_color, gold_continuity))
+    inputs = (centers, scale, quaternions, opacity, texture)
+    torch.testing.assert_close(torch.autograd.grad(color + continuity, inputs, retain_graph=True),
+                               torch.autograd.grad(gold_color + gold_continuity, inputs, retain_graph=True))
+
+    chosen = torch.tensor([[1, -1], [4, -1]])
+    color, continuity = point_color(*packed, points, expected, chosen, 1.)
+    for gradient in torch.autograd.grad(color + continuity, inputs):
+        per_gaussian = gradient.reshape(6, -1).abs().sum(1)
+        assert per_gaussian[[1, 4]].min() > 0
+        assert per_gaussian[[0, 2, 3, 5]].count_nonzero() == 0
 
 
 def test_texture_and_empty_supervision():
@@ -507,6 +600,78 @@ def test_gaussian_centers_can_match_across_neighboring_voxels():
     assert ((voxel_coordinates(centers, (8, 8, 8)) - anchors[..., None, :]).abs() <= 1).all()
 
 
+@pytest.mark.parametrize("invalid", [0, -1, True, 1.5])
+def test_color_top_k_requires_positive_integer(invalid):
+    with pytest.raises(ValueError, match="world3d_encoder_decoder.color_top_k"):
+        load_config(overrides={"world3d_encoder_decoder": {"color_top_k": invalid}})
+
+
+def test_viewwise_backward_matches_joint_gradients_and_releases_decoder(monkeypatch):
+    cfg = {**settings(), "color_top_k": 2, "color_chunk": 1}
+    torch.manual_seed(13)
+    model = PointCloudAutoencoder(cfg)
+    reference = deepcopy(model)
+    xyz = torch.tensor([[-.81, .1, .3], [.19, .2, .3], [.59, .4, .5]])
+    rgb = torch.tensor([[15, 100, 230], [30, 50, 40], [120, 61, 3]], dtype=torch.uint8)
+    targets = [PointTargets(xyz, rgb, model.sizes, UNIT_BOUNDS),
+               PointTargets(xyz[:0], rgb[:0], model.sizes, UNIT_BOUNDS)]
+    bounds = torch.stack([target.bounds for target in targets])
+    saved = []
+    encoder_backward = []
+    decoded = []
+    decode = model.decode
+
+    def pack(tensor):
+        packed = tensor.detach()
+        saved.append(weakref.ref(packed))
+        return packed
+
+    def observe(latent, workspace):
+        assert latent.is_leaf and latent.requires_grad
+        assert not encoder_backward
+        assert all(item() is None for item in saved)
+        decoded.append(True)
+        with torch.autograd.graph.saved_tensors_hooks(pack, lambda tensor: tensor):
+            return decode(latent, workspace)
+
+    monkeypatch.setattr(model, "decode", observe)
+    model.latent.weight.register_hook(lambda grad: encoder_backward.append(grad))
+    optimizer = torch.optim.AdamW(model.parameters())
+    reference_optimizer = torch.optim.AdamW(reference.parameters())
+
+    def reconstruction(latent):
+        terms, _ = reconstruction_terms(reference.decode(latent, bounds), targets, cfg)
+        return sum(cfg["loss_weights"][name] * term for name, term in terms.items())
+
+    torch.manual_seed(23)
+    latents = tuple(reference.encode_normalized(*zip(*(augmented_view(t.normalized_xyz, t.input_rgb, cfg)
+                                                       for t in targets))) for _ in range(2))
+    consistency = consistency_loss(*latents, targets)
+    combined = sum(map(reconstruction, latents)) / 2 + cfg["loss_weights"]["consistency"] * consistency
+    combined.backward()
+    torch.nn.utils.clip_grad_norm_(reference.parameters(), cfg["clip_grad"])
+    reference_optimizer.step()
+
+    matches = losses._coordinate_matches
+    selections = []
+
+    def record(centers, target, color_top_k):
+        selections.append(color_top_k)
+        return matches(centers, target, color_top_k)
+
+    monkeypatch.setattr(losses, "_coordinate_matches", record)
+    torch.manual_seed(23)
+    report = _step(model, targets, cfg, optimizer)
+    assert len(decoded) == 2 and len(encoder_backward) == 1
+    assert selections == [2, 2]
+    assert saved and all(item() is None for item in saved)
+    assert report["total"] == pytest.approx(combined.item())
+    assert report["consistency"] == pytest.approx(consistency.item())
+    for observed, expected in zip(model.parameters(), reference.parameters(), strict=True):
+        torch.testing.assert_close(observed.grad, expected.grad, atol=1e-7, rtol=1e-4)
+        torch.testing.assert_close(observed, expected, atol=3e-6, rtol=1e-4)
+
+
 def test_epoch_rotation_mid_epoch_resume_and_reload(tmp_path):
     data = tmp_path / "episodes"
     data.mkdir()
@@ -543,7 +708,7 @@ def test_epoch_rotation_mid_epoch_resume_and_reload(tmp_path):
     left = torch.load(continued["checkpoint"], weights_only=True)
     right = torch.load(uninterrupted["checkpoint"], weights_only=True)
     assert left["version"] == right["version"] == 9
-    assert left["training_objective_version"] == right["training_objective_version"] == 4
+    assert left["training_objective_version"] == right["training_objective_version"] == 5
     assert left["settings"]["latent_channels"] == 16
     assert continued["step"] == uninterrupted["step"] == 12
     assert all(torch.equal(tensor, right["model"][name]) for name, tensor in left["model"].items())
@@ -556,7 +721,8 @@ def test_epoch_rotation_mid_epoch_resume_and_reload(tmp_path):
     assert (model.decode(torch.zeros(1, 16, 1, 1, 1), torch.tensor([bounds])).gaussians.opacity.shape
             == (1, 8, 8, 8, 2))
     previous_objective = tmp_path / "previous_objective.pt"
-    left["training_objective_version"] = 3
+    left["training_objective_version"] = 4
+    del left["settings"]["color_top_k"]
     torch.save(left, previous_objective)
     assert load_model(previous_objective, "cpu").decoder_input.in_channels == 16
     with pytest.raises(ValueError, match="训练目标与当前版本不兼容"):

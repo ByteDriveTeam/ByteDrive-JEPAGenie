@@ -428,7 +428,8 @@ world3d_encoder_decoder:
   clip_grad: 1.0
   mask_fraction: 0.15
   noise_std: 0.01  # [-1,1] 工作区坐标中的标准差
-  color_chunk: 256
+  color_top_k: 16  # 颜色和连续性共用的每点最近 Gaussian 数
+  color_chunk: 1024  # 每次颜色和连续性检查点处理的点数
   background_opacity: 0.01
   minimum_mass: 0.25  # 真实点处的最低 Gaussian 核响应
   # coordinates 用体素单位 Smooth L1 提供辅助几何正则。

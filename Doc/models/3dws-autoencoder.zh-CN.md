@@ -18,9 +18,9 @@ Encoder 将每个视图的点云打包，通过带批索引的体素键隔离样
 
 ## 训练与检查点
 
-坐标损失在局部邻域内双向查找最近邻，多个点可以选同一个 Gaussian，多个 Gaussian 也可以选同一个点。两个方向均以最短体素边长为单位计算 Smooth L1，同锚体素的中心间距损失约束 Gaussian 聚集。推理使用自编码器 v9 检查点，续训要求训练目标 v4。使用 `train-3dws-encoder-decoder` 从原始点云归档训练 v9，再用训练得到的 Encoder 生成 v4 latent 缓存，并从第 1 阶段训练预测器。参见[训练依赖](../usage/setup.zh-CN.md#训练依赖)和[默认配置](../../config/default.yaml)。
+坐标损失在局部邻域内双向查找最近邻，多个点可以选同一个 Gaussian，多个 Gaussian 也可以选同一个点。两个方向均以最短体素边长为单位计算 Smooth L1，同锚体素的中心间距损失约束 Gaussian 聚集。颜色和连续性复用坐标距离，为每点选出至多 `color_top_k` 个 Gaussian，默认 16 个。两项损失使用这批 Gaussian 做投影和加权。
 
-打包编码实现可恢复 v9 权重和优化器状态。跨实现续训时，归约顺序和等距近邻选择会带来数值差异。新生成的 v4 缓存身份包含编码实现修订号，已有 v4 manifest 可用于原预测器训练链。
+推理使用自编码器 v9 检查点，续训要求训练目标 v5 及匹配的训练配置。使用 `train-3dws-encoder-decoder` 从原始点云归档训练 v9，再用训练得到的 Encoder 生成 v4 latent 缓存，并从第 1 阶段训练预测器。新生成的 v4 缓存身份包含编码实现修订号，已有 v4 manifest 可用于原预测器训练链。参见[训练依赖](../usage/setup.zh-CN.md#训练依赖)和[默认配置](../../config/default.yaml)。
 
 ```powershell
 .\.venv\Scripts\python.exe -B -m src.cli train-3dws-encoder-decoder --data output/3dworldsimulator --output output/training/3dws-encoder-decoder --device cpu

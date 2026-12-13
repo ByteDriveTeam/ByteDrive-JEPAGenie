@@ -1,4 +1,4 @@
-"""训练 3DWS 点云自编码器及恢复训练进度。
+"""训练 3DWS 点云自编码器，分视图释放解码图并支持精确续训。
 
 模块: src/training/world3d/encoder_decoder/engine.py
 依赖: numpy, torch, config, data.world3d, src.model.world3d.encoder_decoder
@@ -22,7 +22,7 @@ from src.model.world3d.encoder_decoder.losses import (PointTargets, augmented_vi
 
 
 VERSION = 9
-TRAINING_OBJECTIVE_VERSION = 4
+TRAINING_OBJECTIVE_VERSION = 5
 
 
 def select_device(name):
@@ -91,10 +91,12 @@ def _step(model, targets, settings, optimizer, profile=None):
     weights = settings["loss_weights"]
     reports = {}
     views = (first, second) if training else (first,)
+    latent_grads = []
     bounds = torch.stack([target.bounds for target in targets])
     for latent in views:
         start = perf_counter()
-        outputs = model.decode(latent, bounds)
+        decoder_latent = latent.detach().requires_grad_(True) if training else latent
+        outputs = model.decode(decoder_latent, bounds)
         _elapsed(device, start, "decode", profile)
         start = perf_counter()
         terms, metrics = reconstruction_terms(outputs, targets, settings, profile=profile)
@@ -108,16 +110,20 @@ def _step(model, targets, settings, optimizer, profile=None):
             raise RuntimeError("3DWS 重建损失出现非有限值")
         start = perf_counter()
         if training:
-            (loss / len(views)).backward(retain_graph=True)
+            (loss / len(views)).backward()
+            latent_grads.append(decoder_latent.grad)
         _elapsed(device, start, "backward", profile)
         summary = {**terms, **metrics, "total": loss}
         numbers = torch.stack([value.detach() for value in summary.values()]).tolist()
         for name, value in zip(summary, numbers):
             reports[name] = reports.get(name, 0.0) + value / len(views)
-        del outputs, terms, metrics, loss, summary
+        del decoder_latent, outputs, terms, metrics, loss, summary
     if training:
+        start = perf_counter()
         consistency = consistency_loss(first, second, targets)
-        (weights["consistency"] * consistency).backward()
+        # 重建梯度与一致性梯度一起穿过两份 Encoder 图。
+        torch.autograd.backward((*views, weights["consistency"] * consistency), (*latent_grads, None))
+        _elapsed(device, start, "backward", profile)
         torch.nn.utils.clip_grad_norm_(model.parameters(), settings["clip_grad"], error_if_nonfinite=True)
         optimizer.step()
         reports["consistency"] = consistency.item()

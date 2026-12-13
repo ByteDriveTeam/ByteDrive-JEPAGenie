@@ -1,7 +1,7 @@
-"""以干净点云监督占用、局部 Gaussian 几何与纹理。
+"""以干净点云监督占用、局部 Gaussian 几何与近邻纹理。
 
 模块: src/model/world3d/encoder_decoder/losses.py
-依赖: torch
+依赖: torch, .model, .sparse
 读取配置: world3d_encoder_decoder
 对外接口: PointTargets, reconstruction_terms, consistency_loss, augmented_view
 """
@@ -55,19 +55,23 @@ class PointTargets:
 
 
 @torch.no_grad()
-def _coordinate_matches(centers, target):
-    """用同一批邻域距离求两个方向的最近邻。"""
+def _coordinate_matches(centers, target, color_top_k=None):
+    """共享分块距离，求双向最近邻并为颜色和连续性选出前 K 个候选。"""
     slots = centers.shape[1]
     flat = centers.float().flatten(0, 1)
     points = target.xyz.float()
     num_points = len(points)
     width = target.gaussian_neighbors.shape[1]
     middle = width // 2
-    chunk_size = max(1, _COORDINATE_PAIR_BUDGET // (width * slots))
+    candidate_count = width * slots
+    chunk_size = max(1, _COORDINATE_PAIR_BUDGET // candidate_count)
     slot_ids = torch.arange(slots, device=flat.device)
     nearest_gaussians = target.inverse.new_empty(num_points)
     nearest_points = target.inverse.new_full((len(flat),), num_points)
     best_distances = flat.new_full((len(flat),), torch.inf)
+    retained = None
+    if color_top_k is not None:
+        retained = target.inverse.new_empty((num_points, min(color_top_k, candidate_count)))
 
     for start in range(0, num_points, chunk_size):
         end = min(start + chunk_size, num_points)
@@ -81,6 +85,13 @@ def _coordinate_matches(centers, target):
         candidates = candidates.flatten(1)
         nearest_gaussians[start:end] = candidates.gather(1, distances.argmin(1, keepdim=True)).squeeze(1)
 
+        if retained is not None:
+            if retained.shape[1] < candidate_count:
+                columns = distances.topk(retained.shape[1], dim=1, largest=False, sorted=False).indices
+                retained[start:end] = candidates.gather(1, columns).masked_fill(~valid.gather(1, columns // slots), -1)
+            else:
+                retained[start:end] = candidates.masked_fill(~valid.repeat_interleave(slots, dim=1), -1)
+
         indices = candidates.flatten()
         distances = distances.flatten()
         updated_distances = best_distances.scatter_reduce(0, indices, distances, reduce="amin")
@@ -93,14 +104,16 @@ def _coordinate_matches(centers, target):
         best_distances = updated_distances
 
     # 非有限中心可能没有匹配。使用范围内的索引，让上层损失检查报告非有限值。
-    return nearest_gaussians, nearest_points.clamp_max_(num_points - 1)
+    return nearest_gaussians, nearest_points.clamp_max_(num_points - 1), retained
 
 
-def coordinate_loss(centers, target):
+def coordinate_loss(centers, target, *, matches=None):
     """按局部双向最近邻计算最短体素边长单位下的坐标损失。"""
     if not len(target.xyz):
         return centers.float().sum() * 0
-    nearest_gaussians, nearest_points = _coordinate_matches(centers, target)
+    if matches is None:
+        matches = _coordinate_matches(centers, target)
+    nearest_gaussians, nearest_points, _ = matches
     flat = centers.float().flatten(0, 1)
     points = target.xyz.float()
     to_points = (flat - points[nearest_points]) / target.edge
@@ -117,14 +130,15 @@ def texture_sample(texture, uv):
                       u[..., None])
 
 
-def point_color(centers, scale, axes, opacity, texture, xyz, expected, neighborhood, minimum_mass):
-    indices = neighborhood.clamp_min(0)
-    offset = xyz[:, None, None, :] - centers[indices]
-    relative = torch.einsum("pnki,pnkij->pnkj", offset, axes[indices]) / scale[indices]
+def point_color(centers, scale, axes, opacity, texture, xyz, expected, candidates, minimum_mass):
+    """用展平的 Gaussian 字段及每点候选索引计算颜色和连续性。"""
+    indices = candidates.clamp_min(0)
+    offset = xyz[:, None, :] - centers[indices]
+    relative = torch.einsum("pki,pkij->pkj", offset, axes[indices]) / scale[indices]
     log_mass = opacity[indices].clamp_min(1e-8).log() - 0.5 * relative.square().sum(-1)
-    log_mass = log_mass.masked_fill(neighborhood[..., None] < 0, -torch.inf).flatten(1)
+    log_mass = log_mass.masked_fill(candidates < 0, -torch.inf)
     uv = (0.5 + 0.25 * relative[..., :2]).clamp(0, 1)
-    color = texture_sample(texture[indices], uv).flatten(1, 2)
+    color = texture_sample(texture[indices], uv)
     predicted = (log_mass.softmax(dim=1)[..., None] * color).sum(1)
     continuity = (minimum_mass - log_mass.logsumexp(1).exp()).relu().square().sum()
     return (predicted - expected).abs().mean(-1).sum(), continuity
@@ -174,7 +188,9 @@ def reconstruction_terms(decoded, targets, settings, profile=None):
             matching_start.record(stream)
         elif profile is not None:
             start = perf_counter()
-        totals["coordinates"] += coordinate_loss(center, target)
+        matches = _coordinate_matches(center, target, settings["color_top_k"])
+        totals["coordinates"] += coordinate_loss(center, target, matches=matches)
+        candidates = matches[2]
         if cuda_profile:
             matching_end.record(stream)
             profile.setdefault("matching_events", []).append((matching_start, matching_end))
@@ -186,13 +202,14 @@ def reconstruction_terms(decoded, targets, settings, profile=None):
         nearest = distance.masked_fill(diagonal, torch.inf).amin(-1)
         totals["uniformity"] += ((0.125 - nearest).relu().square() + (nearest - 0.375).relu().square()).mean()
         axes = rotation_matrix(quaternion)
+        fields_flat = tuple(value.flatten(0, 1) for value in (center, scale, axes, opacity, texture))
         colors, coverage = zero, zero
         for start in range(0, len(target.xyz), settings["color_chunk"]):
             end = start + settings["color_chunk"]
-            arguments = (center, scale, axes, opacity, texture, target.xyz[start:end], target.rgb[start:end],
-                         target.gaussian_neighbors[target.inverse[start:end]], settings["minimum_mass"])
+            arguments = (*fields_flat, target.xyz[start:end], target.rgb[start:end],
+                         candidates[start:end], settings["minimum_mass"])
             if torch.is_grad_enabled():
-                color, continuity = checkpoint(point_color, *arguments, use_reentrant=False)
+                color, continuity = checkpoint(point_color, *arguments, use_reentrant=False, preserve_rng_state=False)
             else:
                 color, continuity = point_color(*arguments)
             colors = colors + color

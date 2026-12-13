@@ -124,19 +124,19 @@
 
 ## 3DWS 点云自编码器
 
-- `config/checks/world3d_encoder_decoder.py` — 校验点云自编码器的网格、增强、损失和训练设置。
+- `config/checks/world3d_encoder_decoder.py` — 校验点云自编码器的网格、Gaussian 候选数、增强、损失和训练设置。
 - `data/world3d/__init__.py` — 导出 3DWS 回合划分与点云帧读取接口。
 - `data/world3d/point_clouds.py` — 发现完整 3DWS 点云回合，按种子分组划分并逐帧读取成对 XYZ 和 RGB。
 - `src/model/world3d/__init__.py` — 标识 3DWS 模型包。
 - `src/model/world3d/encoder_decoder/__init__.py` — 导出点云自编码器、稠密解码结果和归一化接口。
 - `src/model/world3d/encoder_decoder/checks/__init__.py` — 校验点云、latent 与解码工作区输入。
-- `src/model/world3d/encoder_decoder/sparse.py` — 实现分级近邻搜索、分块点卷积及打包稀疏体素的池化、卷积和降采样。
-- `src/model/world3d/encoder_decoder/model.py` — 打包编码变长点云，逐样本填充空体素，并从稠密 latent 解码米制 Gaussian。
-- `src/model/world3d/encoder_decoder/losses.py` — 计算四级占用、分块双向最近邻坐标损失、Gaussian 邻域重建和双视图半均方误差。
+- `src/model/world3d/encoder_decoder/sparse.py` — 实现分级近邻搜索、分块点卷积、可复用稀疏规则表及体素池化和降采样。
+- `src/model/world3d/encoder_decoder/model.py` — 打包编码变长点云并共享同级稀疏规则表，从稠密 latent 解码米制 Gaussian。
+- `src/model/world3d/encoder_decoder/losses.py` — 计算四级占用、局部双向最近邻、近邻 Gaussian 颜色与连续性及双视图半均方误差。
 - `src/training/world3d/__init__.py` — 标识 3DWS 训练组件包。
 - `src/training/world3d/encoder_decoder/__init__.py` — 导出点云自编码器训练、设备选择和检查点加载接口。
-- `src/training/world3d/encoder_decoder/engine.py` — 管理训练、验证、五份 epoch 检查点轮换和同训练目标的断点恢复。
-- `tests/world3d/test_encoder_decoder.py` — 验证分级近邻、打包编码及分块重算的数值与梯度，以及 Gaussian 监督与确定性 CPU 续训。
+- `src/training/world3d/encoder_decoder/engine.py` — 管理分视图反传、验证、检查点轮换和同训练目标的断点恢复。
+- `tests/world3d/test_encoder_decoder.py` — 验证分级近邻、共享稀疏规则表、Gaussian 粗筛、分图反传、模型空间契约与确定性 CPU 续训。
 
 ## 3DWS 动作条件预测器
 
@@ -195,7 +195,7 @@
 
 - `Doc/models/meanflow-architecture.md` — 说明 MeanFlow v3 的骨干、局部编码、遮蔽、采样和训练损失。
 - `Doc/models/meanflow-training.md` — 说明训练窗口、离线标准化、精度退火、检查点与验证命令。
-- `Doc/models/3dws-autoencoder-reference.md` — 记录 v9 自编码器的点特征聚合、latent RMSNorm、米制 Gaussian 邻域监督及训练契约。
+- `Doc/models/3dws-autoencoder-reference.md` — 记录 v9 自编码器的共享稀疏规则表、米制 Gaussian 近邻监督及分视图反传契约。
 - `Doc/models/3dws-predictor-reference.md` — 记录预测器的全时空注意力、架构配置、两级记忆和流式训练契约。
 
 ## 性能报告技术文档

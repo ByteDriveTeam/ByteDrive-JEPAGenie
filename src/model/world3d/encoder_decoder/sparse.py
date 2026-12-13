@@ -1,4 +1,4 @@
-"""在打包批次内搜索点邻域、分块卷积并降采样稀疏体素。
+"""在打包批次内搜索点邻域，并通过可复用规则表卷积固定稀疏体素。
 
 模块: src/model/world3d/encoder_decoder/sparse.py
 依赖: torch
@@ -48,6 +48,7 @@ _POINT_NEIGHBORS = 16
 _POINT_PAIR_BUDGET = 262144
 _POINT_EDGE_BUDGET = 262144
 _VOXEL_LOOKUP_BUDGET = 262144
+_SPARSE_CHUNK = 512
 _POINT_VOXEL_SHELLS = tuple(
     tuple(offset for offset in product(range(-radius, radius + 1), repeat=3)
           if radius == 1 or max(map(abs, offset)) == radius)
@@ -207,7 +208,9 @@ class SparseBlock(nn.Module):
         self.mix = nn.Sequential(nn.LayerNorm(channels), nn.Linear(channels, channels * expansion),
                                  nn.GELU(), nn.Linear(channels * expansion, channels))
 
-    def forward(self, features, keys, size, batch_size=1):
+    @torch.no_grad()
+    def build_rulebook(self, keys, size, batch_size=1):
+        """为同级块生成 (源索引, 块内目标索引, 核偏移索引)，沿用打包键的批隔离。"""
         volume = math.prod(size)
         lookup = keys.new_full((batch_size * volume,), -1)
         lookup[keys] = torch.arange(len(keys), device=keys.device)
@@ -215,13 +218,20 @@ class SparseBlock(nn.Module):
         coords = grid_coordinates(keys % volume, size)
         batches = keys // volume
         shape = keys.new_tensor(size)
-        parts = []
-        for positions, ids in zip(coords.split(512), batches.split(512), strict=True):
+        rulebook = []
+        for positions, ids in zip(coords.split(_SPARSE_CHUNK), batches.split(_SPARSE_CHUNK), strict=True):
             indices = _neighbor_voxels(positions, ids, self.offsets, lookup, size, shape)
             row, offset = torch.where(indices >= 0)
-            contributions = features[indices[row, offset]] * self.kernel[offset]
-            parts.append(features.new_zeros((len(positions), features.shape[-1])).index_add(
-                0, row, contributions))
+            rulebook.append((indices[row, offset], row, offset))
+        return tuple(rulebook)
+
+    def forward(self, features, keys=None, size=None, batch_size=1, *, rulebook=None):
+        if rulebook is None:
+            rulebook = self.build_rulebook(keys, size, batch_size)
+        parts = []
+        for chunk, (source, destination, offset) in zip(features.split(_SPARSE_CHUNK), rulebook, strict=True):
+            contributions = features[source] * self.kernel[offset]
+            parts.append(torch.zeros_like(chunk).index_add(0, destination, contributions))
         return features + self.mix(torch.cat(parts))
 
 
