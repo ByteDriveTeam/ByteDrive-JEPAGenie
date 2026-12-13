@@ -1,7 +1,7 @@
 """训练 3DWS 点云自编码器，分视图释放解码图并支持精确续训。
 
 模块: src/training/world3d/encoder_decoder/engine.py
-依赖: numpy, torch, config, data.world3d, src.model.world3d.encoder_decoder
+依赖: torch, config, data.world3d, src.model.world3d.encoder_decoder, .cloud_batches
 读取配置: world3d_encoder_decoder
 对外接口: train, load_model
 """
@@ -10,15 +10,15 @@ import json
 from pathlib import Path
 from time import perf_counter
 
-import numpy as np
 import torch
 
 from config import project_path
 from data.world3d import CloudFrames, split_episodes
 from src.model.world3d.encoder_decoder import PointCloudAutoencoder
-from src.model.world3d.encoder_decoder.checks import validate_cloud
 from src.model.world3d.encoder_decoder.losses import (PointTargets, augmented_view, consistency_loss,
                                                       reconstruction_terms)
+
+from .cloud_batches import SAMPLING_KEYS, CloudOrder, cloud_loader
 
 
 VERSION = 9
@@ -60,14 +60,11 @@ def load_model(path, device="auto"):
     return model.to(select_device(device)).eval()
 
 
-def _batch(dataset, indices, device, sizes):
-    targets = []
-    for index in indices:
-        xyz, rgb, bounds = (torch.from_numpy(value) for value in dataset[int(index)])
-        validate_cloud(xyz, rgb, bounds)
-        targets.append(PointTargets(xyz.to(device=device, dtype=torch.float32), rgb.to(device), sizes,
-                                    bounds.to(device=device, dtype=torch.float32)))
-    return targets
+def _batch(batch, device, sizes):
+    xyz, rgb, bounds, lengths = batch
+    xyz, rgb, bounds = (value.to(device=device, non_blocking=value.is_pinned()) for value in (xyz, rgb, bounds))
+    return [PointTargets(points, colors, sizes, workspace) for points, colors, workspace in
+            zip(xyz.split(lengths), rgb.split(lengths), bounds, strict=True)]
 
 
 def _elapsed(device, start, name, profile):
@@ -137,23 +134,22 @@ def _accumulate(totals, report, count):
 
 
 @torch.no_grad()
-def _evaluate(model, dataset, settings, device):
-    if not len(dataset):
+def _evaluate(model, loader, settings, device):
+    if not len(loader.dataset):
         return None
     model.eval()
     totals = {}
-    for start in range(0, len(dataset), settings["batch_size"]):
-        ids = range(start, min(start + settings["batch_size"], len(dataset)))
-        targets = _batch(dataset, ids, device, model.sizes)
-        _accumulate(totals, _step(model, targets, settings, None), len(ids))
-    return {name: value / len(dataset) for name, value in totals.items()}
+    for batch in loader:
+        targets = _batch(batch, device, model.sizes)
+        _accumulate(totals, _step(model, targets, settings, None), len(targets))
+    return {name: value / len(loader.dataset) for name, value in totals.items()}
 
 
-def _atomic_checkpoint(path, model, optimizer, settings, manifest, progress, device):
+def _atomic_checkpoint(path, model, optimizer, settings, manifest, progress, device, sampling):
     state = {"version": VERSION, "kind": "world3d_encoder_decoder",
              "training_objective_version": TRAINING_OBJECTIVE_VERSION,
              "model": model.state_dict(), "optimizer": optimizer.state_dict(),
-             "settings": settings, "manifest": manifest, "progress": progress,
+             "settings": settings, "manifest": manifest, "progress": progress, "sampling": sampling,
              "cpu_rng": torch.get_rng_state(), "device": str(device),
              "device_rng": torch.cuda.get_rng_state(device) if device.type == "cuda" else None}
     temporary = path.with_suffix(".tmp")
@@ -185,7 +181,10 @@ def train(settings, resume=None):
     """保存五个完整 epoch 和一个滚动恢复点，恢复到下一个未消费批次。"""
     output = project_path(settings["output"])
     device = select_device(settings["device"])
+    if device.type == "cuda" and device.index is not None:
+        torch.cuda.set_device(device)
     manifest = split_episodes(settings["data"], settings["validation_fraction"], settings["seed"])
+    sampling = {key: settings[key] for key in SAMPLING_KEYS}
     saved = None
     if resume is not None:
         path = _latest(output) if resume == "latest" else project_path(resume)
@@ -195,11 +194,13 @@ def train(settings, resume=None):
         saved_channels = saved["settings"]["latent_channels"]
         if settings["latent_channels"] != saved_channels:
             raise ValueError(f"续训需设置 latent_channels: {saved_channels}，与检查点保持一致")
-        adjustable = {"output", "max_steps", "epochs", "checkpoint_every"}
+        adjustable = {"output", "max_steps", "epochs", "checkpoint_every", "num_workers", "prefetch_batches",
+                      "open_files_per_worker", *SAMPLING_KEYS}
         if any(settings[key] != saved["settings"][key] for key in settings if key not in adjustable):
             raise ValueError("续训配置与检查点不兼容")
         if saved["manifest"] != manifest or str(device) != saved["device"]:
             raise ValueError("续训要求相同的数据回合清单、采样帧和设备")
+        sampling = saved.get("sampling", {"shuffle_mode": "global"})
         if output == path.parent and path != _latest(output):
             raise ValueError("从较早的检查点恢复，请使用新的输出目录")
         if output != path.parent:
@@ -229,45 +230,58 @@ def train(settings, resume=None):
     report = None
     profile = {}
     limit = settings["max_steps"]
-    with CloudFrames(manifest["train"]) as training, CloudFrames(manifest["validation"]) as validation:
-        while progress["epoch"] < settings["epochs"] and (not limit or progress["step"] < limit):
-            model.train()
-            order = np.random.default_rng(settings["seed"] + progress["epoch"]).permutation(len(training))
-            start = progress["cursor"]
-            ids = order[start:start + settings["batch_size"]]
-            clock = perf_counter()
-            targets = _batch(training, ids, device, model.sizes)
-            report = _step(model, targets, settings, optimizer, profile)
-            _accumulate(progress["totals"], report, len(ids))
-            progress["cursor"] += len(ids)
-            progress["step"] += 1
-            progress["elapsed"] += perf_counter() - clock
-            if progress["cursor"] == len(training):
-                val = _evaluate(model, validation, settings, device)
-                progress["epoch"] += 1
-                progress["history"].append({"epoch": progress["epoch"], "step": progress["step"],
-                                            "train": {k: v / len(training) for k, v in progress["totals"].items()},
-                                            "validation": val, "train_seconds": progress["elapsed"]})
-                progress.update(cursor=0, totals={}, elapsed=0.0)
-                checkpoint_path = output / f"epoch_{progress['epoch']:06d}.pt"
-                _atomic_checkpoint(checkpoint_path, model, optimizer, settings, manifest, progress, device)
-                for expired in sorted(output.glob("epoch_[0-9]*.pt"))[:-5]:
-                    expired.unlink()
-                (output / "last.pt").unlink(missing_ok=True)
-                _write_metrics(output, progress)
-            elif progress["step"] % settings["checkpoint_every"] == 0 or progress["step"] == limit:
-                checkpoint_path = output / "last.pt"
-                _atomic_checkpoint(checkpoint_path, model, optimizer, settings, manifest, progress, device)
-                _write_metrics(output, progress)
+    with (CloudFrames(manifest["train"], open_files=settings["open_files_per_worker"]) as training,
+          CloudFrames(manifest["validation"]) as validation):
+        order = CloudOrder(training.ends, sampling)
+        train_batches = cloud_loader(training, settings, device, order)
+        val_batches = cloud_loader(validation, settings, device)
+        try:
+            while progress["epoch"] < settings["epochs"] and (not limit or progress["step"] < limit):
+                model.train()
+                order.reset(settings["seed"] + progress["epoch"], progress["cursor"])
+                clock = perf_counter()
+                for batch in train_batches:
+                    profile["data_wait"] = profile.get("data_wait", 0.0) + perf_counter() - clock
+                    targets = _batch(batch, device, model.sizes)
+                    report = _step(model, targets, settings, optimizer, profile)
+                    _accumulate(progress["totals"], report, len(targets))
+                    progress["cursor"] += len(targets)
+                    progress["step"] += 1
+                    progress["elapsed"] += perf_counter() - clock
+                    finished = progress["cursor"] == len(training)
+                    stopped = progress["step"] == limit
+                    if finished:
+                        val = _evaluate(model, val_batches, settings, device)
+                        progress["epoch"] += 1
+                        progress["history"].append({"epoch": progress["epoch"], "step": progress["step"],
+                                                    "train": {k: v / len(training) for k, v in progress["totals"].items()},
+                                                    "validation": val, "train_seconds": progress["elapsed"]})
+                        progress.update(cursor=0, totals={}, elapsed=0.0)
+                        checkpoint_path = output / f"epoch_{progress['epoch']:06d}.pt"
+                        _atomic_checkpoint(checkpoint_path, model, optimizer, settings, manifest, progress, device, sampling)
+                        for expired in sorted(output.glob("epoch_[0-9]*.pt"))[:-5]:
+                            expired.unlink()
+                        (output / "last.pt").unlink(missing_ok=True)
+                        _write_metrics(output, progress)
+                    elif stopped or progress["step"] % settings["checkpoint_every"] == 0:
+                        checkpoint_path = output / "last.pt"
+                        _atomic_checkpoint(checkpoint_path, model, optimizer, settings, manifest, progress, device, sampling)
+                        _write_metrics(output, progress)
+                    if stopped:
+                        break
+                    clock = perf_counter()
+        finally:
+            del train_batches
         if progress["cursor"]:
-            partial_validation = _evaluate(model, validation, settings, device)
+            partial_validation = _evaluate(model, val_batches, settings, device)
         else:
             partial_validation = progress["history"][-1]["validation"] if progress["history"] else None
     if not checkpoint_path.exists():
         checkpoint_path = _latest(output)
     _write_metrics(output, progress)
     result = {"checkpoint": str(checkpoint_path), "step": progress["step"], "epoch": progress["epoch"],
-              "device": str(device), "train": report, "validation": partial_validation, "seconds": profile}
+              "device": str(device), "train": report, "validation": partial_validation, "seconds": profile,
+              "sampling": sampling}
     if device.type == "cuda":
         result.update(peak_allocated_bytes=torch.cuda.max_memory_allocated(device),
                       peak_reserved_bytes=torch.cuda.max_memory_reserved(device))

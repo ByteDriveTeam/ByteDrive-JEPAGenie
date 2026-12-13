@@ -727,6 +727,21 @@ def test_epoch_rotation_mid_epoch_resume_and_reload(tmp_path):
     assert load_model(previous_objective, "cpu").decoder_input.in_channels == 16
     with pytest.raises(ValueError, match="训练目标与当前版本不兼容"):
         train(cfg, resume=previous_objective)
+    old_settings = {**cfg, "shuffle_mode": "global", "num_workers": 0, "output": str(tmp_path / "old-sampling")}
+    before = train(old_settings)
+    state = torch.load(before["checkpoint"], weights_only=True)
+    del state["sampling"]
+    for key in ("shuffle_mode", "shuffle_block_frames", "shuffle_buffer_blocks", "num_workers", "prefetch_batches",
+                "open_files_per_worker"):
+        del state["settings"][key]
+    torch.save(state, before["checkpoint"])
+    after = train({**old_settings, "shuffle_mode": "episode_blocks", "max_steps": 2}, resume="latest")
+    comparison = train({**old_settings, "max_steps": 2, "output": str(tmp_path / "global-sampling")})
+    assert after["sampling"] == {"shuffle_mode": "global"}
+    resumed_state, baseline_state = (torch.load(result["checkpoint"], weights_only=True)
+                                     for result in (after, comparison))
+    assert torch.equal(resumed_state["cpu_rng"], baseline_state["cpu_rng"])
+    assert all(torch.equal(value, baseline_state["model"][key]) for key, value in resumed_state["model"].items())
     legacy = tmp_path / "legacy.pt"
     torch.save({"kind": "world3d_encoder_decoder", "version": 8}, legacy)
     with pytest.raises(ValueError, match="版本 8.*当前版本为 v9"):

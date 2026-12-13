@@ -420,6 +420,12 @@ world3d_encoder_decoder:
   seed: 0
   epochs: 100
   batch_size: 8
+  num_workers: 4
+  prefetch_batches: 2  # 每个 worker 的预取批次数
+  open_files_per_worker: 16
+  shuffle_mode: episode_blocks  # 也可使用 global 全局混洗
+  shuffle_block_frames: 64
+  shuffle_buffer_blocks: 8
   max_steps: 0  # 0 表示由 epoch 数决定
   checkpoint_every: 10
   validation_fraction: 0.1
@@ -456,6 +462,8 @@ world3d_world_model:
   output: output/training/3dws-world-model
   device: auto
   encoding_batch_size: 4
+  latent_residency: auto  # auto 优先 CUDA，其次 RAM 和 mmap；host 从 RAM 开始；mmap 直接映射
+  latent_ram_fraction: 0.5  # 可用于常驻 latent 的可用物理内存比例
   seed: 0
   epochs: 100  # 当前手动选择阶段的轮数
   batch_size: 2

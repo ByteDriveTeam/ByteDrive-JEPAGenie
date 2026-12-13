@@ -22,6 +22,10 @@ The coordinate loss finds local nearest neighbors in both directions. Multiple p
 
 Inference accepts autoencoder v9 checkpoints. Resuming training requires objective v5 and matching training settings. Train v9 from the original point-cloud archives with `train-3dws-encoder-decoder`, then generate a v4 latent cache from the trained encoder and train the predictor from stage 1. Newly generated v4 caches include the encoder implementation revision in their identity. Existing v4 manifests remain usable with their original predictor training runs. See the [training dependencies](../usage/setup.md#training-dependencies) and [default settings](../../config/default.yaml).
 
+Training shuffles episode blocks of 64 frames and mixes frames across each group of eight blocks. Four persistent workers prefetch two batches each and retain up to 16 archive handles per worker. CUDA uses pinned host batches and asynchronous transfer. Set `world3d_encoder_decoder.num_workers` to `0` for synchronous loading, or set `shuffle_mode` to `global` for a global permutation in a new run. Resume restores the saved sampling strategy and the number of samples consumed by completed optimizer steps. Earlier objective-v5 checkpoints use the original global permutation on resume.
+
+Training shuffles episode blocks of 64 frames and mixes frames across each group of eight blocks. Four persistent workers prefetch two batches each and retain up to 16 archive handles per worker. CUDA uses pinned host batches and asynchronous transfer. Set `world3d_encoder_decoder.num_workers` to `0` for synchronous loading, or set `shuffle_mode` to `global` for a global permutation in a new run. Resume restores the saved sampling strategy and the number of samples consumed by completed optimizer steps. Earlier objective-v5 checkpoints use the original global permutation on resume.
+
 ```powershell
 .\.venv\Scripts\python.exe -B -m src.cli train-3dws-encoder-decoder --data output/3dworldsimulator --output output/training/3dws-encoder-decoder --device cpu
 ```

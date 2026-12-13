@@ -9,6 +9,7 @@
 from contextlib import AbstractContextManager
 from itertools import accumulate
 from bisect import bisect_right
+from collections import OrderedDict
 
 import h5py
 import numpy as np
@@ -71,13 +72,16 @@ def split_episodes(path, validation_fraction, seed):
 
 
 class CloudFrames(AbstractContextManager):
-    """按冻结索引读取，每个数据集最多保留一个打开的归档。"""
+    """按冻结索引读取；每个进程独立打开并管理归档。"""
 
-    def __init__(self, episodes):
+    def __init__(self, episodes, *, open_files=1):
         self.episodes = episodes
         self.ends = list(accumulate(len(entry["frames"]) for entry in episodes))
-        self.archive = None
-        self.current = None
+        self.open_files = open_files
+        self._archives = OrderedDict()
+
+    def __getstate__(self):
+        return {**self.__dict__, "_archives": OrderedDict()}
 
     def __len__(self):
         return self.ends[-1] if self.ends else 0
@@ -88,16 +92,17 @@ class CloudFrames(AbstractContextManager):
         number = bisect_right(self.ends, index)
         entry = self.episodes[number]
         frame = entry["frames"][index - (self.ends[number-1] if number else 0)]
-        if self.current != number or self.archive is None:
-            self.close()
-            self.archive = ArrayArchiveReader(entry["path"])
-            self.current = number
-        return self.archive.array(frame, XYZ), self.archive.array(frame, RGB), np.array(entry["bounds"], np.float32)
+        if number not in self._archives:
+            if len(self._archives) == self.open_files:
+                self._archives.popitem(last=False)[1].close()
+            self._archives[number] = ArrayArchiveReader(entry["path"])
+        self._archives.move_to_end(number)
+        archive = self._archives[number]
+        return archive.array(frame, XYZ), archive.array(frame, RGB), np.array(entry["bounds"], np.float32)
 
     def close(self):
-        if self.archive is not None:
-            self.archive.close()
-            self.archive = None
+        while self._archives:
+            self._archives.popitem()[1].close()
 
     def __exit__(self, *_exc):
         self.close()

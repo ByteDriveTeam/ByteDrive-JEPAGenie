@@ -79,9 +79,12 @@ def stream_group(model, dataset, group, active, microbatch, device, precision, t
             chunks = [group[lane] for lane in batch]
             warm = bool(chunks[0].age)
             read_history = teacher_forcing or not warm
-            loaded = [dataset.read_chunk(chunk.episode, chunk.start, chunk.steps, include_history=read_history)
-                      for chunk in chunks]
-            frames, actions = (torch.from_numpy(np.stack(values)).to(device) for values in zip(*loaded, strict=True))
+            if getattr(dataset, "packed", None) is not None:
+                frames, actions = dataset.read_batch(chunks, device, include_history=read_history)
+            else:
+                loaded = [dataset.read_chunk(chunk.episode, chunk.start, chunk.steps, include_history=read_history)
+                          for chunk in chunks]
+                frames, actions = (torch.from_numpy(np.stack(values)).to(device) for values in zip(*loaded, strict=True))
             states = [active[lane] for lane in batch] if warm else []
             memory = tuple(torch.stack(values) for values in zip(*(state[0] for state in states))) if warm else None
             if read_history:

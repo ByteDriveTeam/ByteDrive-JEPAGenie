@@ -126,7 +126,7 @@
 
 - `config/checks/world3d_encoder_decoder.py` — 校验点云自编码器的网格、Gaussian 候选数、增强、损失和训练设置。
 - `data/world3d/__init__.py` — 导出 3DWS 回合划分与点云帧读取接口。
-- `data/world3d/point_clouds.py` — 发现完整 3DWS 点云回合，按种子分组划分并逐帧读取成对 XYZ 和 RGB。
+- `data/world3d/point_clouds.py` — 发现并划分完整点云回合，通过进程内归档句柄缓存读取成对 XYZ 和 RGB。
 - `src/model/world3d/__init__.py` — 标识 3DWS 模型包。
 - `src/model/world3d/encoder_decoder/__init__.py` — 导出点云自编码器、稠密解码结果和归一化接口。
 - `src/model/world3d/encoder_decoder/checks/__init__.py` — 校验点云、latent 与解码工作区输入。
@@ -135,22 +135,26 @@
 - `src/model/world3d/encoder_decoder/losses.py` — 计算四级占用、局部双向最近邻、近邻 Gaussian 颜色与连续性及双视图半均方误差。
 - `src/training/world3d/__init__.py` — 标识 3DWS 训练组件包。
 - `src/training/world3d/encoder_decoder/__init__.py` — 导出点云自编码器训练、设备选择和检查点加载接口。
-- `src/training/world3d/encoder_decoder/engine.py` — 管理分视图反传、验证、检查点轮换和同训练目标的断点恢复。
+- `src/training/world3d/encoder_decoder/cloud_batches.py` — 管理点云分块混洗、变长组批与并行预取。
+- `src/training/world3d/encoder_decoder/engine.py` — 管理预取批次、分视图反传、验证、检查点及采样游标恢复。
 - `tests/world3d/test_encoder_decoder.py` — 验证分级近邻、共享稀疏规则表、Gaussian 粗筛、分图反传、模型空间契约与确定性 CPU 续训。
 
 ## 3DWS 动作条件预测器
 
 - `config/checks/world3d_world_model.py` — 定义阶段预测步数，校验预测器架构和流式训练配置。
-- `data/world3d/latent_windows.py` — 对齐双臂命令和点云帧，发布逐回合 v4 latent 缓存并读取连续段内的训练块。
+- `data/world3d/latent_windows.py` — 对齐命令和点云帧、发布逐回合 v4 缓存并构造连续窗口和批次。
+- `data/world3d/latent_pack.py` — 原子构建共享连续 latent 缓存，提供映射、常驻或页锁定组批。
 - `src/model/world3d/world_model/__init__.py` — 导出双臂动作条件预测器。
 - `src/model/world3d/world_model/checks/__init__.py` — 校验历史 latent 和双臂条件的输入形状。
 - `src/model/world3d/world_model/model.py` — 实现全时空因果注意力、联合时空 RoPE、Fourier 动作编码、两级记忆和 RMSNorm 预测头。
 - `src/training/precision.py` — 共享 FP32 算术作用域及保持有效批量的显存选批逻辑。
 - `src/training/world3d/world_model/__init__.py` — 导出离线编码、训练和推理加载接口。
-- `src/training/world3d/world_model/engine.py` — 管理带编码实现身份的离线缓存、四阶段训练、流式续训及验证。
+- `src/training/world3d/world_model/engine.py` — 管理离线编码与共享缓存、四阶段训练、流式续训及验证。
+- `src/training/world3d/world_model/latent_residency.py` — 估算可用内存并选择 CUDA、RAM 或内存映射驻留层级。
 - `src/training/world3d/world_model/rollout.py` — 实现教师强制、自回归、按体素 RMS 加噪、分段反传及显存探测。
 - `src/training/world3d/world_model/stream.py` — 将连续轨迹切块，调度活跃流、微批和跨更新的模型状态。
 - `tests/world3d/test_world_model.py` — 验证预测器默认维度、时空掩码、RoPE 与内容头、记忆、激活检查点、v4 缓存和 CPU 四阶段续训。
+- `tests/world3d/test_training_io.py` — 验证连续缓存发布、读值、容量回退和点云多进程预取。
 
 ## README 主题文档
 

@@ -3,7 +3,8 @@
 模块: data/world3d/latent_windows.py
 依赖: h5py, numpy, scipy, config, data.ArrayArchiveReader
 读取配置: 归档帧率与 world3d_world_model.encoding_batch_size（经参数传入）
-对外接口: action_conditions, cache_episode, publish_manifest, load_manifest, LatentWindows
+对外接口: action_conditions, cache_episode, publish_manifest, load_manifest, read_shard_index,
+          validate_window_index, LatentWindows
 """
 
 from bisect import bisect_right
@@ -224,9 +225,9 @@ def load_manifest(path):
 
 
 class LatentWindows(AbstractContextManager):
-    """按所需预测步数读取窗口，只保留一个打开的回合文件。"""
+    """按阶段生成窗口和连续段索引，并读取对应的 latent 和动作。"""
 
-    def __init__(self, root, episodes, stage, shape, *, settings=None):
+    def __init__(self, root, episodes, stage, shape, *, settings=None, packed=None):
         if type(stage) is not int or not 1 <= stage <= STAGE_COUNT:
             raise ValueError("需要阶段 1–4")
         if settings is None:
@@ -237,25 +238,23 @@ class LatentWindows(AbstractContextManager):
         self.runs = []
         self.archive = None
         self.current = None
+        self.packed = packed
         for episode in episodes:
             path = root / episode["file"]
-            with h5py.File(path, "r") as handle:
-                rows = handle["windows"][:]
-                count = len(handle["frame_index"])
-                if (handle.attrs.get("identity") != episode["shard"]
-                        or handle["latents"].shape != (count, *shape)
-                        or handle["latents"].dtype != np.float32
-                        or handle["conditions"].shape != (count, 2, ACTION_CONDITION_DIM)):
-                    raise ValueError(f"latent 缓存形状无效: {path}")
-                lengths = _window_lengths(rows, count, path)
-                if [int((lengths >= n).sum()) for n in WINDOW_COUNTS_AT] != episode["windows"]:
-                    raise ValueError(f"latent 缓存窗口数与 manifest 不符: {path}")
-                starts = rows[lengths >= horizon, 0].astype(np.int64)
-                if len(starts):
-                    for position in np.flatnonzero(np.r_[True, np.diff(rows[:, 0]) != 1]):
-                        if lengths[position] >= horizon:
-                            self.runs.append((len(self.episodes), int(rows[position, 0]), int(lengths[position])))
-                    self.episodes.append((path, starts))
+            if packed is None:
+                with h5py.File(path, "r") as handle:
+                    count, rows = read_shard_index(handle, episode, shape)
+                source = path
+            else:
+                offset, count, rows = packed.episode(episode["shard"])
+                source = (offset, offset + count)
+            lengths = validate_window_index(rows, count, episode, path)
+            starts = rows[lengths >= horizon, 0].astype(np.int64)
+            if len(starts):
+                for position in np.flatnonzero(np.r_[True, np.diff(rows[:, 0]) != 1]):
+                    if lengths[position] >= horizon:
+                        self.runs.append((len(self.episodes), int(rows[position, 0]), int(lengths[position])))
+                self.episodes.append((source, starts))
         self.ends = list(accumulate(len(starts) for _, starts in self.episodes))
 
     def __len__(self):
@@ -271,19 +270,53 @@ class LatentWindows(AbstractContextManager):
 
     def read_chunk(self, number, start, steps, *, include_history=True):
         """按回合和有效段内位置读取目标、动作及所需的真实历史。"""
+        first_target = start + HISTORY_FRAMES
+        stop = first_target + steps
+        first_frame = start if include_history else first_target
+        if self.packed is not None:
+            frames, actions = self._packed_slices(number, start, steps, include_history)
+            return self.packed.latents[frames].copy(), self.packed.conditions[actions].copy()
         if self.current != number:
             self.__exit__()
             path, _ = self.episodes[number]
             self.archive = h5py.File(path, "r")
             self.current = number
-        first_target = start + HISTORY_FRAMES
-        stop = first_target + steps
         actions = self.archive["conditions"][first_target - 1:stop - 1]
-        first_frame = start if include_history else first_target
         return self.archive["latents"][first_frame:stop], actions
+
+    def _packed_slices(self, number, start, steps, include_history):
+        offset, end = self.episodes[number][0]
+        target = offset + start + HISTORY_FRAMES
+        begin = offset + start if include_history else target
+        return slice(begin, min(end, target + steps)), slice(target - 1, min(end, target + steps - 1))
+
+    def read_batch(self, chunks, device, *, include_history):
+        """从共享缓存直接在目标层级组批。"""
+        slices = [self._packed_slices(chunk.episode, chunk.start, chunk.steps, include_history) for chunk in chunks]
+        frames, actions = zip(*slices, strict=True)
+        return self.packed.batch(frames, actions, device)
 
     def __exit__(self, *_exc):
         if self.archive is not None:
             self.archive.close()
             self.archive = None
             self.current = None
+
+
+def read_shard_index(handle, episode, shape):
+    """验证 v4 分片身份与数组布局，返回帧数和窗口索引。"""
+    count = len(handle["frame_index"])
+    if (handle.attrs.get("identity") != episode["shard"]
+            or handle["latents"].shape != (count, *shape) or handle["latents"].dtype != np.float32
+            or handle["conditions"].shape != (count, 2, ACTION_CONDITION_DIM)
+            or handle["conditions"].dtype != np.float32):
+        raise ValueError(f"latent 缓存形状、类型或身份无效: {handle.filename}")
+    return count, handle["windows"][:]
+
+
+def validate_window_index(rows, count, episode, path):
+    """检查分片或连续缓存索引是否匹配清单中的窗口计数。"""
+    lengths = _window_lengths(rows, count, path)
+    if [int((lengths >= n).sum()) for n in WINDOW_COUNTS_AT] != episode["windows"]:
+        raise ValueError(f"latent 缓存窗口数与 manifest 不符: {path}")
+    return lengths

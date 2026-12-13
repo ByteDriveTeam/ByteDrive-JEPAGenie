@@ -22,6 +22,10 @@ Encoder 将每个视图的点云打包，通过带批索引的体素键隔离样
 
 推理使用自编码器 v9 检查点，续训要求训练目标 v5 及匹配的训练配置。使用 `train-3dws-encoder-decoder` 从原始点云归档训练 v9，再用训练得到的 Encoder 生成 v4 latent 缓存，并从第 1 阶段训练预测器。新生成的 v4 缓存身份包含编码实现修订号，已有 v4 manifest 可用于原预测器训练链。参见[训练依赖](../usage/setup.zh-CN.md#训练依赖)和[默认配置](../../config/default.yaml)。
 
+训练默认打乱每回合的 64 帧块，再混洗每组 8 块内的帧。4 个持久 worker 各预取 2 批并保留至多 16 个归档句柄。CUDA 使用页锁定批次和异步传输。`world3d_encoder_decoder.num_workers: 0` 使用同步加载，新训练可用 `shuffle_mode: global` 选择全局置换。续训恢复检查点中的采样策略及已完成优化步骤消费的样本数。早期训练目标 v5 检查点按原全局置换续训。
+
+训练默认打乱每回合的 64 帧块，再混洗每组 8 块内的帧。4 个持久 worker 各预取 2 批并保留至多 16 个归档句柄。CUDA 使用页锁定批次和异步传输。`world3d_encoder_decoder.num_workers: 0` 使用同步加载，新训练可用 `shuffle_mode: global` 选择全局置换。续训恢复检查点中的采样策略及已完成优化步骤消费的样本数。早期训练目标 v5 检查点按原全局置换续训。
+
 ```powershell
 .\.venv\Scripts\python.exe -B -m src.cli train-3dws-encoder-decoder --data output/3dworldsimulator --output output/training/3dws-encoder-decoder --device cpu
 ```

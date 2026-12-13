@@ -18,6 +18,14 @@
 
 打包 Encoder 生成的 v4 缓存身份另含 `encoding_revision: 1`。原 v4 manifest 可直接用在对应的预测器训练链。同一训练链应使用同一个 manifest。
 
+预测器训练从 `packed-v1/<manifest 名称>/` 读取派生缓存。准备命令或使用已有 manifest 的第一次训练逐回合解压 v4 分片，生成连续的 `latents.npy` 和 `conditions.npy`、窗口数组 `windows.npy` 以及每回合帧和窗口偏移 `index.json`。派生缓存按 manifest 身份加锁构建并原子发布。同一 manifest 的训练集、验证集和四个阶段共享一份连续缓存。原 manifest 仍是检查点中的数据身份。
+
+连续 FP32 数组以只读方式映射。默认先检查目标 CUDA 设备能否同时容纳数组和训练峰值，包括当前阶段需要的精度、微批、优化器和跨块状态。显存不足时检查 RAM，默认上限为实时可用物理内存的一半。两层均不足时从映射按批读取。CUDA 常驻直接在设备上组批，主机读取路径只传输当前微批。训练 JSON 的 `latent_io` 提供驻留层级、数组字节数、缓存路径、复用状态和回退原因。损坏的派生缓存可将对应的 `packed-v1` 单 manifest 目录移开后重新构建。
+
+预测器训练从 `packed-v1/<manifest 名称>/` 读取派生缓存。准备命令或使用已有 manifest 的第一次训练逐回合解压 v4 分片，生成连续的 `latents.npy` 和 `conditions.npy`、窗口数组 `windows.npy` 以及每回合帧和窗口偏移 `index.json`。派生缓存按 manifest 身份加锁构建并原子发布。同一 manifest 的训练集、验证集和四个阶段共享一份连续缓存。原 manifest 仍是检查点中的数据身份。
+
+连续 FP32 数组以只读方式映射。默认先检查目标 CUDA 设备能否同时容纳数组和训练峰值，包括当前阶段需要的精度、微批、优化器和跨块状态。显存不足时检查 RAM，默认上限为实时可用物理内存的一半。两层均不足时从映射按批读取。CUDA 常驻直接在设备上组批，主机读取路径只传输当前微批。训练 JSON 的 `latent_io` 提供驻留层级、数组字节数、缓存路径、复用状态和回退原因。损坏的派生缓存可将对应的 `packed-v1` 单 manifest 目录移开后重新构建。
+
 训练与常规验证从每条至少包含一个完整阶段窗口的连续段生成有序流。块间的预测目标互不重叠，连续段末尾的短块仍参与监督。教师强制为每块读取真实历史，开环训练从每条流的首块读取真实历史，后续各块只读取当前动作及监督目标。训练结果中的 `train_windows` 和 `validation_windows` 统计实际分块，准备命令的 `windows_by_stage` 仍统计缓存的完整滑窗起点。
 
 [原始回合字段](world3d-modalities.md) · [预测器结构与训练参考](../models/3dws-predictor-reference.md)

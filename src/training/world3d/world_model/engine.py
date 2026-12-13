@@ -1,7 +1,7 @@
 """准备冻结 Encoder 缓存并流式训练、验证和恢复 3DWS 预测器。
 
 模块: src/training/world3d/world_model/engine.py
-依赖: numpy, torch, config, data.world3d, src.model.world3d, src.training.world3d.encoder_decoder
+依赖: numpy, torch, config, data.world3d, src.model.world3d, src.training.world3d.encoder_decoder, .latent_residency
 读取配置: world3d_world_model
 对外接口: prepare, train, load_model
 """
@@ -18,11 +18,13 @@ import torch
 
 from config import project_path
 from config.checks.world3d_world_model import HISTORY_FRAMES, STAGE_COUNT, TEACHER_FORCING_STAGES, rollout_steps
+from data.world3d.latent_pack import PackedLatents, ensure_pack
 from data.world3d.latent_windows import LatentWindows, cache_episode, load_manifest, publish_manifest
 from data.world3d.point_clouds import cloud_episodes, split_episode_groups
 from src.model.world3d.world_model import WorldModel
 from src.training.world3d.encoder_decoder import load_model as load_encoder, select_device
 
+from .latent_residency import place_latents
 from .rollout import calibrate_batch, epoch_precision, noisy_history
 from .stream import StreamSchedule, stream_group
 
@@ -76,8 +78,13 @@ def prepare(settings):
         raise ValueError("未找到连续对齐的点云与有效双臂命令窗口。"
                          "一步训练需要连续 9 帧彩色点云和第 7、8 帧的有效双臂命令。")
     manifest = publish_manifest(root, identity, entries)
+    _, manifest_data = load_manifest(manifest)
+    directory, packed_reused = ensure_pack(manifest, manifest_data)
+    with PackedLatents(directory, manifest, manifest_data) as packed:
+        packed_bytes = packed.nbytes
     return {"manifest": str(manifest), "episodes": len(entries), "reused": hits, "skipped": skipped,
-            "windows_by_stage": window_counts.tolist()}
+            "windows_by_stage": window_counts.tolist(), "packed_cache": str(directory),
+            "packed_reused": packed_reused, "packed_bytes": packed_bytes}
 
 
 def _load(path):
@@ -317,8 +324,10 @@ def train(settings, stage, resume=None, init_from=None):
     same_output = bool(resume and checkpoint == output / "last.pt")
     effective = settings["batch_size"] * settings["accumulation_steps"]
     limit = settings["max_steps"]
-    with (LatentWindows(path.parent, splits["train"], stage, shape, settings=settings) as training,
-          LatentWindows(path.parent, splits["validation"], stage, shape, settings=settings) as validation,
+    cache_directory, cache_reused = ensure_pack(path, manifest)
+    with (PackedLatents(cache_directory, path, manifest) as packed,
+          LatentWindows(path.parent, splits["train"], stage, shape, settings=settings, packed=packed) as training,
+          LatentWindows(path.parent, splits["validation"], stage, shape, settings=settings, packed=packed) as validation,
           ExitStack() as run):
         schedule = StreamSchedule(training.runs, horizon, effective, settings["stream_chunks"])
         validation_schedule = StreamSchedule(validation.runs, horizon, effective, settings["stream_chunks"])
@@ -327,6 +336,9 @@ def train(settings, stage, resume=None, init_from=None):
         if same_output:
             run.enter_context(_lock_output(output))
         progress, active = _restore(checkpoint, resume, contract, model, optimizer, device)
+        latent_io = place_latents(packed, model, optimizer, lambda: training[0], settings, stage, device, progress,
+                                  max(len(schedule.lanes), len(validation_schedule.lanes)))
+        latent_io.update(path=str(cache_directory), reused=cache_reused)
         if not same_output:
             output.mkdir(parents=True, exist_ok=False)
             run.enter_context(_lock_output(output))
@@ -367,4 +379,4 @@ def train(settings, stage, resume=None, init_from=None):
             "epoch": progress["epoch"], "device": str(device), "train_windows": schedule.windows,
             "validation_windows": validation_schedule.windows, "train": training_report,
             "validation": progress["partial_validation"] if partial else row.get("validation"),
-            "long_validation": row.get("long_validation")}
+            "long_validation": row.get("long_validation"), "latent_io": latent_io}

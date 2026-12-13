@@ -604,7 +604,10 @@ def test_archive_windows_stop_at_source_gaps(tmp_path, gap, first_steps, second_
     np.testing.assert_array_equal(_window_lengths(rows, len(indices), path), expected_lengths)
 
 
-def test_prepare_cache_and_train_four_stages(tmp_path):
+def test_prepare_cache_and_train_four_stages(tmp_path, monkeypatch):
+    from src.training.world3d.world_model import latent_residency
+
+    monkeypatch.setattr(latent_residency, "_available_ram", lambda: 10**8)
     config = load_config()
     data = tmp_path / "data"
     data.mkdir()
@@ -630,6 +633,7 @@ def test_prepare_cache_and_train_four_stages(tmp_path):
     assert prepared["windows_by_stage"] == [26, 26, 26, 10]
     reused = prepare({**settings, "stage4_rollout_steps": 17, "dim": 96})
     assert reused["reused"] == 2 and reused["manifest"] == prepared["manifest"]
+    assert not prepared["packed_reused"] and reused["packed_reused"]
     assert reused["windows_by_stage"] == [26, 26, 26, 8]
     path, manifest = load_manifest(prepared["manifest"])
     assert manifest["version"] == 4 and manifest["encoder"]["latent_channels"] == 64
@@ -658,18 +662,22 @@ def test_prepare_cache_and_train_four_stages(tmp_path):
         assert len(windows) == 4 and frames.shape[0] == 25 and actions.shape[0] == 17
         np.testing.assert_allclose(actions[-1], action_conditions(_command(25), _command(26), bounds))
     settings.update(manifest=prepared["manifest"], output=str(tmp_path / "stage1"), max_steps=1)
+    Path(prepared["packed_cache"]).rename(tmp_path / "packed-before-training")
     first = train(settings, 1)
+    assert not first["latent_io"]["reused"]
     assert first["validation_windows"] == 3 and len(first["validation"]["per_step"]) == 8
     assert first["validation"]["per_step_counts"] == [3] * 4 + [2] * 4
     second = {**settings, "output": str(tmp_path / "stage2"), "max_steps": 2}
     with pytest.raises(ValueError, match="阶段迁移要求.*同架构"):
         train({**second, "no_rope_heads": 1}, 2, init_from=first["checkpoint"])
-    interrupted = train(second, 2, init_from=first["checkpoint"])
+    interrupted = train({**second, "latent_residency": "mmap"}, 2, init_from=first["checkpoint"])
+    assert interrupted["latent_io"]["residency"] == "mmap"
     state = torch.load(interrupted["checkpoint"], weights_only=True)
     assert state["streams"] and state["streams"][0][1:] == (None, None)
     with pytest.raises(ValueError, match="续训要求.*模型"):
         train({**second, "no_rope_heads": 1}, 2, resume="latest")
     continued = train({**second, "max_steps": 4}, 2, resume="latest")
+    assert continued["latent_io"]["residency"] == "ram"
     baseline = train({**second, "output": str(tmp_path / "baseline"), "max_steps": 4},
                      2, init_from=first["checkpoint"])
     a, b = (torch.load(run["checkpoint"], weights_only=True) for run in (continued, baseline))

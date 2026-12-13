@@ -37,7 +37,7 @@ def validate_world_model(settings):
     if type(settings["activation_checkpointing"]) is not bool:
         raise ValueError(f"{prefix}.activation_checkpointing: 必须为布尔值")
     for key in ("rope_base", "learning_rate", "weight_decay", "clip_grad",
-                "validation_fraction", "noise_max", "noise_ramp_fraction", "memory_fraction"):
+                "validation_fraction", "noise_max", "noise_ramp_fraction", "memory_fraction", "latent_ram_fraction"):
         value = settings[key]
         if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
             raise ValueError(f"{prefix}.{key}: 必须为有限非负数")
@@ -49,6 +49,8 @@ def validate_world_model(settings):
         raise ValueError(f"{prefix}: 噪声上限须在 [0,0.25]，升幅比例须在 (0,1)")
     if not 0 < settings["memory_fraction"] < 1 or type(settings["adaptive_batch"]) is not bool:
         raise ValueError(f"{prefix}: 显存预算比例须在 (0,1)，自动批量开关须为布尔值")
+    if not 0 < settings["latent_ram_fraction"] < 1 or settings["latent_residency"] not in ("auto", "host", "mmap"):
+        raise ValueError(f"{prefix}: latent_ram_fraction 须在 (0,1)，latent_residency 需要 auto、host 或 mmap")
     tails = settings["fp32_epochs"]
     if (not isinstance(tails, list) or len(tails) != STAGE_COUNT
             or any(type(tail) is not int or tail < 0 for tail in tails)):

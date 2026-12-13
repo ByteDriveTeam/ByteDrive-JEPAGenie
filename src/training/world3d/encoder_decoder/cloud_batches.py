@@ -1,0 +1,73 @@
+"""为变长点云生成可续训的批次并并行预取。
+
+模块: src/training/world3d/encoder_decoder/cloud_batches.py
+依赖: numpy, torch, src.model.world3d.encoder_decoder.checks
+读取配置: world3d_encoder_decoder（经参数传入）
+对外接口: SAMPLING_KEYS, CloudOrder, cloud_loader
+"""
+
+from itertools import pairwise
+
+import numpy as np
+import torch
+from torch.utils.data import DataLoader, Sampler
+
+from src.model.world3d.encoder_decoder.checks import validate_cloud
+
+
+SAMPLING_KEYS = ("shuffle_mode", "shuffle_block_frames", "shuffle_buffer_blocks")
+
+
+class CloudOrder(Sampler):
+    """在主进程冻结当轮顺序，按已完成的样本游标迭代。"""
+
+    def __init__(self, ends, strategy):
+        self.ends = ends
+        self.strategy = strategy
+        self.indices = np.empty(0, dtype=np.int64)
+
+    def reset(self, seed, cursor):
+        rng = np.random.default_rng(seed)
+        if self.strategy["shuffle_mode"] == "global":
+            order = rng.permutation(self.ends[-1])
+        else:
+            block = self.strategy["shuffle_block_frames"]
+            buffer = self.strategy["shuffle_buffer_blocks"]
+            ranges = [(start, min(start + block, end)) for begin, end in pairwise((0, *self.ends))
+                      for start in range(begin, end, block)]
+            blocks = rng.permutation(len(ranges))
+            groups = []
+            for position in range(0, len(blocks), buffer):
+                indices = np.concatenate([np.arange(*ranges[index]) for index in blocks[position:position + buffer]])
+                rng.shuffle(indices)
+                groups.append(indices)
+            order = np.concatenate(groups)
+        self.indices = order[cursor:]
+
+    def __len__(self):
+        return len(self.indices)
+
+    def __iter__(self):
+        return (int(index) for index in self.indices)
+
+
+def _collate(clouds):
+    xyz, rgb, bounds, lengths = [], [], [], []
+    for cloud in clouds:
+        points, colors, workspace = (torch.from_numpy(values) for values in cloud)
+        validate_cloud(points, colors, workspace)
+        xyz.append(points.float())
+        rgb.append(colors)
+        bounds.append(workspace)
+        lengths.append(len(points))
+    return torch.cat(xyz), torch.cat(rgb), torch.stack(bounds), lengths
+
+
+def cloud_loader(dataset, settings, device, sampler=None):
+    """返回支持 Windows spawn、页锁定和独立随机流的点云加载器。"""
+    workers = settings["num_workers"] if sampler is not None else 0
+    options = {"multiprocessing_context": "spawn", "prefetch_factor": settings["prefetch_batches"],
+               "persistent_workers": True} if workers else {}
+    generator = torch.Generator().manual_seed(settings["seed"])
+    return DataLoader(dataset, batch_size=settings["batch_size"], sampler=sampler, num_workers=workers,
+                      pin_memory=device.type == "cuda", collate_fn=_collate, generator=generator, **options)
