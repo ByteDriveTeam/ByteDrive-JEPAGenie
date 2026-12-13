@@ -1,4 +1,4 @@
-"""编码彩色点云并从稠密 latent 解码全网格带纹理 3D Gaussian。
+"""打包编码彩色点云并从稠密 latent 解码带纹理的 3D Gaussian。
 
 模块: src/model/world3d/encoder_decoder/model.py
 依赖: torch, .sparse, .checks
@@ -15,7 +15,7 @@ from torch import nn
 from torch.nn import functional as F
 
 from .checks import validate_cloud, validate_decode_bounds, validate_latent
-from .sparse import (PointBlock, SparseBlock, SparseDownsample, flat_index, grid_coordinates,
+from .sparse import (PointBlock, SparseBlock, SparseDownsample, flat_index, grid_coordinates, mean_by_index,
                      point_neighborhood, pool_points, voxel_coordinates)
 
 
@@ -105,6 +105,9 @@ class DenseBlock(nn.Module):
 class PointCloudAutoencoder(nn.Module):
     """仅用 RGB 点云学习逐体素 RMS 归一化的稠密 latent。"""
 
+    # 离线缓存按编码实现区分分片，模型权重仍沿用 v9。
+    encoding_revision = 1
+
     def __init__(self, settings):
         super().__init__()
         self.settings = settings
@@ -143,20 +146,23 @@ class PointCloudAutoencoder(nn.Module):
         phase = xyz[..., None] * self.frequencies
         return torch.cat((phase.sin(), phase.cos()), dim=-1).flatten(-2)
 
-    def _encode_one(self, xyz, rgb, profile):
+    def _encode_packed(self, xyz, rgb, lengths, profile):
         start = perf_counter()
+        batch_size = len(lengths)
         size = self.sizes[0]
         coordinates = voxel_coordinates(xyz, size)
-        keys, inverse = flat_index(coordinates, size).unique(sorted=True, return_inverse=True)
+        batch = torch.arange(batch_size, device=xyz.device).repeat_interleave(
+            coordinates.new_tensor(lengths), output_size=len(xyz))
+        keys, inverse = (batch * math.prod(size) + flat_index(coordinates, size)).unique(
+            sorted=True, return_inverse=True)
         if len(xyz):
             positions = (xyz + 1) * (xyz.new_tensor(size) / 2)
             local = 2 * (positions - coordinates) - 1
             rgb = (rgb.float() / 255 - self.rgb_mean) / self.rgb_std
             features = self.point_input(torch.cat((rgb, xyz, local, self._position(xyz)), dim=-1))
-            source, target = point_neighborhood(positions, keys, inverse, size)
-            delta = positions[source] - positions[target]
+            neighbors = point_neighborhood(positions, keys, inverse, size, batch_size)
             for index, block in enumerate(self.point_blocks, start=1):
-                features = block(features, source, target, delta)
+                features = block(features, positions, neighbors)
                 if index == 2:
                     features = self.point_expand(features)
             _record(xyz.device, start, "point_convolution", profile)
@@ -166,27 +172,27 @@ class PointCloudAutoencoder(nn.Module):
                 if level:
                     features, keys = self.down[level - 1](features, keys, self.sizes[level - 1])
                 for block in blocks:
-                    features = block(features, keys, self.sizes[level])
-            gap = features.mean(0)
+                    features = block(features, keys, self.sizes[level], batch_size)
             _record(xyz.device, start, "sparse_backbone", profile)
         else:
             features = xyz.new_empty((0, self.latent.in_channels))
-            gap = xyz.new_zeros(self.latent.in_channels)
         size = self.sizes[-1]
         count = math.prod(size)
-        empty = torch.ones(count, device=xyz.device, dtype=torch.bool)
+        gap = mean_by_index(features, keys // count, batch_size)
+        empty = torch.ones(batch_size * count, device=xyz.device, dtype=torch.bool)
         empty[keys] = False
         empty_keys = torch.where(empty)[0]
-        positions = self._position(voxel_centers(size, xyz)[empty_keys])
-        fill = self.fill(torch.cat((gap.expand(len(positions), -1), positions), dim=-1))
-        dense = features.new_zeros((count, features.shape[1])).index_copy(0, keys, features)
+        positions = self._position(voxel_centers(size, xyz)[empty_keys % count])
+        fill = self.fill(torch.cat((gap[empty_keys // count], positions), dim=-1))
+        dense = features.new_zeros((batch_size * count, features.shape[1])).index_copy(0, keys, features)
         dense = dense.index_copy(0, empty_keys, fill)
-        return dense.transpose(0, 1).reshape(features.shape[1], *size)
+        return dense.view(batch_size, *size, features.shape[1]).movedim(-1, 1)
 
     def encode_normalized(self, xyz, rgb, profile=None):
         """训练入口接收已经归一化的变长点云视图。"""
-        dense = torch.stack([self._encode_one(points, colors, profile)
-                             for points, colors in zip(xyz, rgb, strict=True)])
+        clouds = tuple(zip(xyz, rgb, strict=True))
+        points, colors = zip(*clouds)
+        dense = self._encode_packed(torch.cat(points), torch.cat(colors), [len(cloud) for cloud in points], profile)
         for conv in self.fuse:
             dense = dense + F.gelu(conv(dense))
         values = self.latent(dense)

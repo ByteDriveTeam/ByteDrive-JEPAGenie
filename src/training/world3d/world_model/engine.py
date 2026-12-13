@@ -52,7 +52,8 @@ def prepare(settings):
         raise RuntimeError(f"编码器加载期间检查点发生变化: {checkpoint}")
     identity = {"sha256": digest, "grid_size": list(encoder.sizes[-1]),
                 "latent_channels": encoder.settings["latent_channels"],
-                "device": str(device), "torch": str(torch.__version__)}
+                "device": str(device), "torch": str(torch.__version__),
+                "encoding_revision": encoder.encoding_revision}
 
     def encode(clouds):
         xyz, rgb, bounds = zip(*((torch.from_numpy(value).to(device) for value in cloud)

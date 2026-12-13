@@ -6,6 +6,7 @@
 对外接口: —
 """
 
+import hashlib
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -17,7 +18,9 @@ pytest.importorskip("scipy")
 
 from config import load_config
 from data import ArrayArchiveReader, ArrayArchiveWriter
-from data.world3d.latent_windows import LatentWindows, _timeline, _window_lengths, action_conditions, load_manifest
+from data.world3d.latent_windows import (LatentWindows, _timeline, _window_lengths, action_conditions,
+                                        cache_episode, load_manifest, publish_manifest)
+from data.world3d.point_clouds import cloud_episodes
 from src.model.world3d.encoder_decoder import PointCloudAutoencoder
 from src.model.world3d.world_model import WorldModel
 from src.model.world3d.world_model.model import _memory_scan
@@ -616,6 +619,12 @@ def test_prepare_cache_and_train_four_stages(tmp_path):
     settings = {**config["world3d_world_model"], **architecture, "device": "cpu", "layers": 2, "epochs": 1,
                 "batch_size": 2, "accumulation_steps": 1, "data": str(data),
                 "encoder_checkpoint": str(checkpoint), "cache": str(tmp_path / "cache")}
+    root = Path(settings["cache"])
+    legacy_encoder = {"sha256": hashlib.sha256(checkpoint.read_bytes()).hexdigest(), "grid_size": [1, 1, 1],
+                      "latent_channels": 64, "device": "cpu", "torch": str(torch.__version__)}
+    legacy_entry, _, _ = cache_episode(root, cloud_episodes(data / "0.h5")[0], legacy_encoder, 4,
+                                       lambda clouds: np.ones((len(clouds), 64, 1, 1, 1), dtype=np.float32))
+    legacy_path = publish_manifest(root, legacy_encoder, [legacy_entry])
     prepared = prepare(settings)
     assert prepared["episodes"] == 2 and prepared["reused"] == 0 and len(prepared["skipped"]) == 1
     assert prepared["windows_by_stage"] == [26, 26, 26, 10]
@@ -624,6 +633,11 @@ def test_prepare_cache_and_train_four_stages(tmp_path):
     assert reused["windows_by_stage"] == [26, 26, 26, 8]
     path, manifest = load_manifest(prepared["manifest"])
     assert manifest["version"] == 4 and manifest["encoder"]["latent_channels"] == 64
+    assert manifest["encoder"]["encoding_revision"] == 1
+    assert legacy_entry["shard"] not in {entry["shard"] for entry in manifest["episodes"]}
+    _, legacy_manifest = load_manifest(legacy_path)
+    with LatentWindows(root, legacy_manifest["episodes"], 1, (64, 1, 1, 1)) as windows:
+        assert (windows[0][0] == 1).all()
     assert all(Path(entry["file"]).parts[0] == "v4" for entry in manifest["episodes"])
     with LatentWindows(path.parent, manifest["episodes"][:1], 4, (64, 1, 1, 1)) as windows:
         bounds = [[0, 0, 0], [1, 1, 1]]

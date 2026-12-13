@@ -413,7 +413,7 @@ world3d_encoder_decoder:
   grid_size: [48, 48, 24]
   latent_channels: 64
   position_bands: 4
-  gaussians_per_voxel: 32
+  gaussians_per_voxel: 16
   data: output/3dworldsimulator
   output: output/training/3dws-encoder-decoder
   device: auto

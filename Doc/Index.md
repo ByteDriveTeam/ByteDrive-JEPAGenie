@@ -130,13 +130,13 @@
 - `src/model/world3d/__init__.py` — 标识 3DWS 模型包。
 - `src/model/world3d/encoder_decoder/__init__.py` — 导出点云自编码器、稠密解码结果和归一化接口。
 - `src/model/world3d/encoder_decoder/checks/__init__.py` — 校验点云、latent 与解码工作区输入。
-- `src/model/world3d/encoder_decoder/sparse.py` — 实现局部点卷积、体素内均值与最大值池化、稀疏深度卷积和降采样。
-- `src/model/world3d/encoder_decoder/model.py` — 实现空体素条件填充、稠密融合、latent RMSNorm 和带纹理的米制 Gaussian 解码。
+- `src/model/world3d/encoder_decoder/sparse.py` — 实现分级近邻搜索、分块点卷积及打包稀疏体素的池化、卷积和降采样。
+- `src/model/world3d/encoder_decoder/model.py` — 打包编码变长点云，逐样本填充空体素，并从稠密 latent 解码米制 Gaussian。
 - `src/model/world3d/encoder_decoder/losses.py` — 计算四级占用、分块双向最近邻坐标损失、Gaussian 邻域重建和双视图半均方误差。
 - `src/training/world3d/__init__.py` — 标识 3DWS 训练组件包。
 - `src/training/world3d/encoder_decoder/__init__.py` — 导出点云自编码器训练、设备选择和检查点加载接口。
 - `src/training/world3d/encoder_decoder/engine.py` — 管理训练、验证、五份 epoch 检查点轮换和同训练目标的断点恢复。
-- `tests/world3d/test_encoder_decoder.py` — 验证体素聚合、稠密融合、latent RMSNorm、米制 Gaussian 几何、局部双向最近邻及确定性 CPU 续训。
+- `tests/world3d/test_encoder_decoder.py` — 验证分级近邻、打包编码及分块重算的数值与梯度，以及 Gaussian 监督与确定性 CPU 续训。
 
 ## 3DWS 动作条件预测器
 
@@ -147,7 +147,7 @@
 - `src/model/world3d/world_model/model.py` — 实现全时空因果注意力、联合时空 RoPE、Fourier 动作编码、两级记忆和 RMSNorm 预测头。
 - `src/training/precision.py` — 共享 FP32 算术作用域及保持有效批量的显存选批逻辑。
 - `src/training/world3d/world_model/__init__.py` — 导出离线编码、训练和推理加载接口。
-- `src/training/world3d/world_model/engine.py` — 管理离线编码、四阶段训练、流式续训、常规及长程验证。
+- `src/training/world3d/world_model/engine.py` — 管理带编码实现身份的离线缓存、四阶段训练、流式续训及验证。
 - `src/training/world3d/world_model/rollout.py` — 实现教师强制、自回归、按体素 RMS 加噪、分段反传及显存探测。
 - `src/training/world3d/world_model/stream.py` — 将连续轨迹切块，调度活跃流、微批和跨更新的模型状态。
 - `tests/world3d/test_world_model.py` — 验证预测器默认维度、时空掩码、RoPE 与内容头、记忆、激活检查点、v4 缓存和 CPU 四阶段续训。

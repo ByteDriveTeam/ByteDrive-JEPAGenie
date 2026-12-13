@@ -1,4 +1,10 @@
-"""验证 3DWS 模型空间契约、纹理、数组训练和断点恢复。"""
+"""验证 3DWS 打包编码、模型空间契约和断点恢复。
+
+模块: tests/world3d/test_encoder_decoder.py
+依赖: pytest, numpy, torch, config, data, src.model, src.training
+读取配置: world3d_encoder_decoder, storage.numeric_export
+对外接口: —
+"""
 
 from dataclasses import replace
 import json
@@ -69,6 +75,13 @@ def test_sparse_convolutions_and_shuffle_match_dense(kernel_size):
 @pytest.mark.parametrize("pair_budget", [19, 262144])
 def test_point_neighborhood_matches_brute_force(monkeypatch, pair_budget):
     monkeypatch.setattr(sparse, "_POINT_PAIR_BUDGET", pair_budget)
+    actual_distances = sparse._point_distances
+
+    def check_budget(sites, queries, candidates, valid):
+        assert candidates.numel() <= pair_budget
+        return actual_distances(sites, queries, candidates, valid)
+
+    monkeypatch.setattr(sparse, "_point_distances", check_budget)
     shape = (8, 16, 8)
     random = torch.Generator().manual_seed(42)
     positions = torch.cat((
@@ -78,17 +91,63 @@ def test_point_neighborhood_matches_brute_force(monkeypatch, pair_budget):
     ))
     coordinates = positions.long().minimum(torch.tensor(shape) - 1)
     keys, inverse = flat_index(coordinates, shape).unique(return_inverse=True)
-    source, target = point_neighborhood(positions, keys, inverse, shape)
+    neighborhoods = point_neighborhood(positions, keys, inverse, shape)
     allowed = ((coordinates[:, None] - coordinates).abs() <= 3).all(-1)
     distances = (positions[:, None] - positions).square().sum(-1)
     distances.fill_diagonal_(-1)
     expected = distances.masked_fill(~allowed, torch.inf).sort().values[:, :16]
     for index, row in enumerate(expected):
-        neighbors = source[target == index]
+        neighbors = neighborhoods[index][neighborhoods[index] >= 0]
         assert len(neighbors) == len(neighbors.unique()) and index in neighbors
         assert allowed[index, neighbors].all()
         torch.testing.assert_close(distances[index, neighbors].sort().values, row[row.isfinite()])
-    assert set(source[target == 0].tolist()) == {0, 1}
+    assert set(neighborhoods[0].tolist()) == {-1, 0, 1}
+
+
+def test_point_neighborhood_checks_outer_shells_even_with_sixteen_points(monkeypatch):
+    size = (16, 8, 8)
+    volume = 16 * 8 * 8
+    query = torch.tensor([[4.95, 4.95, 4.95]])
+    cloud = torch.cat((query, torch.full((15, 3), 3.),
+                       torch.tensor([[6., 4.95, 4.95], [7., 4.95, 4.95], [8., 4.95, 4.95]])))
+    # 重叠的第二份点云用于检查搜索的批隔离。
+    positions = torch.cat((cloud, query))
+    packed = flat_index(positions.long(), size)
+    packed[-1] += 2 * volume
+    keys, inverse = packed.unique(return_inverse=True)
+    actual_distances = sparse._point_distances
+    examined = []
+
+    def record(sites, queries, candidates, valid):
+        examined.extend(candidates[queries == 0][valid[queries == 0]].tolist())
+        return actual_distances(sites, queries, candidates, valid)
+
+    monkeypatch.setattr(sparse, "_point_distances", record)
+    result = point_neighborhood(positions, keys, inverse, size, batch_size=3)
+    assert sorted(examined) == list(range(18))
+    assert {0, 16, 17} <= set(result[0].tolist())
+    assert len(result[0].unique()) == 16
+    assert set(result[-1].tolist()) == {-1, 19}
+    assert (result[:-1] < 19).all()
+
+
+def test_point_neighborhood_expands_at_exact_cutoff_tie(monkeypatch):
+    size = (8, 8, 8)
+    positions = torch.cat((torch.tensor([[3.5, .5, .5]]),
+                           torch.tensor([[2., .5, .5]]).expand(15, -1),
+                           torch.tensor([[5., .5, .5]])))
+    keys, inverse = flat_index(positions.long(), size).unique(return_inverse=True)
+    actual_distances = sparse._point_distances
+    outer_examined = []
+
+    def record(sites, queries, candidates, valid):
+        outer_examined.append(((candidates == 16) & valid & (queries[:, None] == 0)).any().item())
+        return actual_distances(sites, queries, candidates, valid)
+
+    monkeypatch.setattr(sparse, "_point_distances", record)
+    result = point_neighborhood(positions, keys, inverse, size)
+    assert any(outer_examined)
+    assert 0 in result[0] and len(result[0].unique()) == 16
 
 
 def test_point_layout_gap_and_full_decode():
@@ -121,13 +180,16 @@ def test_point_layout_gap_and_full_decode():
     first_hook.remove()
     second_hook.remove()
     point_hook.remove()
-    src, dest, delta = edges[0]
-    assert set(zip(src.tolist(), dest.tolist())) == {(0, 0), (1, 0), (0, 1), (1, 1)}
-    torch.testing.assert_close(delta, 8 * (xyz[src] - xyz[dest]))
+    positions, neighbors = edges[0]
+    assert [set(row.tolist()) for row in neighbors] == [{-1, 0, 1}] * 2 + [{-1, 2, 3}] * 2
+    torch.testing.assert_close(positions, 8 * (torch.cat((xyz, other)) + 1))
     assert latent.shape == (3, 64, 2, 2, 2) and latent.dtype == torch.float32
     assert not torch.allclose(latent[0], latent[1])
-    torch.testing.assert_close(fills[0][:, :128], last[0].mean(0).expand(len(fills[0]), -1))
-    assert not fills[2][:, :128].any()
+    assert len(last) == len(fills) == 1
+    first, second, empty = fills[0][:, :128].split((7, 7, 8))
+    torch.testing.assert_close(first, last[0][0].expand_as(first))
+    torch.testing.assert_close(second, last[0][1].expand_as(second))
+    assert not empty.any()
     raw = projections[0]
     torch.testing.assert_close(latent, raw / (raw.square().mean(dim=1, keepdim=True) + 1e-5).sqrt())
     decoded = model.decode(torch.zeros_like(latent), bounds.expand(3, -1, -1))
@@ -157,13 +219,38 @@ def test_point_pooling_separates_adjacent_voxels_and_preserves_negative_max():
     torch.testing.assert_close(features.grad, torch.tensor([[.5, 1.5], [1.5, .5], [2., 2.]]))
 
 
+def test_packed_encoder_matches_individual_outputs_and_gradients():
+    torch.manual_seed(35)
+    model = PointCloudAutoencoder({**settings(), "grid_size": [16, 16, 16]})
+    with torch.no_grad():
+        for block in model.point_blocks:
+            block.kernel[2].weight.normal_(std=.1)
+    first = torch.rand(23, 3) * 1.25 - 1
+    second = torch.cat((first[:8], torch.tensor([[.95, .94, 1.], [-1., -1., 1.]])))
+    xyz = [first.requires_grad_(), first[:0].detach(), second.requires_grad_()]
+    rgb = [torch.randint(256, points.shape, dtype=torch.uint8) for points in xyz]
+    actual = model.encode_normalized(xyz, rgb)
+    expected = torch.cat([model.encode_normalized([points], [colors])
+                          for points, colors in zip(xyz, rgb, strict=True)])
+    torch.testing.assert_close(actual, expected, rtol=2e-5, atol=2e-6)
+    weight = torch.randn_like(actual)
+    inputs = (first, second, model.point_input.weight, model.point_blocks[3].kernel[2].weight,
+              model.sparse[0][0].kernel, model.down[0].projections, model.fill[0].weight)
+    actual_grads = torch.autograd.grad((actual * weight).sum(), inputs)
+    expected_grads = torch.autograd.grad((expected * weight).sum(), inputs)
+    torch.testing.assert_close(actual_grads, expected_grads, rtol=1e-4, atol=3e-5)
+    all_empty = model.encode_normalized([xyz[1]] * 2, [rgb[1]] * 2)
+    torch.testing.assert_close(all_empty, expected[1:2].expand_as(all_empty))
+
+
 def test_third_fusion_layer_carries_local_context_and_normalizes_after_projection(monkeypatch):
     model = PointCloudAutoencoder({**settings(), "grid_size": [32, 8, 8]})
     assert len(model.fuse) == 3
     assert all(conv.kernel_size == (3, 3, 3) and conv.padding == (1, 1, 1) for conv in model.fuse)
-    dense = torch.zeros(128, 4, 1, 1)
-    dense[0, 0] = 2
-    monkeypatch.setattr(model, "_encode_one", lambda *_args: dense)
+    dense = torch.zeros(1, 128, 4, 1, 1)
+    dense[0, 0, 0] = 2
+    empty = torch.empty(0, 3)
+    monkeypatch.setattr(model, "_encode_packed", lambda *_args: dense)
     with torch.no_grad():
         for conv in model.fuse:
             conv.bias.zero_()
@@ -172,13 +259,13 @@ def test_third_fusion_layer_carries_local_context_and_normalizes_after_projectio
         model.latent.weight.zero_()
         model.latent.weight[0, 0, 0, 0, 0] = 1
         model.latent.bias.zero_()
-        latents = model.encode_normalized([None], [None])
+        latents = model.encode_normalized([empty], [empty.byte()])
     transferred = F.gelu(F.gelu(F.gelu(torch.tensor(2.))))
     expected = transferred / (transferred.square() / 64 + 1e-5).sqrt()
     torch.testing.assert_close(latents[0, 0, 3, 0, 0], expected)
     with torch.no_grad():
         model.fuse[2].weight.zero_()
-    without_third_hop = model.encode_normalized([None], [None])
+    without_third_hop = model.encode_normalized([empty], [empty.byte()])
     assert not without_third_hop[:, :, 3].any()
     without_third_hop[:, 0, 3].sum().backward()
     torch.testing.assert_close(model.latent.bias.grad[0], torch.tensor(1e-5).rsqrt())
@@ -259,17 +346,50 @@ def test_point_kernel_zero_output_and_learns(channels):
     block = PointBlock(channels)
     features = torch.randn(2, channels)
     positions = torch.tensor([[.9, .3, .4], [1.2, .4, .5]])
-    source, target = point_neighborhood(positions, torch.tensor([0, 64]), torch.arange(2), (8, 8, 8))
-    delta = positions[source] - positions[target]
+    neighbors = point_neighborhood(positions, torch.tensor([0, 64]), torch.arange(2), (8, 8, 8))
+    delta = positions[:, None] - positions
     optimizer = torch.optim.AdamW(block.parameters(), lr=3e-4)
     assert not block.kernel(delta).any()
-    block(features, source, target, delta).square().mean().backward()
+    block(features, positions, neighbors).square().mean().backward()
     assert not block.kernel[0].weight.grad.any()
     assert block.kernel[2].weight.grad.norm() > 0
     optimizer.step()
     optimizer.zero_grad(set_to_none=True)
-    block(features, source, target, delta).square().mean().backward()
+    block(features, positions, neighbors).square().mean().backward()
     assert block.kernel[0].weight.grad.norm() > 0
+
+
+def test_checkpointed_point_chunks_match_edge_reference(monkeypatch):
+    # 每块只处理两个目标，反向必须能从另一块读取源点。
+    monkeypatch.setattr(sparse, "_POINT_EDGE_BUDGET", 32)
+    torch.manual_seed(10)
+    block = PointBlock(16)
+    with torch.no_grad():
+        block.kernel[2].weight.normal_(std=.1)
+    features = torch.randn(5, 16, requires_grad=True)
+    positions = torch.rand(5, 3, requires_grad=True)
+    neighbors = torch.tensor([[0, 1, 3], [0, 1, 3], [2, -1, -1], [0, 1, 3], [4, -1, -1]])
+    neighbors = F.pad(neighbors, (0, 13), value=-1)
+    target, slot = torch.where(neighbors >= 0)
+    source = neighbors[target, slot]
+    delta = positions[source] - positions[target]
+    weighted = features[source] * block.kernel(delta)
+    reference = features + block.mix(sparse.mean_by_index(weighted, target, len(features)))
+    saved = []
+
+    def remember(tensor):
+        saved.append((tensor.ndim, tensor.untyped_storage().data_ptr()))
+        return tensor
+
+    with torch.autograd.graph.saved_tensors_hooks(remember, lambda value: value):
+        actual = block(features, positions, neighbors)
+    assert any(pointer == neighbors.untyped_storage().data_ptr() for _, pointer in saved)
+    assert all(ndim < 3 for ndim, _ in saved)
+    torch.testing.assert_close(actual, reference)
+    inputs = (features, positions, *block.parameters())
+    expected_grads = torch.autograd.grad(reference.square().sum(), inputs)
+    actual_grads = torch.autograd.grad(actual.square().sum(), inputs)
+    torch.testing.assert_close(actual_grads, expected_grads, rtol=2e-5, atol=3e-6)
 
 
 @pytest.mark.parametrize("pair_budget", [81, 1_048_576])

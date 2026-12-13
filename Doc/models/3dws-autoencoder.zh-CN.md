@@ -12,11 +12,15 @@
 
 `PointCloudAutoencoder.encode(xyz, rgb, bounds)` 在各非空体素内对点特征取均值和最大值，使用 `32→64→96→128` 的稀疏主干和最粗网格的三层卷积，最后在 latent 投影后做逐体素 RMSNorm。默认输出形状为 `[B,64,6,6,3]`。`decode(latent, bounds)` 接收 `[B,2,3]` 工作区边界张量，预测四级占用，并在最高分辨率输出带纹理的 Gaussian。中心与局部标准差以米计，旋转定义在世界坐标系中。
 
+Encoder 将每个视图的点云打包，通过带批索引的体素键隔离样本。点卷积在 `7×7×7` 体素范围内选取至多 16 个近邻，从 `3×3×3` 开始，仅在外层体素可能影响结果时扩展。训练反向按块重算点卷积的边激活。
+
 占用标签由各体素的实际落点决定。在最高分辨率，`3×3×3` 邻域只要有点，锚体素的 Gaussian 就参与重建。整个邻域无点的锚体素只受 GS 背景监督，目标是近零不透明度和白色纹理。
 
 ## 训练与检查点
 
 坐标损失在局部邻域内双向查找最近邻，多个点可以选同一个 Gaussian，多个 Gaussian 也可以选同一个点。两个方向均以最短体素边长为单位计算 Smooth L1，同锚体素的中心间距损失约束 Gaussian 聚集。推理使用自编码器 v9 检查点，续训要求训练目标 v4。使用 `train-3dws-encoder-decoder` 从原始点云归档训练 v9，再用训练得到的 Encoder 生成 v4 latent 缓存，并从第 1 阶段训练预测器。参见[训练依赖](../usage/setup.zh-CN.md#训练依赖)和[默认配置](../../config/default.yaml)。
+
+打包编码实现可恢复 v9 权重和优化器状态。跨实现续训时，归约顺序和等距近邻选择会带来数值差异。新生成的 v4 缓存身份包含编码实现修订号，已有 v4 manifest 可用于原预测器训练链。
 
 ```powershell
 .\.venv\Scripts\python.exe -B -m src.cli train-3dws-encoder-decoder --data output/3dworldsimulator --output output/training/3dws-encoder-decoder --device cpu
