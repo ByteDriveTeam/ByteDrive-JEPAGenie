@@ -15,8 +15,9 @@ from torch import nn
 from torch.nn import functional as F
 
 from .checks import validate_bounds, validate_cloud, validate_decode_bounds, validate_latent
-from .sparse import (PointBlock, SparseBlock, SparseDownsample, flat_index, grid_coordinates, max_by_index,
-                     mean_by_index, point_neighborhood, voxel_coordinates)
+from .sparse import (LOCAL_GEOM_DIM, RMSNorm, SerializedPointBlock, SparseBlock, SparseDownsample, flat_index,
+                     grid_coordinates, local_geometry_features, max_by_index, mean_by_index, serialize_points,
+                     voxel_coordinates)
 
 
 GAUSSIAN_CHANNELS = 25
@@ -136,18 +137,6 @@ class DecoderOutput:
     gaussians: GaussianGrid
 
 
-class RMSNorm(nn.Module):
-    """沿末轴以 FP32 累加执行带可学习缩放的 RMSNorm。"""
-
-    def __init__(self, channels, eps=1e-5):
-        super().__init__()
-        self.weight = nn.Parameter(torch.ones(channels))
-        self.eps = eps
-
-    def forward(self, values):
-        return F.rms_norm(values.float(), (values.shape[-1],), self.weight.float(), eps=self.eps).to(values.dtype)
-
-
 class FuseBlock(nn.Module):
     """在最粗网格上以 Pre-Norm 残差 3×3×3 卷积融合体素特征。"""
 
@@ -180,7 +169,7 @@ class PointCloudAutoencoder(nn.Module):
     """仅用 RGB 点云学习逐体素 RMS 归一化的稠密 latent。"""
 
     # 离线缓存按推理编码实现区分分片。
-    encoding_revision = 3
+    encoding_revision = 4
 
     def __init__(self, settings):
         super().__init__()
@@ -191,11 +180,15 @@ class PointCloudAutoencoder(nn.Module):
         self.register_buffer("rgb_mean", torch.tensor([0.485, 0.456, 0.406]), persistent=False)
         self.register_buffer("rgb_std", torch.tensor([0.229, 0.224, 0.225]), persistent=False)
         position_dim = settings["position_bands"] * 6
-        self.point_input = nn.Linear(9 + position_dim, 8)
-        self.point_blocks = nn.ModuleList(PointBlock(channels) for channels in (8, 8, 16, 16))
-        self.point_expand = nn.Linear(8, 16)
-        self.pool_mean_norm = RMSNorm(16)
-        self.pool_max_norm = RMSNorm(16)
+        self.point_input = nn.Linear(9 + position_dim + LOCAL_GEOM_DIM, 16)
+        self.point_blocks = nn.ModuleList(
+            SerializedPointBlock(channels, heads)
+            for channels, heads in ((16, 2), (16, 2), (32, 4), (32, 4))
+        )
+        self.point_expand = nn.Linear(16, 32)
+        self.pool_mean_norm = RMSNorm(32)
+        self.pool_max_norm = RMSNorm(32)
+        self.pool_proj = nn.Linear(64, 32)
         encoder_channels = (32, 64, 96, 128)
         self.sparse = nn.ModuleList(
             nn.ModuleList(SparseBlock(channels, expansion, kernel) for _ in range(depth))
@@ -241,19 +234,19 @@ class PointCloudAutoencoder(nn.Module):
             local = (2 * (voxel_pos - coordinates) - 1).to(xyz.dtype)
             scales = voxel_scales(bounds, size).to(device=xyz.device, dtype=coord_dtype)
             positions = voxel_pos * scales[batch]
+            serialized = serialize_points(positions, batch, lengths)
+            local_geom = local_geometry_features(serialized).to(xyz.dtype)
             rgb = (rgb.float() / 255 - self.rgb_mean) / self.rgb_std
-            features = self.point_input(torch.cat((rgb, xyz, local, self._position(xyz)), dim=-1))
-            neighbors = point_neighborhood(positions, keys, inverse, size, batch_size, scales,
-                                           validate_scale=False)
-            for index, block in enumerate(self.point_blocks, start=1):
-                features = block(features, positions, neighbors)
-                if index == 2:
+            features = self.point_input(torch.cat((rgb, xyz, local, self._position(xyz), local_geom), dim=-1))
+            for index, block in enumerate(self.point_blocks):
+                features = block(features, serialized, index % len(serialized.orders))
+                if index == 1:
                     features = self.point_expand(features)
-            _record(xyz.device, start, "point_convolution", profile)
+            _record(xyz.device, start, "point_frontend", profile)
             start = perf_counter()
             mean = self.pool_mean_norm(mean_by_index(features, inverse, len(keys)))
             maximum = self.pool_max_norm(max_by_index(features, inverse, len(keys)))
-            features = torch.cat((mean, maximum), dim=-1)
+            features = self.pool_proj(torch.cat((mean, maximum), dim=-1))
             for level, blocks in enumerate(self.sparse):
                 if level:
                     features, keys = self.down[level - 1](features, keys, self.sizes[level - 1])

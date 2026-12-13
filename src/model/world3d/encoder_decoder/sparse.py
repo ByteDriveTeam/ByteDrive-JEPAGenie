@@ -1,9 +1,9 @@
-"""在打包批次内搜索点邻域，并通过可复用规则表卷积固定稀疏体素。
+"""将打包批次点云按 3D 空间填充曲线序列化并执行局部注意力与稀疏体素卷积。
 
 模块: src/model/world3d/encoder_decoder/sparse.py
 依赖: torch
 读取配置: —
-对外接口: voxel_coordinates, point_neighborhood, max_by_index, pool_points, PointBlock, SparseBlock, SparseDownsample
+对外接口: RMSNorm, POINT_PATCH_SIZE, LOCAL_GEOM_DIM, SerializedOrder, SerializedPoints, voxel_coordinates, flat_index, grid_coordinates, mean_by_index, max_by_index, pool_points, morton_code_3d, serialize_points, local_geometry_features, SerializedPointBlock, SparseBlock, SparseDownsample
 """
 
 from dataclasses import dataclass
@@ -13,7 +13,6 @@ import math
 import torch
 from torch import nn
 from torch.nn import functional as F
-from torch.utils.checkpoint import checkpoint
 
 
 def voxel_coordinates(xyz, size):
@@ -50,17 +49,217 @@ def pool_points(features, inverse, count):
     return torch.cat((mean, maximum), dim=-1)
 
 
-_POINT_NEIGHBORS = 16
-_POINT_PAIR_BUDGET = 2_097_152
-_POINT_EDGE_BUDGET = 262144
-_VOXEL_LOOKUP_BUDGET = 2_097_152
+POINT_PATCH_SIZE = 32
+LOCAL_GEOM_DIM = 10
+_MORTON_SUB_RESOLUTION = 4.0
+_MORTON_MAX_COORD = 65500
+_MORTON_SHIFT = 21
+_LOCAL_GEOM_EPS = 1e-4
 _SPARSE_DENSE_BUDGET = 67_108_864
 _SPARSE_PAIR_BUDGET = 1_048_576
-_POINT_VOXEL_SHELLS = tuple(
-    tuple(offset for offset in product(range(-radius, radius + 1), repeat=3)
-          if radius == 1 or max(map(abs, offset)) == radius)
-    for radius in (1, 2, 3)
-)
+
+
+class RMSNorm(nn.Module):
+    """沿末轴以 FP32 累加执行带可学习缩放的 RMSNorm。"""
+
+    def __init__(self, channels, eps=1e-5):
+        super().__init__()
+        self.weight = nn.Parameter(torch.ones(channels))
+        self.eps = eps
+
+    def forward(self, values):
+        return F.rms_norm(values.float(), (values.shape[-1],), self.weight.float(), eps=self.eps).to(values.dtype)
+
+
+@dataclass(frozen=True)
+class SerializedOrder:
+    """单一空间填充曲线序列下的块内聚集、还原索引及各向同性几何。"""
+
+    gather: torch.Tensor
+    scatter: torch.Tensor
+    positions: torch.Tensor
+    sq_distances: torch.Tensor
+
+
+@dataclass(frozen=True)
+class SerializedPoints:
+    """打包点云在双序空间填充曲线下的分块表示。"""
+
+    orders: tuple
+    valid_mask: torch.Tensor
+    patch_size: int
+    num_patches: int
+
+
+def _part1by2(values):
+    values = values & 0xFFFF
+    values = (values | (values << 16)) & 0x00000000FF0000FF
+    values = (values | (values << 8)) & 0x000000F00F00F00F
+    values = (values | (values << 4)) & 0x00000C30C30C30C3
+    values = (values | (values << 2)) & 0x0000249249249249
+    return values
+
+
+def morton_code_3d(coords):
+    """将非负整数 3D 坐标 [...,3] 交错编码为 48 位 int64 莫顿码。"""
+    x, y, z = coords.to(torch.int64).unbind(-1)
+    return _part1by2(x) | (_part1by2(y) << 1) | (_part1by2(z) << 2)
+
+
+def serialize_points(positions, batch, lengths, patch_size=POINT_PATCH_SIZE):
+    """按双序 3D 莫顿曲线将变长批次点云逐样本独立补齐并分块。"""
+    if patch_size < 1:
+        raise ValueError(f"patch_size 必须为正整数，实际为 {patch_size}")
+    device = positions.device
+    coord_dtype = torch.promote_types(torch.float32, positions.dtype)
+    if not len(positions):
+        empty_idx = batch.new_empty(0, dtype=torch.long)
+        empty_pos = positions.new_empty((0, patch_size, 3), dtype=coord_dtype)
+        empty_dist = positions.new_empty((0, patch_size, patch_size), dtype=coord_dtype)
+        empty_order = SerializedOrder(empty_idx, empty_idx, empty_pos, empty_dist)
+        return SerializedPoints((empty_order, empty_order),
+                                torch.empty((0, patch_size), device=device, dtype=torch.bool),
+                                patch_size, 0)
+    patches_per_sample = [(n + patch_size - 1) // patch_size for n in lengths]
+    num_patches = sum(patches_per_sample)
+    point_starts = [0]
+    slot_starts = [0]
+    for n, mp in zip(lengths, patches_per_sample, strict=True):
+        point_starts.append(point_starts[-1] + n)
+        slot_starts.append(slot_starts[-1] + mp * patch_size)
+    slot_shift = batch.new_tensor([s - p for s, p in zip(slot_starts[:-1], point_starts[:-1], strict=True)],
+                                  dtype=torch.long)
+    slot_for_rank = torch.arange(len(positions), device=device, dtype=torch.long) + slot_shift[batch]
+    total_slots = num_patches * patch_size
+    valid_flat = torch.zeros(total_slots, device=device, dtype=torch.bool)
+    valid_flat[slot_for_rank] = True
+    valid_mask = valid_flat.view(num_patches, patch_size)
+    with torch.autocast(device.type, enabled=False):
+        pos = positions.to(coord_dtype)
+        with torch.no_grad():
+            quant = (pos * _MORTON_SUB_RESOLUTION).floor().long().clamp(0, _MORTON_MAX_COORD)
+            qx, qy, qz = quant.unbind(-1)
+            batch_prefix = batch.to(torch.int64) << 48
+            codes = (
+                batch_prefix | morton_code_3d(torch.stack((qx, qy, qz), dim=-1)),
+                batch_prefix | morton_code_3d(torch.stack((qy + _MORTON_SHIFT, qz + _MORTON_SHIFT, qx + _MORTON_SHIFT),
+                                                          dim=-1)),
+            )
+        orders = []
+        for code in codes:
+            with torch.no_grad():
+                order = code.argsort(stable=True)
+                gather = torch.zeros(total_slots, device=device, dtype=torch.long)
+                gather[slot_for_rank] = order
+                scatter = torch.empty(len(positions), device=device, dtype=torch.long)
+                scatter[order] = slot_for_rank
+            pos_patch = pos[gather].view(num_patches, patch_size, 3)
+            # 补齐槽复制块首有效点坐标，保证广播距离有限且恒不越界。
+            pos_patch = torch.where(valid_mask[..., None], pos_patch, pos_patch[:, :1])
+            sq_dist = (pos_patch[:, :, None] - pos_patch[:, None, :]).square().sum(-1)
+            orders.append(SerializedOrder(gather, scatter, pos_patch, sq_dist))
+    return SerializedPoints(tuple(orders), valid_mask, patch_size, num_patches)
+
+
+def _outer6(vectors):
+    vx, vy, vz = vectors.unbind(-1)
+    return torch.stack((vx * vx, vy * vy, vz * vz, vx * vy, vx * vz, vy * vz), dim=-1)
+
+
+def local_geometry_features(serialized, sigma=1.0):
+    """基于双序块内高斯加权一/二阶矩提取 10 维无特征分解局部几何描述。"""
+    if not serialized.num_patches:
+        return serialized.orders[0].positions.new_empty((0, LOCAL_GEOM_DIM))
+    device = serialized.valid_mask.device
+    with torch.autocast(device.type, enabled=False):
+        inv_two_var = 1.0 / (2.0 * sigma * sigma)
+        valid = serialized.valid_mask[:, None, :]
+        flat_slots = serialized.num_patches * serialized.patch_size
+        offsets, covs, sums = [], [], []
+        for order in serialized.orders:
+            raw_w = (-inv_two_var * order.sq_distances).exp() * valid
+            weight_sum = raw_w.sum(dim=-1, keepdim=True).clamp_min(1.0)
+            weights = raw_w / weight_sum
+            p_rel = order.positions - order.positions.mean(dim=1, keepdim=True)
+            moments = torch.bmm(weights, torch.cat((p_rel, _outer6(p_rel)), dim=-1))
+            mu_rel, second_moment = moments.split((3, 6), dim=-1)
+            offset_k = (p_rel - mu_rel).reshape(flat_slots, 3)[order.scatter]
+            cov6_k = (second_moment - _outer6(mu_rel)).reshape(flat_slots, 6)[order.scatter]
+            sum_k = weight_sum.reshape(flat_slots, 1)[order.scatter]
+            offsets.append(offset_k)
+            covs.append(cov6_k)
+            sums.append(sum_k)
+        total = (sums[0] + sums[1]).clamp_min(1.0)
+        w0 = sums[0] / total
+        w1 = 1.0 - w0
+        offset = w0 * offsets[0] + w1 * offsets[1]
+        cov6 = w0 * (covs[0] + _outer6(offset - offsets[0])) + w1 * (covs[1] + _outer6(offset - offsets[1]))
+        trace = (cov6[..., 0] + cov6[..., 1] + cov6[..., 2]).clamp_min(0.0)
+        norm_cov6 = cov6 / (trace[..., None] + _LOCAL_GEOM_EPS)
+        log_scale = torch.log1p(trace)[..., None]
+        return torch.cat((offset, norm_cov6, log_scale), dim=-1)
+
+
+class SerializedPointBlock(nn.Module):
+    """在序列化局部窗口内执行 QK-Norm、3D 连续 RoPE 与多尺度高斯衰减注意力。"""
+
+    def __init__(self, channels, heads):
+        super().__init__()
+        if channels % heads or channels // heads < 6:
+            raise ValueError(f"SerializedPointBlock 要求 channels 可被 heads 整除且每头至少 6 维: {channels}, {heads}")
+        self.channels = channels
+        self.heads = heads
+        self.head_dim = channels // heads
+        self.attn_norm = nn.LayerNorm(channels)
+        self.qkv = nn.Linear(channels, 3 * channels, bias=False)
+        self.q_norm = RMSNorm(self.head_dim, eps=1e-6)
+        self.k_norm = RMSNorm(self.head_dim, eps=1e-6)
+        self.proj = nn.Linear(channels, channels)
+        self.ffn_norm = nn.LayerNorm(channels)
+        self.ffn = nn.Sequential(nn.Linear(channels, 2 * channels), nn.GELU(),
+                                 nn.Linear(2 * channels, channels))
+        if heads == 2:
+            rope_freq = torch.tensor((math.pi, math.pi / 3), dtype=torch.float32)
+            sigma = torch.tensor((0.75, 2.0), dtype=torch.float32)
+        elif heads == 4:
+            rope_freq = torch.tensor((2 * math.pi, math.pi, math.pi / 2, math.pi / 4), dtype=torch.float32)
+            sigma = torch.tensor((0.5, 1.0, 2.0, 4.0), dtype=torch.float32)
+        else:
+            exponents = torch.arange(heads, dtype=torch.float32)
+            rope_freq = 2 * math.pi / (2.0 ** exponents)
+            sigma = 0.5 * (2.0 ** exponents)
+        self.register_buffer("rope_freq", rope_freq.view(1, heads, 1, 1), persistent=False)
+        self.register_buffer("decay_slopes", (1.0 / (2.0 * sigma * sigma)).view(1, heads, 1, 1),
+                             persistent=False)
+
+    def _apply_rope_3d(self, values, positions):
+        with torch.autocast(values.device.type, enabled=False):
+            phase = positions[:, None, :, :].float() * self.rope_freq
+            cosine = phase.cos().to(values.dtype)
+            sine = phase.sin().to(values.dtype)
+        real, imag = values[..., :6].unflatten(-1, (3, 2)).unbind(-1)
+        rotated = torch.stack((real * cosine - imag * sine, real * sine + imag * cosine), dim=-1).flatten(-2)
+        return torch.cat((rotated, values[..., 6:]), dim=-1) if self.head_dim > 6 else rotated
+
+    def forward(self, features, serialized, order_index=0):
+        if not len(features):
+            return features
+        order = serialized.orders[order_index]
+        num_patches, patch_size = serialized.num_patches, serialized.patch_size
+        valid = serialized.valid_mask
+        # 清零补齐槽，避免 gather 索引 0 把补齐槽梯度回传给 features[0]。
+        x = features[order.gather].view(num_patches, patch_size, self.channels) * valid[..., None].to(features.dtype)
+        q, k, v = self.qkv(self.attn_norm(x)).unflatten(-1, (3, self.heads, self.head_dim)).unbind(2)
+        q = self._apply_rope_3d(self.q_norm(q).transpose(1, 2), order.positions)
+        k = self._apply_rope_3d(self.k_norm(k).transpose(1, 2), order.positions)
+        v = v.transpose(1, 2)
+        with torch.no_grad(), torch.autocast(x.device.type, enabled=False):
+            bias = (-self.decay_slopes * order.sq_distances[:, None].float()).masked_fill(
+                ~valid[:, None, None, :], -torch.inf)
+        attn = F.scaled_dot_product_attention(q, k, v, attn_mask=bias.to(q.dtype))
+        x = x + self.proj(attn.transpose(1, 2).reshape(num_patches, patch_size, self.channels))
+        x = x + self.ffn(self.ffn_norm(x))
+        return x.reshape(num_patches * patch_size, self.channels)[order.scatter]
 
 
 def _neighbor_voxels(coords, batches, offsets, lookup, size, shape):
@@ -68,242 +267,6 @@ def _neighbor_voxels(coords, batches, offsets, lookup, size, shape):
     inside = ((neighbors >= 0) & (neighbors < shape)).all(-1)
     keys = flat_index(neighbors.clamp_min(0).minimum(shape - 1), size)
     return lookup[batches[:, None], keys].masked_fill(~inside, -1)
-
-
-def _point_distances(positions, queries, candidates, valid):
-    distances = (positions[queries, None] - positions[candidates]).square_().sum(-1)
-    distances.masked_fill_(queries[:, None] == candidates, -1)
-    return distances.masked_fill_(~valid, torch.inf)
-
-
-def _coalesce_buckets(nonzero, pair_budget):
-    # 在 CPU 上合并相邻非空小桶，减少小核发射次数并控制补齐膨胀。
-    merged = []
-    for idx, number, width in nonzero:
-        if merged:
-            prev_idxs, prev_n, prev_w = merged[-1]
-            new_n = prev_n + number
-            new_w = max(prev_w, width)
-            old_cost = prev_n * prev_w + number * width
-            new_cost = new_n * new_w
-            if new_cost <= pair_budget and (new_cost <= old_cost * 1.25
-                                            or min(prev_n * prev_w, number * width) < pair_budget // 8):
-                merged[-1] = (prev_idxs + [idx], new_n, new_w)
-                continue
-        merged.append(([idx], number, width))
-    return merged
-
-
-def _candidate_groups(indices, counts, point_count, *, voxel_weights=None, point_voxels=None):
-    # 点数相近的查询一起算，减少距离矩阵的补齐与核发射开销。
-    if len(indices) <= 256:
-        width = int(counts.max().item())
-        if width > 0:
-            yield indices, width
-        return
-    widths = [0, 16]
-    while widths[-1] < point_count:
-        widths.append(widths[-1] * 2)
-    counts_contig = counts.contiguous()
-    boundaries = counts.new_tensor(widths)
-    if voxel_weights is not None:
-        voxel_buckets = torch.bucketize(counts_contig, boundaries)
-        sizes = counts.new_zeros(len(widths)).scatter_add_(0, voxel_buckets, voxel_weights)
-        maxima = counts.new_zeros(len(widths)).scatter_reduce_(0, voxel_buckets, counts_contig, reduce="amax")
-    else:
-        buckets = torch.bucketize(counts_contig, boundaries)
-        sizes = torch.bincount(buckets, minlength=len(widths))
-        maxima = counts.new_zeros(len(widths)).scatter_reduce_(0, buckets, counts_contig, reduce="amax")
-    specs = torch.stack((sizes, maxima), dim=-1).tolist()
-    nonzero = [(idx, number, width) for idx, (number, width) in enumerate(specs) if number and width]
-    if not nonzero:
-        return
-    if len(nonzero) == 1 and nonzero[0][1] == len(indices):
-        yield indices, nonzero[0][2]
-        return
-    if voxel_weights is not None:
-        buckets = voxel_buckets[point_voxels]
-    groups = buckets.argsort().split([number for number, _ in specs])
-    for idxs, _, width in _coalesce_buckets(nonzero, _POINT_PAIR_BUDGET):
-        rows = groups[idxs[0]] if len(idxs) == 1 else torch.cat([groups[i] for i in idxs])
-        yield indices[rows], width
-
-
-def _merge_shell(positions, queries, width, neighbors, nb_counts, nb_ends, starts, order,
-                 best_distances, best_ids):
-    distances, ids = best_distances[queries], best_ids[queries]
-    base = starts[neighbors] + nb_counts - nb_ends
-    candidate_chunk = min(width, _POINT_PAIR_BUDGET)
-    total = nb_ends[:, -1:]
-    last_col = neighbors.shape[1] - 1
-    for start in range(0, width, candidate_chunk):
-        ranks = torch.arange(start, min(start + candidate_chunk, width), device=positions.device)
-        ranks = ranks.expand(len(queries), -1).contiguous()
-        columns = torch.searchsorted(nb_ends, ranks, right=True).clamp_max(last_col)
-        valid = ranks < total
-        # 在按体素排序的点列表中定位候选点。
-        indices = ranks + base.gather(1, columns)
-        candidates = order[indices.masked_fill_(~valid, 0)]
-        values = _point_distances(positions, queries, candidates, valid)
-        distances, nearest = torch.cat((distances, values), dim=-1).topk(
-            _POINT_NEIGHBORS, dim=-1, largest=False, sorted=False)
-        ids = torch.cat((ids, candidates), dim=-1).gather(-1, nearest)
-    best_distances[queries] = distances
-    best_ids[queries] = ids
-
-
-def _outside_distance(positions, coords, shape, radius, voxel_scale=None):
-    # 搜索立方体外的最近位置在仍有网格余量的一侧面上。
-    lower, upper = coords - radius, coords + radius + 1
-    lower_bound, upper_bound = lower, upper
-    if voxel_scale is not None:
-        lower_bound = lower * voxel_scale
-        upper_bound = upper * voxel_scale
-    left = (positions - lower_bound).clamp_min(0).masked_fill(lower <= 0, torch.inf)
-    right = (upper_bound - positions).clamp_min(0).masked_fill(upper >= shape, torch.inf)
-    return left.minimum(right).amin(-1).square()
-
-
-def _normalize_voxel_scale(voxel_scale, batch_size, positions, *, validate=True):
-    if voxel_scale is None:
-        return None
-    scale = torch.as_tensor(voxel_scale, device=positions.device, dtype=positions.dtype)
-    if scale.shape == (3,):
-        scale = scale.expand(batch_size, 3)
-    elif scale.shape != (batch_size, 3):
-        raise ValueError(f"voxel_scale 需要形状 (3,) 或 ({batch_size}, 3)，实际为 {tuple(scale.shape)}")
-    if validate and not (torch.isfinite(scale).all() & (scale > 0).all()):
-        raise ValueError("voxel_scale 必须有限且为正")
-    return scale
-
-
-@torch.no_grad()
-def point_neighborhood(positions, keys, inverse, size, batch_size=1, voxel_scale=None, *, validate_scale=True):
-    """在同一样本的 ±3 格内找最近的至多 16 点，返回 [N,16] 索引，空槽为 -1。"""
-    scale = _normalize_voxel_scale(voxel_scale, batch_size, positions, validate=validate_scale)
-    best_ids = inverse.new_full((len(positions), _POINT_NEIGHBORS), -1)
-    if not len(positions):
-        return best_ids
-    best_distances = positions.new_full(best_ids.shape, torch.inf)
-    order = inverse.argsort(stable=True)
-    # 空体素和越界位置都指向最后一项，其点数为零。
-    population = torch.bincount(inverse, minlength=len(keys) + 1)
-    starts = population.cumsum(0) - population
-    volume = math.prod(size)
-    coords = grid_coordinates(keys % volume, size)
-    batches = keys // volume
-    shape = keys.new_tensor(size)
-    lookup = keys.new_full((batch_size * volume,), -1)
-    lookup[keys] = torch.arange(len(keys), device=keys.device)
-    lookup = lookup.view(batch_size, volume)
-    queries = torch.arange(len(positions), device=keys.device)
-    for radius, shell in enumerate(_POINT_VOXEL_SHELLS, start=1):
-        if not len(queries):
-            break
-        offsets = keys.new_tensor(shell)
-        voxel_chunk = max(1, _VOXEL_LOOKUP_BUDGET // len(shell))
-        if radius == 1:
-            if len(keys) * len(shell) <= _VOXEL_LOOKUP_BUDGET:
-                nb_all = _neighbor_voxels(coords, batches, offsets, lookup, size, shape)
-                nb_counts_all = population[nb_all]
-                nb_ends_all = nb_counts_all.cumsum(-1)
-                voxel_totals = nb_ends_all[:, -1].contiguous()
-                precomputed = True
-            else:
-                voxel_totals = torch.cat([
-                    population[_neighbor_voxels(coords[part], batches[part], offsets, lookup, size, shape)].sum(-1)
-                    for part in torch.arange(len(keys), device=keys.device).split(voxel_chunk)
-                ])
-                precomputed = False
-            for group, width in _candidate_groups(
-                    queries, voxel_totals, len(positions),
-                    voxel_weights=population[:len(keys)], point_voxels=inverse):
-                query_chunk = max(1, _POINT_PAIR_BUDGET // width)
-                if not precomputed:
-                    query_chunk = min(voxel_chunk, query_chunk)
-                for part in group.split(query_chunk):
-                    pv = inverse[part]
-                    if precomputed:
-                        nb, nbc, nbe = nb_all[pv], nb_counts_all[pv], nb_ends_all[pv]
-                    else:
-                        nb = _neighbor_voxels(coords[pv], batches[pv], offsets, lookup, size, shape)
-                        nbc = population[nb]
-                        nbe = nbc.cumsum(-1)
-                    _merge_shell(positions, part, width, nb, nbc, nbe, starts, order,
-                                 best_distances, best_ids)
-        else:
-            qv = inverse[queries]
-            if len(queries) * len(shell) <= _VOXEL_LOOKUP_BUDGET:
-                nb_all = _neighbor_voxels(coords[qv], batches[qv], offsets, lookup, size, shape)
-                nb_counts_all = population[nb_all]
-                nb_ends_all = nb_counts_all.cumsum(-1)
-                counts = nb_ends_all[:, -1].contiguous()
-                precomputed = True
-            else:
-                counts = torch.cat([
-                    population[_neighbor_voxels(coords[part], batches[part], offsets, lookup, size, shape)].sum(-1)
-                    for part in qv.split(voxel_chunk)
-                ])
-                precomputed = False
-            local_ids = torch.arange(len(queries), device=keys.device)
-            for group_local, width in _candidate_groups(local_ids, counts, len(positions)):
-                query_chunk = max(1, _POINT_PAIR_BUDGET // width)
-                if not precomputed:
-                    query_chunk = min(voxel_chunk, query_chunk)
-                for part_local in group_local.split(query_chunk):
-                    part = queries[part_local]
-                    if precomputed:
-                        nb, nbc, nbe = nb_all[part_local], nb_counts_all[part_local], nb_ends_all[part_local]
-                    else:
-                        pv = qv[part_local]
-                        nb = _neighbor_voxels(coords[pv], batches[pv], offsets, lookup, size, shape)
-                        nbc = population[nb]
-                        nbe = nbc.cumsum(-1)
-                    _merge_shell(positions, part, width, nb, nbc, nbe, starts, order,
-                                 best_distances, best_ids)
-        if radius < len(_POINT_VOXEL_SHELLS):
-            query_voxels = inverse[queries]
-            query_scale = None if scale is None else scale[batches[query_voxels]]
-            limit = _outside_distance(positions[queries], coords[query_voxels], shape, radius, query_scale)
-            queries = queries[best_distances[queries].amax(-1) >= limit]
-    return best_ids.masked_fill_(~best_distances.isfinite(), -1)
-
-
-class PointBlock(nn.Module):
-    """用最短体素边长单位的各向同性相对坐标产生逐通道权重，再做逐点通道混合。"""
-
-    def __init__(self, channels):
-        super().__init__()
-        hidden = 2 * channels
-        projection = nn.Linear(hidden, channels)
-        # 初始空间权重为零，首层仍提供可训练的坐标基底。
-        nn.init.zeros_(projection.weight)
-        nn.init.zeros_(projection.bias)
-        self.kernel = nn.Sequential(nn.Linear(3, hidden), nn.GELU(), projection, nn.Tanh())
-        self.mix = nn.Sequential(nn.LayerNorm(channels), nn.Linear(channels, hidden), nn.GELU(),
-                                 nn.Linear(hidden, channels))
-
-    def _aggregate(self, features, positions, neighbors, start):
-        valid = neighbors >= 0
-        target = torch.arange(start, start + len(neighbors), device=neighbors.device)[:, None]
-        source = torch.where(valid, neighbors, target)
-        delta = positions[source] - positions[target]
-        weighted = features[source] * self.kernel(delta)
-        return weighted.masked_fill_(~valid[..., None], 0).sum(1) / valid.sum(1, keepdim=True).clamp_min(1)
-
-    def forward(self, features, positions, neighbors):
-        chunk = _POINT_EDGE_BUDGET // _POINT_NEIGHBORS
-        recompute = self.training and torch.is_grad_enabled()
-        parts = []
-        for start in range(0, len(features), chunk):
-            args = (features, positions, neighbors[start:start + chunk], start)
-            if recompute:
-                part = checkpoint(self._aggregate, *args, use_reentrant=False, preserve_rng_state=False)
-            else:
-                part = self._aggregate(*args)
-            parts.append(part)
-        aggregate = torch.cat(parts)
-        return features + self.mix(aggregate)
 
 
 @dataclass(frozen=True)

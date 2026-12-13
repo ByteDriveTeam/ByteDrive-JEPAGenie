@@ -30,7 +30,7 @@ from src.training.schedule import warmup_cosine
 from .cloud_batches import SAMPLING_KEYS, CloudOrder, cloud_loader
 
 
-VERSION = 12
+VERSION = 13
 INFERENCE_VERSIONS = (VERSION,)
 TRAINING_OBJECTIVE_VERSION = 6
 
