@@ -78,12 +78,13 @@ def split_episodes(path, validation_fraction, seed, *, frame_stride=1):
 
 
 class CloudFrames(AbstractContextManager):
-    """按冻结索引读取；每个进程独立打开并管理归档。"""
+    """按冻结索引读取；每个进程独立打开并管理归档，可选同时返回相邻前帧坐标。"""
 
-    def __init__(self, episodes, *, open_files=1):
+    def __init__(self, episodes, *, open_files=1, include_previous=False):
         self.episodes = episodes
         self.ends = list(accumulate(len(entry["frames"]) for entry in episodes))
         self.open_files = open_files
+        self.include_previous = bool(include_previous)
         self._archives = OrderedDict()
 
     def __getstate__(self):
@@ -97,14 +98,22 @@ class CloudFrames(AbstractContextManager):
             raise IndexError(index)
         number = bisect_right(self.ends, index)
         entry = self.episodes[number]
-        frame = entry["frames"][index - (self.ends[number-1] if number else 0)]
+        local = index - (self.ends[number - 1] if number else 0)
+        frame = entry["frames"][local]
         if number not in self._archives:
             if len(self._archives) == self.open_files:
                 self._archives.popitem(last=False)[1].close()
             self._archives[number] = ArrayArchiveReader(entry["path"])
         self._archives.move_to_end(number)
         archive = self._archives[number]
-        return archive.array(frame, XYZ), archive.array(frame, RGB), np.array(entry["bounds"], np.float32)
+        xyz = archive.array(frame, XYZ)
+        rgb = archive.array(frame, RGB)
+        bounds = np.array(entry["bounds"], np.float32)
+        if not self.include_previous:
+            return xyz, rgb, bounds
+        prev_xyz = (archive.array(entry["frames"][local - 1], XYZ) if local > 0
+                    else np.empty((0, 3), np.float32))
+        return xyz, rgb, bounds, prev_xyz
 
     def close(self):
         while self._archives:

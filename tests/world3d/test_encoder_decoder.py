@@ -9,6 +9,7 @@
 from copy import deepcopy
 from dataclasses import replace
 import json
+import math
 from pathlib import Path
 import weakref
 
@@ -23,8 +24,9 @@ from data import ArrayArchiveWriter
 from data.world3d import CloudFrames, split_episodes
 from src.model.world3d.encoder_decoder import (PointCloudAutoencoder, orthonormalize_6d, rotation_matrix)
 from src.model.world3d.encoder_decoder import losses, sparse
-from src.model.world3d.encoder_decoder.losses import (PointTargets, augmented_view, consistency_loss, coordinate_loss,
-                                                      point_color, reconstruction_terms, texture_sample)
+from src.model.world3d.encoder_decoder.losses import (PointTargets, augmented_view, compute_point_weights,
+                                                      consistency_loss, coordinate_loss, point_color,
+                                                      reconstruction_terms, scheduled_loss_weights, texture_sample)
 from src.model.world3d.encoder_decoder.model import FuseBlock, icnr_init_3d, normalize_xyz, pixel_shuffle_3d
 from src.model.world3d.encoder_decoder.sparse import (PointBlock, SparseBlock, SparseDownsample, flat_index,
                                                      point_neighborhood, voxel_coordinates)
@@ -1024,7 +1026,8 @@ def test_epoch_rotation_mid_epoch_resume_and_reload(tmp_path):
     assert load_model(first["checkpoint"], "cpu").decoder_input.in_channels == 16
     state = torch.load(first["checkpoint"], weights_only=True)
     device = torch.device("cpu")
-    with CloudFrames(state["manifest"]["validation"]) as validation:
+    with CloudFrames(state["manifest"]["validation"],
+                     include_previous=cfg["foreground"]["dynamic_weight"] > 1.0) as validation:
         report = _evaluate(load_model(first["checkpoint"], device), cloud_loader(validation, cfg, device), cfg,
                            DistributedRun(device))
         assert report == state["progress"]["partial_validation"] == first["validation"]
@@ -1037,7 +1040,7 @@ def test_epoch_rotation_mid_epoch_resume_and_reload(tmp_path):
     left = torch.load(continued["checkpoint"], weights_only=True)
     right = torch.load(uninterrupted["checkpoint"], weights_only=True)
     assert left["version"] == right["version"] == 12
-    assert left["training_objective_version"] == right["training_objective_version"] == 5
+    assert left["training_objective_version"] == right["training_objective_version"] == 6
     assert left["settings"]["latent_channels"] == 16
     assert continued["step"] == uninterrupted["step"] == 12
     assert all(torch.equal(tensor, right["model"][name]) for name, tensor in left["model"].items())
@@ -1052,7 +1055,8 @@ def test_epoch_rotation_mid_epoch_resume_and_reload(tmp_path):
     assert all(row["validation"]["color"] >= 0 for row in logs)
     best = torch.load(continued["best_checkpoint"], weights_only=True)
     assert best["progress"]["history"][-1]["validation"]["total"] == min(row["validation"]["total"] for row in logs)
-    with CloudFrames(best["manifest"]["validation"]) as validation:
+    with CloudFrames(best["manifest"]["validation"],
+                     include_previous=cfg["foreground"]["dynamic_weight"] > 1.0) as validation:
         for checkpoint in (continued["best_checkpoint"], continued["checkpoint"]):
             state = torch.load(checkpoint, weights_only=True)
             report = _evaluate(load_model(checkpoint, device), cloud_loader(validation, cfg, device), cfg,
@@ -1062,8 +1066,8 @@ def test_epoch_rotation_mid_epoch_resume_and_reload(tmp_path):
     assert (model.decode(torch.zeros(1, 16, 1, 1, 1), torch.tensor([bounds])).gaussians.opacity.shape
             == (1, 8, 8, 8, 2))
     previous_objective = tmp_path / "previous_objective.pt"
-    left["training_objective_version"] = 4
-    del left["settings"]["color_top_k"]
+    left["training_objective_version"] = 5
+    del left["settings"]["occupancy_focal_gamma"]
     torch.save(left, previous_objective)
     assert load_model(previous_objective, "cpu").decoder_input.in_channels == 16
     with pytest.raises(ValueError, match="训练目标与当前版本不兼容"):
@@ -1272,7 +1276,223 @@ def test_frame_stride_periodic_validation_and_compile_decode(tmp_path, monkeypat
     ("frame_stride", 0),
     ("validate_every", -1),
     ("compile", "triton"),
+    ("occupancy_focal_gamma", -0.1),
+    ("occupancy_dice_weight", -1.0),
+    ("grad_norm_log_every", -1),
+    ("loss_weights", {"extra": 1.0}),
+    ("loss_weights", {"occupancy": 0.25, "coordinates": -0.1, "color": 2.0, "uniformity": 0.1,
+                      "continuity": 0.1, "background": 0.5, "consistency": 0.1}),
+    ("loss_curriculum", {"ramp_fraction": 1.5, "start_scales": {}}),
+    ("loss_curriculum", {"ramp_fraction": 0.2, "start_scales": {"unknown": 1.0}}),
+    ("foreground", {"table_height_m": 0.0, "height_margin_m": -0.001, "foreground_weight": 4.0, "dynamic_weight": 2.0}),
+    ("foreground", {"table_height_m": 0.0, "height_margin_m": 0.001, "foreground_weight": 0.5, "dynamic_weight": 2.0}),
+    ("foreground", {"table_height_m": 0.0, "height_margin_m": 0.001, "foreground_weight": 4.0, "dynamic_weight": 0.9}),
 ])
 def test_encoder_decoder_new_settings_validation(key, value):
     with pytest.raises(ValueError, match=key):
         load_config(overrides={"world3d_encoder_decoder": {key: value}})
+
+
+def test_occupancy_focal_dice_and_voxel_weighting():
+    cfg_plain = {**settings(), "occupancy_focal_gamma": 0.0, "occupancy_dice_weight": 0.0}
+    cfg_focal = {**settings(), "occupancy_focal_gamma": 2.0, "occupancy_dice_weight": 0.5}
+    model = PointCloudAutoencoder(cfg_plain)
+    xyz = torch.tensor([[-0.875, -0.875, -0.875], [0.875, 0.875, 0.875]])
+    rgb = torch.zeros(2, 3, dtype=torch.uint8)
+    pw = torch.tensor([1.0, 4.0])
+    target_plain = PointTargets(xyz, rgb, model.sizes, UNIT_BOUNDS)
+    target_weighted = PointTargets(xyz, rgb, model.sizes, UNIT_BOUNDS, point_weights=pw)
+    outputs = model.decode(torch.zeros(1, cfg_plain["latent_channels"], 1, 1, 1), UNIT_BOUNDS[None])
+    logits = tuple(torch.randn_like(level, requires_grad=True) for level in outputs.occupancy)
+    wrapped = replace(outputs, occupancy=logits)
+
+    terms_plain, _ = reconstruction_terms(wrapped, [target_plain], cfg_plain)
+    ref_levels = []
+    for pred, label in zip(logits, target_plain.occupied):
+        s = pred[0].float()
+        bce = F.binary_cross_entropy_with_logits(s, label.to(s.dtype), reduction="none")
+        pos = label.sum()
+        neg = label.numel() - pos
+        pl = (bce * label).sum() / pos.clamp_min(1)
+        nl = (bce * ~label).sum() / neg.clamp_min(1)
+        ref_levels.append((pl + nl) / ((pos > 0).int() + (neg > 0).int()))
+    ref_plain = torch.stack(ref_levels).mean()
+    torch.testing.assert_close(terms_plain["occupancy"], ref_plain)
+    torch.testing.assert_close(
+        torch.autograd.grad(terms_plain["occupancy"], logits, retain_graph=True),
+        torch.autograd.grad(ref_plain, logits, retain_graph=True),
+    )
+
+    terms_focal, _ = reconstruction_terms(wrapped, [target_weighted], cfg_focal)
+    ref_focal_levels = []
+    for pred, label, vw in zip(logits, target_weighted.occupied, target_weighted.voxel_weights):
+        s = pred[0].float()
+        y = label.to(s.dtype)
+        bce = F.binary_cross_entropy_with_logits(s, y, reduction="none")
+        fl = ((1.0 - torch.exp(-bce)) ** 2.0) * bce
+        pos = label.sum()
+        neg = label.numel() - pos
+        pos_w = y * vw
+        neg_w = (~label).to(s.dtype)
+        pl = (fl * pos_w).sum() / pos_w.sum().clamp_min(1.0)
+        nl = (fl * neg_w).sum() / neg_w.sum().clamp_min(1.0)
+        term = (pl + nl) / ((pos > 0).int() + (neg > 0).int())
+        probs = s.sigmoid()
+        cw = torch.where(label, vw, torch.ones_like(vw))
+        dice = 1.0 - (2.0 * (cw * probs * y).sum() + 1.0) / ((cw * probs).sum() + (cw * y).sum() + 1.0)
+        ref_focal_levels.append(term + 0.5 * dice)
+    ref_focal = torch.stack(ref_focal_levels).mean()
+    torch.testing.assert_close(terms_focal["occupancy"], ref_focal)
+    torch.testing.assert_close(
+        torch.autograd.grad(terms_focal["occupancy"], logits, retain_graph=True),
+        torch.autograd.grad(ref_focal, logits, retain_graph=True),
+    )
+
+    empty_target = PointTargets(xyz[:0], rgb[:0], model.sizes, UNIT_BOUNDS,
+                                point_weights=torch.empty(0),
+                                foreground_mask=torch.empty(0, dtype=torch.bool),
+                                dynamic_mask=torch.empty(0, dtype=torch.bool))
+    terms_empty, metrics_empty = reconstruction_terms(wrapped, [empty_target], cfg_focal)
+    assert torch.isfinite(terms_empty["occupancy"]) and metrics_empty["foreground_occupancy_recall"] == 0.0
+
+
+def test_foreground_and_dynamic_point_weights_and_losses():
+    cfg = {
+        **settings(),
+        "foreground": {"table_height_m": 0.0, "height_margin_m": 0.001, "foreground_weight": 4.0, "dynamic_weight": 2.0},
+    }
+    bounds = torch.tensor([[-0.29, -0.27, -0.03], [0.29, 0.27, 0.28]])
+    size = (8, 8, 8)
+    prev_xyz = torch.tensor([[0.0, 0.0, 0.0]])
+    curr_xyz = torch.tensor([
+        [0.0, 0.0, 0.0],       # 桌面且在上一帧体素内 -> 1.0
+        [0.0, 0.0, 0.0005],    # 未超过 epsilon 且同体素 -> 1.0
+        [0.0, 0.0, 0.002],     # 高于 epsilon 且同体素 -> 4.0
+        [0.2, 0.2, 0.05],      # 高于 epsilon 且新占用体素 -> 8.0
+        [0.2, 0.2, 0.0],       # 桌面但新占用体素 -> 2.0
+    ])
+    weights, fg_mask, dyn_mask = compute_point_weights(curr_xyz, bounds, size, cfg, prev_xyz)
+    assert fg_mask.tolist() == [False, False, True, True, False]
+    assert dyn_mask.tolist() == [False, False, False, True, True]
+    torch.testing.assert_close(weights, torch.tensor([1.0, 1.0, 4.0, 8.0, 2.0]))
+
+    w_first, _, dyn_first = compute_point_weights(curr_xyz, bounds, size, cfg, None)
+    assert not dyn_first.any()
+    torch.testing.assert_close(w_first, torch.tensor([1.0, 1.0, 4.0, 4.0, 1.0]))
+
+    model = PointCloudAutoencoder(cfg)
+    rgb = torch.tensor([[10, 20, 30], [20, 30, 40], [200, 100, 50], [250, 200, 100], [50, 60, 70]], dtype=torch.uint8)
+    target_unweighted = PointTargets(curr_xyz, rgb, model.sizes, bounds)
+    target_weighted = PointTargets(curr_xyz, rgb, model.sizes, bounds,
+                                   point_weights=weights, foreground_mask=fg_mask, dynamic_mask=dyn_mask)
+    outputs = model.decode(torch.zeros(1, cfg["latent_channels"], 1, 1, 1), bounds[None])
+    terms_u, metrics_u = reconstruction_terms(outputs, [target_unweighted], cfg)
+    terms_w, metrics_w = reconstruction_terms(outputs, [target_weighted], cfg)
+    assert "foreground_color" not in metrics_u
+    assert metrics_w["foreground_fraction"] == pytest.approx(0.4)
+    assert metrics_w["dynamic_fraction"] == pytest.approx(0.4)
+    assert all(key in metrics_w for key in ("foreground_color", "table_color",
+                                            "foreground_coordinates", "table_coordinates",
+                                            "foreground_occupancy_recall"))
+    assert all(not value.requires_grad for value in metrics_w.values())
+    assert not torch.isclose(terms_u["color"], terms_w["color"])
+
+    # 一致性损失：全 1 权重等价于无加权；加权后前景体素梯度提升。
+    first = torch.zeros(1, 4, 2, 2, 2, requires_grad=True)
+    second = torch.ones(1, 4, 2, 2, 2)
+    cons_xyz = torch.tensor([[0.0, 0.0, 0.0], [0.2, 0.2, 0.20]])
+    cons_rgb = torch.zeros(2, 3, dtype=torch.uint8)
+    t_sub = PointTargets(cons_xyz, cons_rgb, [(2, 2, 2)], bounds,
+                         point_weights=torch.tensor([1.0, 8.0]))
+    t_ones = PointTargets(cons_xyz, cons_rgb, [(2, 2, 2)], bounds)
+    g_w = torch.autograd.grad(consistency_loss(first, second, [t_sub]), first)[0]
+    g_u = torch.autograd.grad(consistency_loss(first, second, [t_ones]), first)[0]
+    assert g_w[0, 0, 1, 1, 1].abs() > g_u[0, 0, 1, 1, 1].abs()
+    assert g_w[0, 0, 1, 1, 0].abs() < g_u[0, 0, 1, 1, 0].abs()
+
+
+def test_loss_curriculum_and_stationary_validation(tmp_path, monkeypatch):
+    cfg = {
+        **settings(),
+        "loss_weights": {"occupancy": 0.25, "coordinates": 2.0, "color": 2.0, "uniformity": 0.1,
+                         "continuity": 0.1, "background": 0.5, "consistency": 0.1},
+        "loss_curriculum": {"ramp_fraction": 0.5, "start_scales": {"occupancy": 2.0, "coordinates": 0.5, "color": 0.25}},
+    }
+    w0 = scheduled_loss_weights(cfg, 0, 8)
+    assert w0["occupancy"] == pytest.approx(0.5)
+    assert w0["coordinates"] == pytest.approx(1.0)
+    assert w0["color"] == pytest.approx(0.5)
+    assert w0["background"] == pytest.approx(0.5)
+    w_mid = scheduled_loss_weights(cfg, 2, 8)
+    assert w_mid["occupancy"] == pytest.approx(0.25 * 1.5)
+    assert w_mid["coordinates"] == pytest.approx(2.0 * 0.75)
+    w_end = scheduled_loss_weights(cfg, 4, 8)
+    assert w_end == pytest.approx(cfg["loss_weights"])
+    assert scheduled_loss_weights({**cfg, "loss_curriculum": {"ramp_fraction": 0.0, "start_scales": {"color": 0.1}}},
+                                  0, 8) == pytest.approx(cfg["loss_weights"])
+
+    from src.training.world3d.encoder_decoder import engine
+
+    data = tmp_path / "episodes"
+    data.mkdir()
+    archive = load_config()["storage"]["numeric_export"]
+    bounds = [[-0.5, -0.5, -0.1], [0.5, 0.5, 0.3]]
+    for episode in range(2):
+        with ArrayArchiveWriter(data / f"{episode}.h5", archive, {"task": {"workspace": bounds}},
+                                {"pipeline": "world3d", "bundle_id": f"{episode:064x}"}) as writer:
+            xyz = np.array([[0.0, 0.0, 0.0], [0.1, 0.1, 0.05]], np.float32)
+            rgb = np.full_like(xyz, 120, dtype=np.uint8)
+            writer.write(0, {"point_cloud/xyz": xyz, "point_cloud/color": rgb}, {}, {})
+            writer.write(1, {"point_cloud/xyz": xyz + 0.05, "point_cloud/color": rgb}, {}, {})
+
+    seen_eval_weights = []
+    orig_step = engine._step
+
+    def spy_step(model, targets, s, profile=None, *, sample_weight=None, precision="fp32", forward=None,
+                 loss_weights=None, probe_grad_norms=False, grad_norms_out=None):
+        if sample_weight is None:
+            seen_eval_weights.append(s["loss_weights"] if loss_weights is None else loss_weights)
+        return orig_step(model, targets, s, profile, sample_weight=sample_weight, precision=precision,
+                         forward=forward, loss_weights=loss_weights, probe_grad_norms=probe_grad_norms,
+                         grad_norms_out=grad_norms_out)
+
+    monkeypatch.setattr(engine, "_step", spy_step)
+    train({**cfg, "data": str(data), "device": "cpu", "epochs": 2, "max_steps": 1,
+           "grad_norm_log_every": 0, "output": str(tmp_path / "out")})
+    assert seen_eval_weights and all(w == cfg["loss_weights"] for w in seen_eval_weights)
+
+
+def test_grad_norm_probing_is_side_effect_free_and_logged(tmp_path):
+    data = tmp_path / "episodes"
+    data.mkdir()
+    archive = load_config()["storage"]["numeric_export"]
+    bounds = [[-0.5, -0.5, -0.1], [0.5, 0.5, 0.3]]
+    for episode in range(2):
+        with ArrayArchiveWriter(data / f"{episode}.h5", archive, {"task": {"workspace": bounds}},
+                                {"pipeline": "world3d", "bundle_id": f"{episode:064x}"}) as writer:
+            xyz = np.array([[0.0, 0.0, 0.0], [0.1, 0.1, 0.05], [-0.1, 0.1, 0.08]], np.float32)
+            rgb = np.array([[100, 100, 100], [200, 50, 50], [50, 200, 50]], dtype=np.uint8)
+            for frame in range(3):
+                writer.write(frame, {"point_cloud/xyz": xyz + frame * 0.02, "point_cloud/color": rgb}, {}, {})
+
+    base_cfg = {**settings(), "data": str(data), "device": "cpu", "epochs": 2, "max_steps": 2, "ema_decay": 0.9}
+    probed = train({**base_cfg, "grad_norm_log_every": 1, "output": str(tmp_path / "probed")})
+    silent = train({**base_cfg, "grad_norm_log_every": 0, "output": str(tmp_path / "silent")})
+
+    left = torch.load(probed["checkpoint"], weights_only=True)
+    right = torch.load(silent["checkpoint"], weights_only=True)
+    for field in ("model", "online_model", "optimizer", "scheduler"):
+        torch.testing.assert_close(left[field], right[field], rtol=0, atol=0)
+    assert torch.equal(left["ranks"][0]["cpu_rng"], right["ranks"][0]["cpu_rng"])
+
+    assert silent["grad_norms"] is None
+    assert probed["grad_norms"] is not None and probed["grad_norms"]["step"] == 2
+    dec_norms = probed["grad_norms"]["decoder_input"]
+    lat_norms = probed["grad_norms"]["latent"]
+    ratios = probed["grad_norms"]["ratio_to_occupancy"]
+    assert all(math.isfinite(dec_norms[k]) and dec_norms[k] >= 0 for k in ("occupancy", "coordinates", "color"))
+    assert math.isfinite(lat_norms["consistency"]) and lat_norms["consistency"] >= 0
+    assert ratios["occupancy"] == pytest.approx(1.0)
+    rows = [json.loads(line) for line in (Path(base_cfg["data"]).parent / "probed" / "metrics.jsonl").read_text().splitlines()]
+    assert rows[-1]["grad_norms"] == probed["grad_norms"]
+    assert rows[-1]["loss_weights"] == probed["loss_weights"]

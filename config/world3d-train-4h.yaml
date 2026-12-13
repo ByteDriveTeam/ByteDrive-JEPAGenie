@@ -7,6 +7,7 @@ world3d_encoder_decoder:
   accumulation_steps: 4
   checkpoint_every: 250
   validate_every: 500
+  grad_norm_log_every: 250
   compile: auto
 
 world3d_world_model:

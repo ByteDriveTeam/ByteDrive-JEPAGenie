@@ -445,9 +445,20 @@ world3d_encoder_decoder:
   color_chunk: 1024  # 每次颜色和连续性检查点处理的点数
   background_opacity: 0.01
   minimum_mass: 0.25  # 真实点处的最低 Gaussian 核响应
-  # coordinates 用体素单位 Smooth L1 提供辅助几何正则。
-  loss_weights: {occupancy: 1.0, coordinates: 0.1, color: 1.0, uniformity: 0.1,
-                 continuity: 0.1, background: 1.0, consistency: 0.1}
+  occupancy_focal_gamma: 2.0  # 四级占用 Focal 调制指数；0.0 退化为类别平衡 BCE
+  occupancy_dice_weight: 0.5  # 非空占用层叠加的 Soft Dice 权重；0.0 关闭
+  # 目标权重按 v12 实采梯度范数标定，使主损失项在共享解码器入口处于同量级。
+  loss_weights: {occupancy: 0.25, coordinates: 2.0, color: 2.0, uniformity: 0.1,
+                 continuity: 0.1, background: 0.5, consistency: 0.1}
+  loss_curriculum:
+    ramp_fraction: 0.2  # 前 20% 计划优化步由起始倍率余弦过渡至 1.0；0.0 关闭课程
+    start_scales: {occupancy: 2.0, coordinates: 0.5, color: 0.25}
+  foreground:
+    table_height_m: 0.0  # 世界坐标系桌面顶面高度（米），与 world3d worktop 一致
+    height_margin_m: 0.001  # 非桌面高度容差 ε（米），保留贴桌沉降布料
+    foreground_weight: 4.0  # 非桌面点与体素的损失权重倍率；1.0 关闭高度加权
+    dynamic_weight: 2.0  # 相邻帧新增占用体素的额外权重倍率；1.0 关闭且免读前帧
+  grad_norm_log_every: 50  # 0 关闭；正整数按优化步周期（含第 1 步）记录各损失项加权梯度 L2 范数
 
 # 3DWS 预测器。离线编码和训练分别指定 Encoder 权重与缓存 manifest。
 world3d_world_model:

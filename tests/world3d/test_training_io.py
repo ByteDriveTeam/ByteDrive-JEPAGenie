@@ -245,3 +245,36 @@ def test_point_cloud_prefetch_preserves_order_ragged_batches_and_rng(tmp_path):
         del loader
         assert all(not worker.is_alive() for worker in workers)
         assert torch.equal(rng, torch.get_rng_state())
+
+
+def test_cloud_frames_include_previous_and_prefetch_six_tuple(tmp_path):
+    config = load_config()
+    archive = config["storage"]["numeric_export"]
+    settings = {**config["world3d_encoder_decoder"], "batch_size": 2, "num_workers": 2}
+    bounds = [[0, 0, 0], [1, 1, 1]]
+    with ArrayArchiveWriter(tmp_path / "0.h5", archive, {"task": {"workspace": bounds}},
+                            {"pipeline": "world3d", "bundle_id": f"{0:064x}"}) as writer:
+        for frame in range(3):
+            xyz = np.full((frame + 1, 3), 0.1 * (frame + 1), dtype=np.float32)
+            rgb = np.full(xyz.shape, frame * 40, dtype=np.uint8)
+            writer.write(frame, {"point_cloud/xyz": xyz, "point_cloud/color": rgb}, {}, {})
+    episodes = cloud_episodes(tmp_path)
+    with CloudFrames(episodes, open_files=1, include_previous=True) as dataset:
+        assert len(dataset) == 3
+        xyz0, _, _, prev0 = dataset[0]
+        assert len(xyz0) == 1 and prev0.shape == (0, 3) and len(dataset._archives) == 1
+        xyz1, _, _, prev1 = dataset[1]
+        assert len(xyz1) == 2 and len(dataset._archives) == 1
+        np.testing.assert_allclose(prev1, xyz0)
+        xyz2, _, _, prev2 = dataset[2]
+        assert len(xyz2) == 3
+        np.testing.assert_allclose(prev2, xyz1)
+        loader = cloud_loader(dataset, settings, torch.device("cpu"), [0, 1, 2])
+        batches = list(loader)
+        assert len(batches) == 2
+        assert len(batches[0]) == 6
+        assert batches[0][3] == [1, 2] and batches[0][5] == [0, 1]
+        assert batches[1][3] == [3] and batches[1][5] == [2]
+        workers = list(loader._iterator._workers)
+        del loader
+        assert all(not worker.is_alive() for worker in workers)

@@ -54,15 +54,29 @@ class CloudOrder(Sampler):
 
 
 def _collate(clouds):
+    has_previous = bool(clouds) and len(clouds[0]) == 4
     xyz, rgb, bounds, lengths = [], [], [], []
+    prev_xyz, prev_lengths = [], []
     for cloud in clouds:
-        points, colors, workspace = (torch.from_numpy(values) for values in cloud)
+        if has_previous:
+            points, colors, workspace, prev_points = (torch.from_numpy(values) for values in cloud)
+        else:
+            points, colors, workspace = (torch.from_numpy(values) for values in cloud)
+            prev_points = None
         validate_cloud(points, colors, workspace)
         xyz.append(points.float())
         rgb.append(colors)
         bounds.append(workspace)
         lengths.append(len(points))
-    return torch.cat(xyz), torch.cat(rgb), torch.stack(bounds), lengths
+        if has_previous:
+            prev = prev_points.float()
+            if prev.ndim != 2 or prev.shape[1] != 3 or not torch.isfinite(prev).all():
+                raise ValueError("前帧点云 XYZ 须为有限 [M,3] 张量")
+            prev_xyz.append(prev)
+            prev_lengths.append(len(prev))
+    if not has_previous:
+        return torch.cat(xyz), torch.cat(rgb), torch.stack(bounds), lengths
+    return torch.cat(xyz), torch.cat(rgb), torch.stack(bounds), lengths, torch.cat(prev_xyz), prev_lengths
 
 
 def cloud_loader(dataset, settings, device, sampler=None, *, training=True):

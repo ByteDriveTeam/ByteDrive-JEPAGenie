@@ -209,3 +209,25 @@ Windows、Python 3.12、PyTorch 2.15 CPU 读取基准。使用 128 个独立 HDF
 - v12 检查点（拒绝 v11）与 `encoding_revision: 3` v4 缓存身份、BF16 autocast 下几何/6D 正交化与损失保持 FP32、以及双进程 CPU/Gloo EMA 续训。
 
 在 `16×16×16` 合成局域点云（同时含非空与空最粗体素）的 FP32 两步对照中，完整 v12 模型（含全部新增 Norm）在第 0 步所有层梯度 L2 范数为旁路新增 Norm 基线的 `1.18×–7.06×`（`point_input` `0.965 vs 0.330`，`fill` `3.025 vs 0.767`，`fuse` `10.130 vs 1.435`），一次 AdamW 更新后（损失由 `1.64859` 降至 `1.18080`，基线为 `1.51864 → 1.33121`）第 1 步各层仍保持 `0.27×–2.11×` 的健康有限梯度，未发生梯度衰减或坍塌。文件索引（`tools/check_index.py`，199 个文件）与 `git diff --check` 通过。CUDA 路径与真实数据长程训练未在本地验证。
+
+### v12 训练目标 v6 梯度均衡与前景/动态加权
+
+3DWS 与配置回归测试集（`tests/world3d/test_encoder_decoder.py`、`tests/world3d/test_training_io.py`、`tests/world3d/test_training_ddp.py`、`tests/test_config_loading.py`）在项目环境 CPU 路径通过 **85 项**（217.28 秒），覆盖：
+
+- 类别平衡 Focal BCE（`occupancy_focal_gamma: 2.0`）+ 非空层加权 Soft Dice（`occupancy_dice_weight: 0.5`）的数值与梯度参考对照，以及全 0 参数退化、空点云跳过 Dice 和前景体素正类权重传播；
+- 纯损失侧高度前景（$z > 0.001\text{ m}$、`foreground_weight: 4.0`）与相邻帧最高分辨率网格新增占用动态加权（`dynamic_weight: 2.0`）对 `occupancy`、`coordinates`、`color`、`continuity`、`uniformity`、`consistency` 的精确加权及前景/桌面分项指标（全部保持 `requires_grad=False`）；
+- `augmented_view` 保持均匀随机遮蔽与输入点数不变；
+- 余弦权重课程 `loss_curriculum`（前 20% 步由 `{occupancy: 2.0, coordinates: 0.5, color: 0.25}` 过渡至 `1.0`）及验证固定使用最终目标权重；
+- `grad_norm_log_every` 周期性梯度范数探测与 `grad_norm_log_every=0` 的零副作用逐位等价性、`CloudFrames(..., include_previous=True)` 与 6 元组多进程预取、以及新配置项校验和 v5 目标拒绝续训。
+
+在实采叠布归档 `output/3dws-encoder-decoder-cpu-independent/episodes/expert_mixed_00000_901243215.h5`（默认 `48×48×24` 网格、每体素 16 个 Gaussian、FP32、CPU 4 线程、种子 0）上实测，总点数中 80.3% 位于静态桌面（$z \le 0.001\text{ m}$），开启前景/动态加权后第 1 帧（24,576 点）前景权重占比由 `19.69%` 提升至 `60.90%`、动态区（`11.67%` 点）权重占比达 `45.25%`；共享解码器入口 `decoder_input.weight` 的加权梯度 L2 范数如下：
+
+| 损失项 | v5 基线（第 0 帧）`g_dec` | v6 课程起点（第 1 帧）`g_dec`（相对 `occ`） | v6 目标权重（第 1 帧）`g_dec`（相对 `occ`） | v6 目标权重 `g_lat` |
+| --- | ---: | ---: | ---: | ---: |
+| `occupancy` | `5.252×10⁻¹` (`1.00×`) | `2.360×10⁻¹` (`1.000×`) | `1.180×10⁻¹` (`1.000×`) | `4.376×10⁻³` |
+| `coordinates` | `5.687×10⁻³` (`1/92.4×`) | `6.549×10⁻²` (`0.278×`) | `1.310×10⁻¹` (`1.110×`) | `8.408×10⁻³` |
+| `color` | `8.452×10⁻²` (`1/6.2×`) | `4.089×10⁻²` (`0.173×`) | `1.636×10⁻¹` (`1.386×`) | `7.583×10⁻³` |
+| `background` | `1.621×10⁻¹` (`0.31×`) | `9.232×10⁻²` (`0.391×`) | `9.232×10⁻²` (`0.782×`) | `2.287×10⁻³` |
+| `uniformity` | `2.863×10⁻²` (`5.0× > coord`) | `5.002×10⁻²` (`0.212×`) | `5.002×10⁻²` (`0.424×`) | `2.916×10⁻³` |
+
+在两条实采叠布归档上进行 `48×48×24` 网格（`gaussians_per_voxel=4`、`batch_size=1`、`grad_norm_log_every=1`）CPU 两步训练与第 1 步中断续训冒烟验证：第 2 步 `decoder_input` 加权梯度 `occupancy=0.0791`、`coordinates=0.1630`（`2.06×`）、`color=0.1432`（`1.81×`）、`background=0.1198`（`1.51×`）、`continuity=2.32×10⁻⁴`，验证 `total=1.12678`（`foreground_occupancy_recall=0.56603`、`foreground_color=0.2532`、`table_color=0.09042`）。文件索引（`tools/check_index.py`，201 个文件）与 `git diff --check` 通过。本机无 CUDA GPU，CUDA BF16 路径、吞吐及长程收敛效果仍待目标 GPU 环境实测。

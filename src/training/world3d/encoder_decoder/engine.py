@@ -17,8 +17,8 @@ import torch
 from config import project_path
 from data.world3d import CloudFrames, split_episodes
 from src.model.world3d.encoder_decoder import PointCloudAutoencoder
-from src.model.world3d.encoder_decoder.losses import (PointTargets, augmented_view, consistency_loss,
-                                                      reconstruction_terms)
+from src.model.world3d.encoder_decoder.losses import (PointTargets, augmented_view, compute_point_weights,
+                                                      consistency_loss, reconstruction_terms, scheduled_loss_weights)
 from src.training.checkpoints import (EMA, output_lock, recover_best, restore_rng, rng_state, save_checkpoint,
                                       seed_torch, update_best)
 from src.training.checks import require_cuda_bf16
@@ -32,7 +32,7 @@ from .cloud_batches import SAMPLING_KEYS, CloudOrder, cloud_loader
 
 VERSION = 12
 INFERENCE_VERSIONS = (VERSION,)
-TRAINING_OBJECTIVE_VERSION = 5
+TRAINING_OBJECTIVE_VERSION = 6
 
 
 def select_device(name):
@@ -70,11 +70,54 @@ def load_model(path, device="auto"):
     return model.to(select_device(device)).eval()
 
 
-def _batch(batch, device, sizes):
-    xyz, rgb, bounds, lengths = batch
-    xyz, rgb, bounds = (value.to(device=device, non_blocking=value.is_pinned()) for value in (xyz, rgb, bounds))
-    return [PointTargets(points, colors, sizes, workspace) for points, colors, workspace in
-            zip(xyz.split(lengths), rgb.split(lengths), bounds, strict=True)]
+def _batch(batch, device, sizes, settings=None):
+    if len(batch) == 6:
+        xyz, rgb, bounds, lengths, prev_xyz, prev_lengths = batch
+        xyz, rgb, bounds, prev_xyz = (
+            value.to(device=device, non_blocking=value.is_pinned())
+            for value in (xyz, rgb, bounds, prev_xyz)
+        )
+        previous_items = prev_xyz.split(prev_lengths)
+    else:
+        xyz, rgb, bounds, lengths = batch
+        xyz, rgb, bounds = (
+            value.to(device=device, non_blocking=value.is_pinned())
+            for value in (xyz, rgb, bounds)
+        )
+        previous_items = (None,) * len(lengths)
+    targets = []
+    for points, colors, workspace, prev_points in zip(
+        xyz.split(lengths), rgb.split(lengths), bounds, previous_items, strict=True
+    ):
+        if settings is not None:
+            pw, fg_mask, dyn_mask = compute_point_weights(points, workspace, sizes[0], settings, prev_points)
+            targets.append(
+                PointTargets(points, colors, sizes, workspace,
+                             point_weights=pw, foreground_mask=fg_mask, dynamic_mask=dyn_mask)
+            )
+        else:
+            targets.append(PointTargets(points, colors, sizes, workspace))
+    return targets
+
+
+def _probe_grad_norms(terms, weights, decoder_param, decoder_latent):
+    """无副作用探测各加权重建损失项在共享解码器入口与 latent 上的梯度 L2 范数。"""
+    dec_norms = {}
+    lat_norms = {}
+    for name, value in terms.items():
+        weighted = weights[name] * value
+        if weights[name] > 0 and weighted.requires_grad:
+            g_dec, g_lat = torch.autograd.grad(
+                weighted, (decoder_param, decoder_latent), retain_graph=True, allow_unused=True
+            )
+            dec_norms[name] = g_dec.float().norm().item() if g_dec is not None else 0.0
+            lat_norms[name] = g_lat.float().norm().item() if g_lat is not None else 0.0
+        else:
+            dec_norms[name] = 0.0
+            lat_norms[name] = 0.0
+    occ_norm = dec_norms.get("occupancy", 0.0)
+    ratios = {name: (norm / occ_norm if occ_norm > 0 else None) for name, norm in dec_norms.items()}
+    return {"decoder_input": dec_norms, "latent": lat_norms, "ratio_to_occupancy": ratios}
 
 
 def _elapsed(device, start, name, profile):
@@ -83,7 +126,8 @@ def _elapsed(device, start, name, profile):
         profile[name] = profile.get(name, 0.0) + perf_counter() - start
 
 
-def _step(model, targets, settings, profile=None, *, sample_weight=None, precision="fp32", forward=None):
+def _step(model, targets, settings, profile=None, *, sample_weight=None, precision="fp32", forward=None,
+          loss_weights=None, probe_grad_norms=False, grad_norms_out=None):
     training = sample_weight is not None
     device = targets[0].xyz.device
     if forward is None:
@@ -99,10 +143,10 @@ def _step(model, targets, settings, profile=None, *, sample_weight=None, precisi
         with torch.autocast(device.type, dtype=torch.bfloat16, enabled=precision == "bf16"):
             views.append(forward("encode_normalized", *zip(*clouds), bounds, profile=profile))
     _elapsed(device, start, "encode", profile)
-    weights = settings["loss_weights"]
+    weights = settings["loss_weights"] if loss_weights is None else loss_weights
     reports = {}
     latent_grads = []
-    for latent in views:
+    for view_index, latent in enumerate(views):
         start = perf_counter()
         decoder_latent = latent.detach().requires_grad_(True) if training else latent
         with torch.autocast(device.type, dtype=torch.bfloat16, enabled=precision == "bf16"):
@@ -120,6 +164,8 @@ def _step(model, targets, settings, profile=None, *, sample_weight=None, precisi
             raise RuntimeError("3DWS 重建损失出现非有限值")
         start = perf_counter()
         if training:
+            if probe_grad_norms and view_index == 0 and grad_norms_out is not None:
+                grad_norms_out.update(_probe_grad_norms(terms, weights, model.decoder_input.weight, decoder_latent))
             (loss * (sample_weight / len(views))).backward()
             latent_grads.append(decoder_latent.grad)
         _elapsed(device, start, "backward", profile)
@@ -133,6 +179,15 @@ def _step(model, targets, settings, profile=None, *, sample_weight=None, precisi
         consistency = consistency_loss(*views, targets)
         if not torch.isfinite(consistency):
             raise FloatingPointError("3DWS 一致性损失出现非有限值")
+        if probe_grad_norms and grad_norms_out is not None:
+            weighted_cons = weights["consistency"] * consistency
+            if weights["consistency"] > 0 and weighted_cons.requires_grad:
+                (g_cons,) = torch.autograd.grad(weighted_cons, (views[0],), retain_graph=True, allow_unused=True)
+                grad_norms_out.setdefault("latent", {})["consistency"] = (
+                    g_cons.float().norm().item() if g_cons is not None else 0.0
+                )
+            else:
+                grad_norms_out.setdefault("latent", {})["consistency"] = 0.0
         # 重建梯度与一致性梯度一起穿过两份 Encoder 图。
         torch.autograd.backward((*views, (sample_weight * weights["consistency"]) * consistency),
                                 (*latent_grads, None))
@@ -155,7 +210,7 @@ def _evaluate(model, loader, settings, run):
     totals = {}
     with run.check_local():
         for batch in loader:
-            targets = _batch(batch, run.device, model.sizes)
+            targets = _batch(batch, run.device, model.sizes, settings)
             _accumulate(totals, _step(model, targets, settings), len(targets))
     return _global_metrics(totals, len(loader.dataset), run)
 
@@ -197,6 +252,8 @@ def _write_metrics(output, progress, ranks):
             _accumulate(totals, local["totals"], 1)
         rows.append({"epoch": progress["epoch"] + 1, "step": progress["step"], "partial": True,
                      "learning_rate": progress["learning_rate"], "precision": progress["precision"],
+                     "loss_weights": progress.get("loss_weights"),
+                     "grad_norms": progress.get("grad_norms"),
                      "train": {name: value / progress["cursor"] for name, value in totals.items()},
                      "validation": progress["partial_validation"]})
     temporary.write_text("".join(json.dumps(row, allow_nan=False) + "\n" for row in rows), encoding="utf-8")
@@ -245,7 +302,8 @@ def _train(settings, resume, run, lock):
         if settings["latent_channels"] != saved_channels:
             raise ValueError(f"续训需设置 latent_channels: {saved_channels}，与检查点保持一致")
         adjustable = {"output", "device", "max_steps", "checkpoint_every", "validate_every", "compile",
-                      "num_workers", "prefetch_batches", "open_files_per_worker", *SAMPLING_KEYS}
+                      "num_workers", "prefetch_batches", "open_files_per_worker", "grad_norm_log_every",
+                      *SAMPLING_KEYS}
         compat_defaults = {"frame_stride": 1}
         if any(settings[key] != saved["settings"].get(key, compat_defaults.get(key))
                for key in settings if key not in adjustable):
@@ -265,19 +323,21 @@ def _train(settings, resume, run, lock):
     optimizer = torch.optim.AdamW(model.parameters(), lr=settings["learning_rate"],
                                   weight_decay=settings["weight_decay"])
     progress = {"epoch": 0, "cursor": 0, "step": 0, "totals": {}, "history": [], "elapsed": 0.0,
-                "partial_validation": None}
+                "partial_validation": None, "loss_weights": None, "grad_norms": None}
     checkpoint_path = path if same_output else output / "last.pt"
     profile = {}
     limit = settings["max_steps"]
     batch_size = settings["batch_size"]
     accumulation = settings["accumulation_steps"]
     effective = batch_size * accumulation * run.size
-    with (CloudFrames(manifest["train"], open_files=settings["open_files_per_worker"]) as training,
-          CloudFrames(manifest["validation"]) as validation):
+    use_previous = settings["foreground"]["dynamic_weight"] > 1.0
+    with (CloudFrames(manifest["train"], open_files=settings["open_files_per_worker"],
+                      include_previous=use_previous) as training,
+          CloudFrames(manifest["validation"], include_previous=use_previous) as validation):
         if not len(training):
             raise ValueError("3DWS 自编码器训练划分没有有效点云帧")
-        scheduler = warmup_cosine(optimizer, ceil(len(training) / effective) * settings["epochs"],
-                                  settings["warmup_fraction"])
+        total_steps = ceil(len(training) / effective) * settings["epochs"]
+        scheduler = warmup_cosine(optimizer, total_steps, settings["warmup_fraction"])
         if saved is not None:
             progress = saved["progress"]
             local = saved["ranks"][run.rank]
@@ -320,13 +380,24 @@ def _train(settings, resume, run, lock):
                     data_clock = clock
                     group_count = min(effective, len(training) - progress["cursor"])
                     local_count = len(range(run.rank, group_count, run.size))
+                    step_weights = scheduled_loss_weights(settings, progress["step"], total_steps)
+                    grad_log_every = settings["grad_norm_log_every"]
+                    should_probe = bool(
+                        grad_log_every and (progress["step"] == 0 or (progress["step"] + 1) % grad_log_every == 0)
+                    )
+                    step_grad_norms = {} if should_probe else None
                     optimizer.zero_grad(set_to_none=True)
                     with run.check_local(), forward.no_sync():
-                        for batch in islice(stream, ceil(local_count / batch_size)):
+                        for micro_index, batch in enumerate(islice(stream, ceil(local_count / batch_size))):
                             profile["data_wait"] = profile.get("data_wait", 0.0) + perf_counter() - data_clock
-                            targets = _batch(batch, device, model.sizes)
-                            report = _step(model, targets, settings, profile, sample_weight=len(targets) / group_count,
-                                           precision=precision, forward=forward)
+                            targets = _batch(batch, device, model.sizes, settings)
+                            probe_now = should_probe and micro_index == 0
+                            report = _step(
+                                model, targets, settings, profile,
+                                sample_weight=len(targets) / group_count, precision=precision, forward=forward,
+                                loss_weights=step_weights, probe_grad_norms=probe_now,
+                                grad_norms_out=step_grad_norms if probe_now else None,
+                            )
                             _accumulate(progress["totals"], report, len(targets))
                             data_clock = perf_counter()
                     synchronize_gradients(model, run)
@@ -336,7 +407,9 @@ def _train(settings, resume, run, lock):
                     ema.update(model)
                     scheduler.step()
                     optimizer.zero_grad(set_to_none=True)
-                    progress.update(learning_rate=learning_rate, precision=precision)
+                    progress.update(learning_rate=learning_rate, precision=precision, loss_weights=step_weights)
+                    if step_grad_norms:
+                        progress["grad_norms"] = {"step": progress["step"] + 1, **step_grad_norms}
                     progress["cursor"] += group_count
                     progress["step"] += 1
                     progress["elapsed"] += perf_counter() - clock
@@ -352,8 +425,11 @@ def _train(settings, resume, run, lock):
                         update_best(progress, val["total"] if val is not None else None)
                         progress["epoch"] += 1
                         progress["history"].append({"epoch": progress["epoch"], "step": progress["step"],
-                                                    "learning_rate": learning_rate, "precision": precision, "train": report,
-                                                    "validation": val, "train_seconds": progress["elapsed"]})
+                                                    "learning_rate": learning_rate, "precision": precision,
+                                                    "loss_weights": progress["loss_weights"],
+                                                    "grad_norms": progress["grad_norms"],
+                                                    "train": report, "validation": val,
+                                                    "train_seconds": progress["elapsed"]})
                         progress.update(cursor=0, totals={}, elapsed=0.0)
                         checkpoint_path = output / f"epoch_{progress['epoch']:06d}.pt"
                         _checkpoint(checkpoint_path, model, ema, optimizer, scheduler, settings, manifest,
@@ -367,7 +443,9 @@ def _train(settings, resume, run, lock):
                         progress["partial_validation"] = val
                         progress["history"].append({"epoch": progress["epoch"] + 1, "step": progress["step"],
                                                     "partial": True, "learning_rate": learning_rate,
-                                                    "precision": precision, "train": report, "validation": val})
+                                                    "precision": precision, "loss_weights": progress["loss_weights"],
+                                                    "grad_norms": progress["grad_norms"],
+                                                    "train": report, "validation": val})
                         checkpoint_path = output / "last.pt"
                         _checkpoint(checkpoint_path, model, ema, optimizer, scheduler, settings, manifest,
                                     progress, sampling, run)
@@ -393,6 +471,7 @@ def _train(settings, resume, run, lock):
     result = {"checkpoint": str(checkpoint_path), "step": progress["step"], "epoch": progress["epoch"],
               "best_checkpoint": str(output / "best.pt") if "best_step" in progress else None,
               "device": str(device), "world_size": run.size, "train": report, "validation": val,
+              "loss_weights": progress.get("loss_weights"), "grad_norms": progress.get("grad_norms"),
               "seconds": profile, "sampling": sampling, "compiled": compile_enabled}
     if device.type == "cuda":
         result.update(peak_allocated_bytes=torch.cuda.max_memory_allocated(device),
