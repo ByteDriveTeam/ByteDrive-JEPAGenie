@@ -3,7 +3,7 @@
 模块: src/training/world3d/world_model/rollout.py
 依赖: torch, config, src.model.world3d.encoder_decoder, src.training.precision
 读取配置: world3d_world_model（经参数传入）
-对外接口: noisy_history, rollout, epoch_precision, calibrate_batch, can_cache_cuda
+对外接口: noisy_history, rollout, in_fp32_tail, epoch_precision, calibrate_batch, can_cache_cuda
 """
 
 from contextlib import contextmanager, nullcontext
@@ -93,10 +93,15 @@ def rollout(model, history, targets, actions, precision, group_targets=None, *, 
     return totals, memory, history
 
 
+def in_fp32_tail(settings, stage, epoch):
+    """判断当前轮是否落在所选阶段配置的 FP32 退火区间。"""
+    tail = settings["fp32_epochs"][stage - 1]
+    return epoch >= settings["epochs"] - tail
+
+
 def epoch_precision(settings, stage, epoch, device):
     """在所选手动阶段的末尾切换 FP32。"""
-    tail = settings["fp32_epochs"][stage - 1]
-    if device.type == "cpu" or epoch >= settings["epochs"] - tail:
+    if device.type == "cpu" or in_fp32_tail(settings, stage, epoch):
         return "fp32"
     return settings["precision"]
 

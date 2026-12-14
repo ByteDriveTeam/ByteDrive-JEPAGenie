@@ -2,7 +2,7 @@
 
 模块: src/training/checkpoints.py
 依赖: torch, 标准库
-读取配置: —（调用方传入 EMA 衰减值）
+读取配置: —（调用方传入 EMA 衰减值及可选的步级上限）
 对外接口: EMA, rng_state, restore_rng, seed_torch, output_lock, update_best, save_checkpoint, recover_best
 """
 
@@ -35,10 +35,11 @@ class EMA:
         return min(self.decay, (1.0 + current) / (10.0 + current))
 
     @torch.no_grad()
-    def update(self, model):
+    def update(self, model, *, max_decay=1.0):
+        """用当前在线权重更新 EMA，可为本步进一步限制衰减率。"""
         if not self.decay:
             return
-        decay = self.effective_decay(self.step)
+        decay = min(self.effective_decay(), max_decay)
         self.step += 1
         averaged = [param for param in self.model.parameters() if param.is_floating_point()]
         current = [param.detach() for param in model.parameters() if param.is_floating_point()]

@@ -340,7 +340,11 @@ class PointCloudAutoencoder(nn.Module):
         scale = 0.05 * edge + 0.70 * edge * geometry[..., 3:6].sigmoid()
         rotation = orthonormalize_6d(geometry[..., 6:12])
         margin = self.opacity_margin
-        opacity = ((1.0 + 2.0 * margin) * raw[..., 12].to(dtype).sigmoid() - margin).clamp(0.0, 1.0)
+        shifted_opacity = (1.0 + 2.0 * margin) * raw[..., 12].to(dtype).sigmoid() - margin
+        opacity = shifted_opacity.clamp(0.0, 1.0)
+        if self.training:
+            # 截断只影响前向，反向沿用未截断 sigmoid 的导数。
+            opacity = opacity.detach() + (shifted_opacity - shifted_opacity.detach())
         sh_count = (self.sh_degree + 1) ** 2
         sh_dim = 3 * sh_count
         color = raw[..., 13:13 + sh_dim].to(dtype).unflatten(-1, (sh_count, 3))

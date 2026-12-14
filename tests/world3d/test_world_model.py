@@ -915,9 +915,42 @@ def test_prepare_cache_and_train_four_stages(tmp_path, monkeypatch):
     assert all(torch.equal(a["model"][key], b["model"][key]) for key in a["model"])
     for key, expected in b["optimizer"]["state"].items():
         assert all(torch.equal(a["optimizer"]["state"][key][name], value) for name, value in expected.items())
-    fourth = train({**settings, "output": str(tmp_path / "stage4")}, 4, init_from=third["checkpoint"])
+    fourth_settings = {**settings, "output": str(tmp_path / "stage4"), "epochs": 2,
+                       "fp32_epochs": [0, 0, 0, 1], "fp32_ema_decay": .2}
+    caps = []
+    update_ema = engine.EMA.update
+
+    def track_ema(ema, model, *, max_decay=1.0):
+        caps.append(max_decay)
+        update_ema(ema, model, max_decay=max_decay)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(engine.EMA, "update", track_ema)
+        interrupted = train({**fourth_settings, "max_steps": 3}, 4, init_from=third["checkpoint"])
+        assert interrupted["epoch"] == 1 and caps == [1.0, 1.0, .2]
+        for override in ({"min_lr_ratio": 0.0}, {"fp32_ema_decay": .3}):
+            with pytest.raises(ValueError, match="续训要求.*训练日程"):
+                train({**fourth_settings, **override}, 4, resume="latest")
+        fourth = train({**fourth_settings, "max_steps": 0}, 4, resume="latest")
+        assert caps == [1.0, 1.0, .2, .2]
+
+    fourth_baseline = train({**fourth_settings, "output": str(tmp_path / "stage4-baseline"), "max_steps": 0},
+                            4, init_from=third["checkpoint"])
     state = torch.load(fourth["checkpoint"], weights_only=True)
+    baseline = torch.load(fourth_baseline["checkpoint"], weights_only=True)
+    for key in ("online_model", "model", "optimizer", "scheduler", "ranks"):
+        torch.testing.assert_close(state[key], baseline[key], rtol=0, atol=0)
+    assert state["progress"] == baseline["progress"]
     assert state["optimizer"]["param_groups"][0]["initial_lr"] == pytest.approx(7.5e-5)
+    assert state["optimizer"]["param_groups"][0]["lr"] == pytest.approx(3.75e-6)
+    assert state["settings"]["min_lr_ratio"] == .05 and state["settings"]["fp32_ema_decay"] == .2
+
+    legacy_settings = {**fourth_settings, "output": str(tmp_path / "stage4-legacy"),
+                       "min_lr_ratio": 0.0, "fp32_ema_decay": 1.0}
+    legacy = train(legacy_settings, 4, init_from=third["checkpoint"])
+    legacy_state = torch.load(legacy["checkpoint"], weights_only=True)
+    assert {"min_lr_ratio", "fp32_ema_decay"}.isdisjoint(legacy_state["settings"])
+    assert train({**legacy_settings, "max_steps": 2}, 4, resume="latest")["step"] == 2
     assert len(third["validation"]["per_step"]) == 8 and len(fourth["validation"]["per_step"]) == 16
     long = {**settings, "output": str(tmp_path / "stage4-long"), "stage4_rollout_steps": 17}
     longer = train(long, 4, init_from=third["checkpoint"])
@@ -1130,6 +1163,14 @@ def test_4d_rope_per_axis_bases_balance_band_utilization():
     ("noise_ar_rho", 1.0),
     ("noise_ar_rho", True),
     ("noise_ar_rho", float("nan")),
+    ("min_lr_ratio", -0.01),
+    ("min_lr_ratio", 1.01),
+    ("min_lr_ratio", True),
+    ("min_lr_ratio", float("nan")),
+    ("fp32_ema_decay", -0.01),
+    ("fp32_ema_decay", 1.01),
+    ("fp32_ema_decay", False),
+    ("fp32_ema_decay", float("inf")),
 ])
 def test_world_model_new_settings_validation(key, value):
     with pytest.raises(ValueError, match=key):

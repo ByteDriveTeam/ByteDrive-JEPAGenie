@@ -27,6 +27,7 @@ from src.training.schedule import warmup_cosine
 from src.training.world3d.encoder_decoder import train as train_encoder
 from src.training.world3d.world_model import load_model, prepare, train as train_predictor
 from src.training.world3d.world_model.engine import _evaluate, _evaluate_schedule, _stage2_validation_schedule
+from src.training.world3d.world_model.rollout import in_fp32_tail
 from test_world_model import _archive
 
 
@@ -193,6 +194,55 @@ def test_shared_warmup_cosine_tracks_optimizer_steps():
     assert rates[:3] == [0.5, 1.0, 1.0]
     assert rates[2:] == sorted(rates[2:], reverse=True)
     assert rates[-1] > 0 and optimizer.param_groups[0]["lr"] == 0
+
+
+@pytest.mark.parametrize(("preset", "expected_tail_rate"), [
+    (None, 4.0612175e-6), ("config/world3d-train-4h.yaml", 5.6802608e-6),
+])
+def test_predictor_cosine_floor_in_fp32_tail(preset, expected_tail_rate):
+    settings = load_config(preset)["world3d_world_model"]
+    assert settings["min_lr_ratio"] == 0.05 and settings["fp32_ema_decay"] == 0.99
+    rounds = 10
+    epochs = settings["epochs"]
+    tail_epoch = epochs - settings["fp32_epochs"][3]
+    assert not in_fp32_tail(settings, 4, tail_epoch - 1)
+    assert in_fp32_tail(settings, 4, tail_epoch)
+    assert not in_fp32_tail(settings, 3, epochs - 1)
+    peak = settings["learning_rate"] * settings["stage_learning_rate_scales"][3]
+    optimizer = torch.optim.SGD([torch.nn.Parameter(torch.zeros(()))], lr=peak)
+    total_steps = rounds * epochs
+    scheduler = warmup_cosine(optimizer, total_steps, settings["warmup_fraction"],
+                              min_lr_ratio=settings["min_lr_ratio"])
+    rates = [scheduler.get_last_lr()[0]]
+    for _ in range(total_steps):
+        optimizer.step()
+        scheduler.step()
+        rates.append(scheduler.get_last_lr()[0])
+    assert rates[0] == pytest.approx(peak / int(total_steps * settings["warmup_fraction"]))
+    assert max(rates) == peak
+    tail = rates[tail_epoch * rounds:]
+    assert tail[0] == pytest.approx(expected_tail_rate)
+    assert tail == sorted(tail, reverse=True)
+    assert tail[-1] == pytest.approx(3.75e-6)
+
+
+def test_ema_update_caps_decay_without_resetting_the_step():
+    model = torch.nn.Linear(1, 1, bias=False)
+    with torch.no_grad():
+        model.weight.zero_()
+    ema = checkpoints.EMA(model, .999, step=10000)
+    with torch.no_grad():
+        model.weight.fill_(1.0)
+    ema.update(model, max_decay=.99)
+    assert ema.model.weight.item() == pytest.approx(.01)
+    ema.update(model)
+    assert ema.model.weight.item() == pytest.approx(.01099)
+    assert ema.step == 10002
+    lower_decay = checkpoints.EMA(model, .9, step=10000)
+    with torch.no_grad():
+        model.weight.zero_()
+    lower_decay.update(model, max_decay=.99)
+    assert lower_decay.model.weight.item() == pytest.approx(.9)
 
 
 def test_ema_warmup_and_deterministic_step_resume():

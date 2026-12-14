@@ -33,7 +33,7 @@ from .cloud_batches import SAMPLING_KEYS, CloudOrder, cloud_loader
 
 VERSION = 14
 INFERENCE_VERSIONS = (VERSION,)
-TRAINING_OBJECTIVE_VERSION = 9
+TRAINING_OBJECTIVE_VERSION = 10
 
 
 def select_device(name):
@@ -123,8 +123,19 @@ def _elapsed(device, start, name, profile):
         profile[name] = profile.get(name, 0.0) + perf_counter() - start
 
 
+@torch.no_grad()
+def _opacity_diagnostics(opacity, bias, gaussian_channels):
+    """统计解码场每体素的活跃数及所有槽位的不透明度偏置分位数。"""
+    counts = (opacity > 0).sum(dim=-1).flatten()
+    hist = torch.bincount(counts, minlength=opacity.shape[-1] + 1).tolist()
+    logits = bias.reshape(-1, gaussian_channels)[:, 12].float()
+    quantiles = torch.quantile(logits, logits.new_tensor([0.0, 0.1, 0.5, 0.9, 1.0])).tolist()
+    return {"active_gaussians_per_voxel": hist,
+            "opacity_bias_quantiles": dict(zip(("p0", "p10", "p50", "p90", "p100"), quantiles))}
+
+
 def _step(model, targets, settings, profile=None, *, sample_weight=None, precision="fp32", forward=None,
-          loss_weights=None, probe_grad_norms=False, grad_norms_out=None):
+          loss_weights=None, probe_grad_norms=False, grad_norms_out=None, opacity_diagnostics_out=None):
     training = sample_weight is not None
     device = targets[0].xyz.device
     if forward is None:
@@ -172,6 +183,10 @@ def _step(model, targets, settings, profile=None, *, sample_weight=None, precisi
         if training:
             if probe_grad_norms and view_index == 0 and grad_norms_out is not None:
                 grad_norms_out.update(_probe_grad_norms(terms, weights, model.decoder_input.weight, base_latent))
+            if view_index == 0 and opacity_diagnostics_out is not None:
+                opacity_diagnostics_out.update(_opacity_diagnostics(
+                    outputs.gaussians.opacity, model.splat_head.bias, model.gaussian_channels
+                ))
             (loss * (sample_weight / len(views))).backward()
             latent_grads.append(base_latent.grad)
         _elapsed(device, start, "backward", profile)
@@ -260,6 +275,7 @@ def _write_metrics(output, progress, ranks):
                      "learning_rate": progress["learning_rate"], "precision": progress["precision"],
                      "loss_weights": progress.get("loss_weights"),
                      "grad_norms": progress.get("grad_norms"),
+                     "opacity_diagnostics": progress.get("opacity_diagnostics"),
                      "train": {name: value / progress["cursor"] for name, value in totals.items()},
                      "validation": progress["partial_validation"]})
     temporary.write_text("".join(json.dumps(row, allow_nan=False) + "\n" for row in rows), encoding="utf-8")
@@ -335,7 +351,7 @@ def _train(settings, resume, run, lock):
     optimizer = torch.optim.AdamW(adamw_param_groups(model, settings["weight_decay"]),
                                   lr=settings["learning_rate"])
     progress = {"epoch": 0, "cursor": 0, "step": 0, "totals": {}, "history": [], "elapsed": 0.0,
-                "partial_validation": None, "loss_weights": None, "grad_norms": None}
+                "partial_validation": None, "loss_weights": None, "grad_norms": None, "opacity_diagnostics": None}
     checkpoint_path = path if same_output else output / "last.pt"
     profile = {}
     limit = settings["max_steps"]
@@ -398,6 +414,7 @@ def _train(settings, resume, run, lock):
                         grad_log_every and (progress["step"] == 0 or (progress["step"] + 1) % grad_log_every == 0)
                     )
                     step_grad_norms = {} if should_probe else None
+                    step_opacity = {} if should_probe and run.rank == 0 else None
                     optimizer.zero_grad(set_to_none=True)
                     with run.check_local(), forward.no_sync():
                         for micro_index, batch in enumerate(islice(stream, ceil(local_count / batch_size))):
@@ -409,6 +426,7 @@ def _train(settings, resume, run, lock):
                                 sample_weight=len(targets) / group_count, precision=precision, forward=forward,
                                 loss_weights=step_weights, probe_grad_norms=probe_now,
                                 grad_norms_out=step_grad_norms if probe_now else None,
+                                opacity_diagnostics_out=step_opacity if probe_now else None,
                             )
                             _accumulate(progress["totals"], report, len(targets))
                             data_clock = perf_counter()
@@ -422,6 +440,8 @@ def _train(settings, resume, run, lock):
                     progress.update(learning_rate=learning_rate, precision=precision, loss_weights=step_weights)
                     if step_grad_norms:
                         progress["grad_norms"] = {"step": progress["step"] + 1, **step_grad_norms}
+                    if step_opacity:
+                        progress["opacity_diagnostics"] = {"step": progress["step"] + 1, **step_opacity}
                     progress["cursor"] += group_count
                     progress["step"] += 1
                     progress["elapsed"] += perf_counter() - clock
@@ -440,6 +460,7 @@ def _train(settings, resume, run, lock):
                                                     "learning_rate": learning_rate, "precision": precision,
                                                     "loss_weights": progress["loss_weights"],
                                                     "grad_norms": progress["grad_norms"],
+                                                    "opacity_diagnostics": progress["opacity_diagnostics"],
                                                     "train": report, "validation": val,
                                                     "train_seconds": progress["elapsed"]})
                         progress.update(cursor=0, totals={}, elapsed=0.0)
@@ -457,6 +478,7 @@ def _train(settings, resume, run, lock):
                                                     "partial": True, "learning_rate": learning_rate,
                                                     "precision": precision, "loss_weights": progress["loss_weights"],
                                                     "grad_norms": progress["grad_norms"],
+                                                    "opacity_diagnostics": progress["opacity_diagnostics"],
                                                     "train": report, "validation": val})
                         checkpoint_path = output / "last.pt"
                         _checkpoint(checkpoint_path, model, ema, optimizer, scheduler, settings, manifest,
@@ -484,6 +506,7 @@ def _train(settings, resume, run, lock):
               "best_checkpoint": str(output / "best.pt") if "best_step" in progress else None,
               "device": str(device), "world_size": run.size, "train": report, "validation": val,
               "loss_weights": progress.get("loss_weights"), "grad_norms": progress.get("grad_norms"),
+              "opacity_diagnostics": progress.get("opacity_diagnostics"),
               "seconds": profile, "sampling": sampling, "compiled": compile_enabled}
     if device.type == "cuda":
         result.update(peak_allocated_bytes=torch.cuda.max_memory_allocated(device),

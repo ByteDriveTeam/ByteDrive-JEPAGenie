@@ -36,6 +36,10 @@
 
 `world3d_world_model` 控制训练默认值。`AdamW` 将 2D+ 线性权重与免衰减参数（`query` 嵌入、所有 `bias` 含 `low_gate.bias`/`high_gate.bias` 及全部 `LayerNorm`/`RMSNorm` 缩放）分离。`stage_learning_rate_scales` 将基础学习率缩放为各阶段峰值，每阶段按计划优化器步数独立预热并余弦衰减。`--max-steps` 只限制当前运行的停止点。阶段迁移加载上一阶段检查点的 `model` 并新建优化器、EMA（按 `min(decay, (1 + step) / (10 + step))` 从零步预热）和调度器。同阶段用 `--resume latest` 恢复在线权重、AdamW、调度器、随机状态、数据划分、游标、各 rank 的活跃流和显存选批结果，要求相同的 world size、优化器参数组与训练日程（包含 `noise_ar_rho`）。
 
+余弦段学习率相对峰值的倍率为 `r + (1 - r) * cosine_factor`，其中 `r` 为 `min_lr_ratio`，默认 `0.05`。第 4 阶段默认峰值 `7.5e-5`，终点 `3.75e-6`。从 `fp32_epochs` 指定的第一轮尾部训练开始，EMA 的每步实际衰减率取常规预热衰减率与 `fp32_ema_decay` 的较小值，沿用已有 EMA 权重和步数。默认上限 `0.99` 对应约 69 个优化器步的半衰期，4 小时预设继承这两个设置。尾部按配置的轮数判断，CPU 全程使用 FP32 时也只在这些轮次应用上限。
+
+`min_lr_ratio` 和 `fp32_ema_decay` 均支持有限的 `[0, 1]` 数值。生效的学习率下限和 EMA 上限参与精确续训校验。使用原日程的 v15 检查点，配置 `min_lr_ratio: 0.0` 和 `fp32_ema_decay: 1.0` 并满足其余续训条件后，可按原日程续训。采用新日程时，从上一阶段的 v15 检查点用 `--init-from` 开始当前阶段，第 1 阶段直接启动训练。预测器推理权重格式仍为 v15。
+
 CUDA 默认用 BF16 autocast，参数、优化器和损失为 FP32；`latent_cache_dtype: auto` 同步以 BF16 存储并驻留 latent 缓存，多卡 DDP 时每卡仅驻留本 rank 所属分片。默认第 4 阶段最后 4 个 epoch 切到完整 FP32 运算（4 小时预设为最后 2 个 epoch），关闭 TF32，仅在微批读取边界将当前微批转为 FP32。`compile: auto` 在具备 Triton 的 CUDA 设备上对 `forward_windows`/`forward_step` 启用动态形状 `torch.compile(..., dynamic=True)`，并在 `head_dim` 为 `[16, 256]` 范围内的 2 的幂次时启用 `flex_attention` 块稀疏因果掩码（`BlockMask` 在 CUDA 非外层编译路径下亦经独立动态编译调用）。CUDA 切换时使用继承状态和当前反传跨度探测微批量，DDP 采用各 rank 都能运行的批量。CPU 路径使用 FP32。DDP 按流分片和全局有效预测目标数汇总梯度。
 
 完整 epoch、轮内 `validate_every` 周期验证（若配置为正整数）和阶段末长程验证使用 FP32 评估 EMA，`ema_decay: 0` 时评估在线权重。`last.pt` 滚动保存，两种检查点的 `model` 均对应实际参与验证的权重。第 1、3、4 阶段按最低的 `validation.loss` 保存 `best.pt`，包含轮内周期验证。

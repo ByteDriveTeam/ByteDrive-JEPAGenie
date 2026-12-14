@@ -14,6 +14,7 @@ from torch.nn import functional as F
 
 
 _ALPHA_THRESHOLD = 1.0 / 255.0
+_OPACITY_RECOVERY_FLOOR = 2.5 * _ALPHA_THRESHOLD  # 给投影到像素中心时的衰减留余量
 _MAX_ALPHA = 0.999
 _EPS2D = 0.3
 
@@ -305,26 +306,31 @@ def _rasterize_torch(means, rotmats, scales, opacities, features, viewmats, Ks, 
 
 
 def render_gaussians(center, scale, rotation, opacity, color, semantic, viewmats, Ks, width, height,
-                     *, sh_degree, near_plane=0.01, far_plane=3.0, backend="auto"):
-    """按精确 opacity > 0 过滤活跃 Gaussian，并单次光栅化出多视角 RGB、期望深度与语义概率。"""
+                     *, sh_degree, near_plane=0.01, far_plane=3.0, backend="auto", recovery_voxels=None):
+    """过滤零不透明度 Gaussian 并渲染多视角。训练可传入布尔占用网格 [X,Y,Z] 恢复重建梯度。"""
     from .model import rotation_matrix
 
     device_type = center.device.type
     with torch.autocast(device_type, enabled=False):
+        opacity = opacity.float()
+        if recovery_voxels is not None:
+            if opacity.ndim != 4 or recovery_voxels.shape != opacity.shape[:-1] or recovery_voxels.dtype != torch.bool:
+                raise ValueError("recovery_voxels 必须是与 opacity [X,Y,Z,K] 对齐的布尔占用网格")
+            # 训练前向只提升占用体素，反向保留对原始解码不透明度的梯度。
+            original = opacity.detach()
+            floored = torch.where(recovery_voxels[..., None], original.clamp_min(_OPACITY_RECOVERY_FLOOR), original)
+            opacity = floored + (opacity - original)
         if center.ndim > 2:
             center = center.flatten(0, -2)
             scale = scale.flatten(0, -2)
             rotation = rotation.flatten(0, -2)
-            opacity = opacity.flatten()
             color = color.flatten(0, -3)
             semantic = semantic.flatten(0, -2)
-        else:
-            opacity = opacity.flatten()
 
         center = center.float()
         scale = scale.float()
         rotation = rotation.float()
-        opacity = opacity.float()
+        opacity = opacity.flatten()
         color = color.float()
         semantic = semantic.float()
         viewmats = viewmats.float()

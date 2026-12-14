@@ -166,6 +166,7 @@ def reconstruction_terms(decoded, targets, settings, profile=None, *, training=F
             fields.opacity[item], fields.color[item], fields.semantic[item],
             viewmat, k_mat, width, height,
             sh_degree=sh_degree, near_plane=near, far_plane=far, backend=backend,
+            recovery_voxels=target.occupied[-1] if training else None,
         )
 
         fg_mask = (cam_seg > 0)[..., None].float()
@@ -211,7 +212,7 @@ def reconstruction_terms(decoded, targets, settings, profile=None, *, training=F
         "depth": torch.stack(depth_losses).mean(),
         "seg": torch.stack(seg_losses).mean(),
         "occupancy": torch.stack(occupancies).mean(),
-        "opacity": fields.opacity.float().mean(),
+        "opacity": fields.opacity.float().abs().mean(),
     }
     with torch.no_grad():
         metrics["active_gaussian_fraction"] = (fields.opacity > 0.0).float().mean()

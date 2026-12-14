@@ -22,6 +22,8 @@ Run `train-3dws-world-model --stage 1` with the manifest path returned by prepar
 
 Each stage restarts LR warmup and cosine decay. The default peak rates are `3e-4`, `3e-4`, `1.5e-4`, and `7.5e-5`. `last.pt` is the rolling checkpoint. Stage 2 runs 16 open-loop steps on up to 32 fixed held-out windows after each completed epoch. It saves `best.pt` by the lowest `validation_open_loop.loss` and logs clean teacher-forced loss under `validation`. If the held-out split contains no full window, stage 2 produces only `last.pt`. Stages 1, 3, and 4 select by the lowest `validation.loss`, including periodic validation when enabled.
 
+`min_lr_ratio: 0.05` sets the cosine endpoint to 5% of each stage's peak (`3.75e-6` in stage 4). During the epochs specified by `fp32_epochs`, `fp32_ema_decay: 0.99` caps EMA decay so the validation weights track recent updates more closely. Stage 4 uses the final four epochs by default and the final two in the 4-hour preset. [Schedule and resume compatibility](3dws-predictor-reference.md#四阶段训练检查点与续训)
+
 Checkpoints expose the EMA weights used for validation. Use `--resume latest` to restore the online model, optimizer, RNG, and streams for the current stage. Use `--init-from` to start the next stage with the previous stage's saved inference weights and the same manifest and architecture. Inference, stage transfer, and exact resume require v15 checkpoints. Exact resume in stage 2 also requires the same selection metric.
 
 The example uses episodes from the four-hour cloth preset. Set `$data` to your original episode directory when using another collection.

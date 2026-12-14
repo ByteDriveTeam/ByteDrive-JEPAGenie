@@ -31,7 +31,7 @@ from src.training.schedule import warmup_cosine
 from src.training.world3d.encoder_decoder import load_model as load_encoder, select_device
 
 from .latent_residency import place_latents, resolve_latent_cache_dtype
-from .rollout import calibrate_batch, epoch_precision, noisy_history
+from .rollout import calibrate_batch, epoch_precision, in_fp32_tail, noisy_history
 from .stream import StreamSchedule, stream_group
 
 
@@ -262,6 +262,11 @@ def _resume_contract(settings, stage, horizon, path, manifest, splits, run):
                "noise_max", "noise_ramp_fraction", "noise_ar_rho", "tbptt_steps", "stream_chunks", "stream_non_overlapping",
                "latent_cache_dtype", "activation_checkpointing", "warmup_fraction", "ema_decay",
                "stage_learning_rate_scales")
+    # 零下限与未启用的尾部上限沿用原日程，兼容对应的旧 v15 续训契约。
+    if settings["min_lr_ratio"]:
+        runtime += ("min_lr_ratio",)
+    if settings["fp32_epochs"][stage - 1] and settings["fp32_ema_decay"] < settings["ema_decay"]:
+        runtime += ("fp32_ema_decay",)
     contract = {"settings": {key: settings[key] for key in (*MODEL_SETTINGS, *runtime)}, "stage": stage, "horizon": horizon,
                 "encoder": manifest["encoder"], "manifest": path.stem, "device": run.device.type, "world_size": run.size,
                 "split": {name: [entry["shard"] for entry in episodes] for name, episodes in splits.items()}}
@@ -302,6 +307,7 @@ def _train_epoch(model, forward, ema, optimizer, scheduler, training, schedule, 
     effective = settings["batch_size"] * settings["accumulation_steps"]
     epoch = progress["epoch"]
     precision = epoch_precision(settings, stage, epoch, device)
+    ema_cap = settings["fp32_ema_decay"] if in_fp32_tail(settings, stage, epoch) else 1.0
     microbatch = settings["batch_size"]
     teacher_forcing = stage <= TEACHER_FORCING_STAGES
     planned_steps = schedule.rounds * settings["epochs"]
@@ -338,7 +344,7 @@ def _train_epoch(model, forward, ema, optimizer, scheduler, training, schedule, 
         torch.nn.utils.clip_grad_norm_(model.parameters(), settings["clip_grad"], error_if_nonfinite=True)
         progress["run"]["learning_rate"] = optimizer.param_groups[0]["lr"]
         optimizer.step()
-        ema.update(model)
+        ema.update(model, max_decay=ema_cap)
         scheduler.step()
         optimizer.zero_grad(set_to_none=True)
         progress["totals"] = (np.asarray(progress["totals"]) + totals).tolist()
@@ -396,7 +402,8 @@ def _train(settings, stage, resume, init_from, run):
             raise ValueError(f"阶段 {stage} 的训练划分没有完整的 {horizon} 步窗口")
         if same_output:
             run.primary(lock.enter_context, _lock_output(output))
-        scheduler = warmup_cosine(optimizer, schedule.rounds * settings["epochs"], settings["warmup_fraction"])
+        scheduler = warmup_cosine(optimizer, schedule.rounds * settings["epochs"], settings["warmup_fraction"],
+                                  min_lr_ratio=settings["min_lr_ratio"])
         with run.check_local():
             progress, active, saved = _restore(checkpoint, resume, contract, model, optimizer, scheduler, run)
         ema = EMA(model, settings["ema_decay"], saved[0] if saved is not None else None,

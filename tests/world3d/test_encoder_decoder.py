@@ -694,7 +694,7 @@ def test_opacity_shift_scale_clamp_and_initialization():
     torch.testing.assert_close(bias_opacity, torch.full_like(bias_opacity, cfg["opacity_init"]))
     assert (init_opacity >= 0.0).all() and (init_opacity <= 1.0).all()
 
-    # 验证有限 logit 即可精确到达 0.0 与 1.0，且超界处无代理梯度（梯度严格为 0）。
+    # 训练与验证前向都保留精确端点，训练反向通过截断。
     with torch.no_grad():
         channels = model_zero.gaussian_channels
         bias = model_zero.splat_head.bias.view(cfg["gaussians_per_voxel"], channels)
@@ -705,7 +705,50 @@ def test_opacity_shift_scale_clamp_and_initialization():
     assert (out[..., 1] == 1.0).all()
     bias_param = model_zero.splat_head.bias
     grad = torch.autograd.grad(out.sum(), bias_param)[0].view(cfg["gaussians_per_voxel"], channels)
-    assert grad[0, 12] == 0.0 and grad[1, 12] == 0.0
+    prob = bias_param.detach().view(-1, channels)[:, 12].sigmoid()
+    expected = math.prod(model_zero.sizes[0]) * (1 + 2 * cfg["opacity_margin"]) * prob * (1 - prob)
+    torch.testing.assert_close(grad[:, 12], expected)
+    model_zero.eval()
+    evaluated = model_zero.decode(latent, UNIT_BOUNDS[None]).gaussians.opacity
+    torch.testing.assert_close(evaluated, out, atol=0, rtol=0)
+    assert not torch.autograd.grad(evaluated.sum(), bias_param)[0].any()
+
+
+@pytest.mark.parametrize("low_positive", [False, True])
+def test_occupied_voxel_opacity_recovers_through_rendering(low_positive):
+    cfg = {**settings(), "random_background": False, "ssim_weight": 0.0}
+    model = PointCloudAutoencoder(cfg)
+    point = torch.full((1, 3), 0.125)
+    target = RenderTargets(point, torch.full((1, 3), 128, dtype=torch.uint8), model.sizes, UNIT_BOUNDS,
+                           views=_synthetic_views(num_cams=1))
+    parameter = model.splat_head.bias
+    margin = cfg["opacity_margin"]
+    probability = (margin + (0.001 if low_positive else 0.0)) / (1 + 2 * margin)
+    logit = math.log(probability / (1 - probability))
+    with torch.no_grad():
+        model.splat_head.weight.zero_()
+        parameter.view(-1, model.gaussian_channels)[:, 12].fill_(logit if low_positive else logit - 0.005)
+    latent = torch.zeros(1, cfg["latent_channels"], *model.sizes[-1])
+    optimizer = torch.optim.AdamW([parameter], lr=0.01, weight_decay=0.0)
+    decoded = model.decode(latent, UNIT_BOUNDS[None])
+    opacity = decoded.gaussians.opacity
+    torch.testing.assert_close(opacity, torch.full_like(opacity, 0.001 if low_positive else 0.0))
+    terms, metrics = reconstruction_terms(decoded, [target], cfg, training=True, backend="torch")
+    evaluated, _ = reconstruction_terms(decoded, [target], cfg, backend="torch")
+    assert terms["rgb"] < evaluated["rgb"]
+    assert terms["depth"] > 0 and evaluated["depth"] == 0
+    occ = target.occupied[-1]
+    opacity_grad = torch.autograd.grad(terms["rgb"], opacity, retain_graph=True)[0][0]
+    assert (opacity_grad[occ] < 0).all() and not opacity_grad[~occ].any()
+    assert metrics["active_gaussian_fraction"] == float(low_positive)
+    if not low_positive:
+        assert not torch.autograd.grad(terms["opacity"], parameter, retain_graph=True)[0].any()
+    terms["rgb"].backward()
+    assert (parameter.grad.view(-1, model.gaussian_channels)[:, 12] < 0).all()
+    optimizer.step()
+    model.eval()
+    recovered = model.decode(latent, UNIT_BOUNDS[None]).gaussians.opacity
+    assert (recovered > opacity.detach()).all()
 
 
 def test_camera_matrices_match_depth_cloud_unprojection():
@@ -1323,7 +1366,7 @@ def test_epoch_rotation_mid_epoch_resume_and_reload(tmp_path):
     left = torch.load(continued["checkpoint"], weights_only=True)
     right = torch.load(uninterrupted["checkpoint"], weights_only=True)
     assert left["version"] == right["version"] == 14
-    assert left["training_objective_version"] == right["training_objective_version"] == 9
+    assert left["training_objective_version"] == right["training_objective_version"] == 10
     assert left["settings"]["latent_channels"] == 16
     assert continued["step"] == uninterrupted["step"] == 12
     assert all(torch.equal(tensor, right["model"][name]) for name, tensor in left["model"].items())
@@ -1348,8 +1391,8 @@ def test_epoch_rotation_mid_epoch_resume_and_reload(tmp_path):
     assert (model.decode(torch.zeros(1, 16, 1, 1, 1), torch.tensor([bounds])).gaussians.opacity.shape
             == (1, 8, 8, 8, 2))
     previous_objective = tmp_path / "previous_objective.pt"
-    left["training_objective_version"] = 8
-    del left["settings"]["depth_smooth_l1_beta"]
+    left["training_objective_version"] = 9
+    del left["settings"]["loss_curriculum"]["start_scales"]["opacity"]
     torch.save(left, previous_objective)
     assert load_model(previous_objective, "cpu").decoder_input.in_channels == 16
     with pytest.raises(ValueError, match="训练目标与当前版本不兼容"):
@@ -1665,8 +1708,9 @@ def test_occupancy_focal_and_dice():
 def test_loss_curriculum_and_stationary_validation(tmp_path, monkeypatch):
     defaults = settings()
     assert scheduled_loss_weights(defaults, 0, 100) == pytest.approx(
-        {"rgb": 0.5, "depth": 0.0125, "seg": 0.025, "occupancy": 0.1125, "opacity": 0.01, "consistency": 0.1}
+        {"rgb": 0.5, "depth": 0.0125, "seg": 0.025, "occupancy": 0.1125, "opacity": 0.0, "consistency": 0.1}
     )
+    assert scheduled_loss_weights(defaults, 10, 100)["opacity"] == pytest.approx(0.005)
     assert scheduled_loss_weights(defaults, 20, 100) == pytest.approx(
         {"rgb": 1.0, "depth": 0.10, "seg": 0.05, "occupancy": 0.15, "opacity": 0.01, "consistency": 0.1}
     )
@@ -1701,12 +1745,12 @@ def test_loss_curriculum_and_stationary_validation(tmp_path, monkeypatch):
     orig_step = engine._step
 
     def spy_step(model, targets, s, profile=None, *, sample_weight=None, precision="fp32", forward=None,
-                 loss_weights=None, probe_grad_norms=False, grad_norms_out=None):
+                 loss_weights=None, probe_grad_norms=False, grad_norms_out=None, opacity_diagnostics_out=None):
         if sample_weight is None:
             seen_eval_weights.append(s["loss_weights"] if loss_weights is None else loss_weights)
         return orig_step(model, targets, s, profile, sample_weight=sample_weight, precision=precision,
                          forward=forward, loss_weights=loss_weights, probe_grad_norms=probe_grad_norms,
-                         grad_norms_out=grad_norms_out)
+                         grad_norms_out=grad_norms_out, opacity_diagnostics_out=opacity_diagnostics_out)
 
     monkeypatch.setattr(engine, "_step", spy_step)
     train({**cfg, "data": str(data), "device": "cpu", "epochs": 2, "max_steps": 1,
@@ -1743,6 +1787,14 @@ def test_grad_norm_probing_is_side_effect_free_and_logged(tmp_path):
     rows = [json.loads(line) for line in (Path(base_cfg["data"]).parent / "probed" / "metrics.jsonl").read_text().splitlines()]
     assert rows[-1]["grad_norms"] == probed["grad_norms"]
     assert rows[-1]["loss_weights"] == probed["loss_weights"]
+    assert silent["opacity_diagnostics"] is None
+    opacity = probed["opacity_diagnostics"]
+    assert opacity == rows[-1]["opacity_diagnostics"] and opacity["step"] == 2
+    hist = opacity["active_gaussians_per_voxel"]
+    assert len(hist) == base_cfg["gaussians_per_voxel"] + 1
+    assert sum(hist) == base_cfg["batch_size"] * math.prod(base_cfg["grid_size"])
+    quantiles = list(opacity["opacity_bias_quantiles"].values())
+    assert len(quantiles) == 5 and all(map(math.isfinite, quantiles)) and quantiles == sorted(quantiles)
 
 
 def test_reconstruction_terms_batched_matches_per_sample_values_and_gradients():

@@ -24,6 +24,10 @@ def validate_world_model(settings):
     prefix = "world3d_world_model"
     validate_training(settings, prefix)
     rollout_steps(settings)
+    for key in ("min_lr_ratio", "fp32_ema_decay"):
+        value = settings[key]
+        if type(value) not in (int, float) or not 0 <= value <= 1:
+            raise ValueError(f"{prefix}.{key}: 需要 [0, 1] 内的有限数值")
     for key in ("dim", "heads", "film_hidden", "no_rope_heads", "layers", "encoding_batch_size", "batch_size",
                 "accumulation_steps", "epochs", "checkpoint_every", "max_steps", "seed", "tbptt_steps", "stream_chunks"):
         minimum = 0 if key in ("no_rope_heads", "max_steps", "seed") else 1
