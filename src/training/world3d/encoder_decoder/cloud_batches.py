@@ -1,4 +1,4 @@
-"""为变长点云生成可续训的批次并并行预取。
+"""为变长点云及对齐的多视角相机帧生成可续训批次并并行预取。
 
 模块: src/training/world3d/encoder_decoder/cloud_batches.py
 依赖: numpy, torch, src.model.world3d.encoder_decoder.checks
@@ -54,11 +54,17 @@ class CloudOrder(Sampler):
 
 
 def _collate(clouds):
-    has_previous = bool(clouds) and len(clouds[0]) == 4
+    has_views = bool(clouds) and len(clouds[0]) == 4 and isinstance(clouds[0][3], dict)
+    has_previous = bool(clouds) and len(clouds[0]) == 4 and not has_views
     xyz, rgb, bounds, lengths = [], [], [], []
     prev_xyz, prev_lengths = [], []
+    views_list = []
     for cloud in clouds:
-        if has_previous:
+        if has_views:
+            points, colors, workspace = (torch.from_numpy(values) for values in cloud[:3])
+            views = {key: torch.from_numpy(val) for key, val in cloud[3].items()}
+            views_list.append(views)
+        elif has_previous:
             points, colors, workspace, prev_points = (torch.from_numpy(values) for values in cloud)
         else:
             points, colors, workspace = (torch.from_numpy(values) for values in cloud)
@@ -74,13 +80,15 @@ def _collate(clouds):
                 raise ValueError("前帧点云 XYZ 须为有限 [M,3] 张量")
             prev_xyz.append(prev)
             prev_lengths.append(len(prev))
-    if not has_previous:
-        return torch.cat(xyz), torch.cat(rgb), torch.stack(bounds), lengths
-    return torch.cat(xyz), torch.cat(rgb), torch.stack(bounds), lengths, torch.cat(prev_xyz), prev_lengths
+    if has_views:
+        return torch.cat(xyz), torch.cat(rgb), torch.stack(bounds), lengths, views_list
+    if has_previous:
+        return torch.cat(xyz), torch.cat(rgb), torch.stack(bounds), lengths, torch.cat(prev_xyz), prev_lengths
+    return torch.cat(xyz), torch.cat(rgb), torch.stack(bounds), lengths
 
 
 def cloud_loader(dataset, settings, device, sampler=None, *, training=True):
-    """返回支持 Windows spawn、页锁定和独立随机流的点云加载器。"""
+    """返回支持 Windows spawn、页锁定和独立随机流的点云/多视角加载器。"""
     workers = settings["num_workers"] if sampler is not None and training else 0
     options = {"multiprocessing_context": "spawn", "prefetch_factor": settings["prefetch_batches"],
                "persistent_workers": True} if workers else {}

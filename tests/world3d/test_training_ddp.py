@@ -52,14 +52,40 @@ def _worker(rank, encoder, predictor, store):
 def _encoder_archive(root, archive):
     root.mkdir()
     validation = np.random.default_rng(0).permutation(2)[0]
+    cal = {
+        "overhead": {
+            "K": [[16.0, 0.0, 7.5], [0.0, 16.0, 7.5], [0.0, 0.0, 1.0]],
+            "camera_to_world_R": np.eye(3).tolist(),
+            "camera_to_world_t": [0.5, 0.5, 1.5],
+            "width": 16,
+            "height": 16,
+            "near": 0.01,
+            "far": 5.0,
+        }
+    }
+    entities = {
+        "task_table": {"id": 1, "class_id": 1, "class_name": "table", "role": "table"},
+        "cloth_0": {"id": 2, "class_id": 2, "class_name": "cloth_0", "role": "object"},
+    }
     for seed in range(2):
-        description = {"task": {"workspace": [[0, 0, 0], [1, 1, 1]]}}
+        description = {"task": {"workspace": [[0, 0, 0], [1, 1, 1]]}, "entities": entities}
         attributes = {"pipeline": "world3d", "task": "cloth", "seed": seed, "bundle_id": f"{seed:064x}"}
         with ArrayArchiveWriter(root / f"{seed}.h5", archive, description, attributes) as writer:
             for frame in range(1 if seed == validation else 5):
                 points = np.array([[.1, .1, .1], [.13, .14, .15], [.52, .52, .52]], np.float32)
                 colors = np.full_like(points, 20 + frame * 40, dtype=np.uint8)
-                writer.write(frame, {"point_cloud/xyz": points + frame / 100, "point_cloud/color": colors}, {}, {})
+                rgb = np.full((16, 16, 3), 20 + frame * 40, dtype=np.uint8)
+                depth = np.full((16, 16), 1.4, dtype=np.float32)
+                valid = np.ones((16, 16), dtype=bool)
+                seg = np.full((16, 16), 2, dtype=np.int32)
+                writer.write(frame, {
+                    "point_cloud/xyz": points + frame / 100,
+                    "point_cloud/color": colors,
+                    "overhead/rgb": rgb,
+                    "overhead/depth": depth,
+                    "overhead/depth_valid": valid,
+                    "overhead/seg_class": seg,
+                }, {}, {"calibration": cal})
 
 
 def _assert_resumed(state, baseline):
@@ -76,11 +102,11 @@ def test_distributed_ema_and_exact_resume(tmp_path):
     source = tmp_path / "clouds"
     _encoder_archive(source, archive)
     encoder = {**config["world3d_encoder_decoder"], "grid_size": [8, 8, 8], "latent_channels": 8,
-               "gaussians_per_voxel": 2, "output": str(tmp_path / "encoder"), "num_workers": 0,
-               "batch_size": 1, "accumulation_steps": 2, "epochs": 2, "device": "cpu",
+               "gaussians_per_voxel": 2, "render_size": [16, 16], "output": str(tmp_path / "encoder"),
+               "num_workers": 0, "batch_size": 1, "accumulation_steps": 2, "epochs": 2, "device": "cpu",
                "data": str(source), "ema_decay": .9}
-    model_checkpoint = tmp_path / "encoder-v13.pt"
-    torch.save({"kind": "world3d_encoder_decoder", "version": 13, "settings": encoder,
+    model_checkpoint = tmp_path / "encoder-v14.pt"
+    torch.save({"kind": "world3d_encoder_decoder", "version": 14, "settings": encoder,
                 "model": PointCloudAutoencoder(encoder).state_dict()}, model_checkpoint)
     episodes = tmp_path / "episodes"
     episodes.mkdir()
@@ -199,8 +225,8 @@ def test_ddp_sharded_latent_residency(tmp_path):
     config = load_config()
     archive = config["storage"]["numeric_export"]
     encoder = {**config["world3d_encoder_decoder"], "grid_size": [8, 8, 8], "latent_channels": 8, "gaussians_per_voxel": 2}
-    model_checkpoint = tmp_path / "encoder-v13.pt"
-    torch.save({"kind": "world3d_encoder_decoder", "version": 13, "settings": encoder,
+    model_checkpoint = tmp_path / "encoder-v14.pt"
+    torch.save({"kind": "world3d_encoder_decoder", "version": 14, "settings": encoder,
                 "model": PointCloudAutoencoder(encoder).state_dict()}, model_checkpoint)
     episodes = tmp_path / "episodes"
     episodes.mkdir()

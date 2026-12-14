@@ -1,4 +1,4 @@
-"""训练 3DWS 点云自编码器，分视图释放解码图并支持精确续训。
+"""训练 3DWS 点云自编码器，以多视角 3DGS 可微渲染监督并支持精确续训。
 
 模块: src/training/world3d/encoder_decoder/engine.py
 依赖: torch, config, data.world3d, src.model.world3d.encoder_decoder, src.training, .cloud_batches
@@ -15,10 +15,10 @@ from time import perf_counter
 import torch
 
 from config import project_path
-from data.world3d import CloudFrames, split_episodes
+from data.world3d import ViewCloudFrames, split_view_episodes
 from src.model.world3d.encoder_decoder import PointCloudAutoencoder
-from src.model.world3d.encoder_decoder.losses import (PointTargets, augmented_view, compute_point_weights,
-                                                      consistency_loss, reconstruction_terms, scheduled_loss_weights)
+from src.model.world3d.encoder_decoder.losses import (RenderTargets, augmented_view, consistency_loss,
+                                                      reconstruction_terms, scheduled_loss_weights)
 from src.training.checkpoints import (EMA, output_lock, recover_best, restore_rng, rng_state, save_checkpoint,
                                       seed_torch, update_best)
 from src.training.checks import require_cuda_bf16
@@ -30,9 +30,9 @@ from src.training.schedule import warmup_cosine
 from .cloud_batches import SAMPLING_KEYS, CloudOrder, cloud_loader
 
 
-VERSION = 13
+VERSION = 14
 INFERENCE_VERSIONS = (VERSION,)
-TRAINING_OBJECTIVE_VERSION = 6
+TRAINING_OBJECTIVE_VERSION = 7
 
 
 def select_device(name):
@@ -71,32 +71,28 @@ def load_model(path, device="auto"):
 
 
 def _batch(batch, device, sizes, settings=None):
-    if len(batch) == 6:
-        xyz, rgb, bounds, lengths, prev_xyz, prev_lengths = batch
-        xyz, rgb, bounds, prev_xyz = (
-            value.to(device=device, non_blocking=value.is_pinned())
-            for value in (xyz, rgb, bounds, prev_xyz)
-        )
-        previous_items = prev_xyz.split(prev_lengths)
+    del settings
+    if len(batch) == 5:
+        xyz, rgb, bounds, lengths, views_list = batch
     else:
         xyz, rgb, bounds, lengths = batch
-        xyz, rgb, bounds = (
-            value.to(device=device, non_blocking=value.is_pinned())
-            for value in (xyz, rgb, bounds)
-        )
-        previous_items = (None,) * len(lengths)
+        views_list = [None] * len(lengths)
+    xyz, rgb, bounds = (
+        value.to(device=device, non_blocking=value.is_pinned())
+        for value in (xyz, rgb, bounds)
+    )
     targets = []
-    for points, colors, workspace, prev_points in zip(
-        xyz.split(lengths), rgb.split(lengths), bounds, previous_items, strict=True
+    for points, colors, workspace, views in zip(
+        xyz.split(lengths), rgb.split(lengths), bounds, views_list, strict=True
     ):
-        if settings is not None:
-            pw, fg_mask, dyn_mask = compute_point_weights(points, workspace, sizes[0], settings, prev_points)
-            targets.append(
-                PointTargets(points, colors, sizes, workspace,
-                             point_weights=pw, foreground_mask=fg_mask, dynamic_mask=dyn_mask)
-            )
-        else:
-            targets.append(PointTargets(points, colors, sizes, workspace))
+        gpu_views = None
+        if views is not None:
+            gpu_views = {
+                key: value.to(device=device, non_blocking=value.is_pinned())
+                for key, value in views.items()
+            }
+            gpu_views["rgb"] = gpu_views["rgb"].float() / 255.0
+        targets.append(RenderTargets(points, colors, sizes, workspace, views=gpu_views))
     return targets
 
 
@@ -144,6 +140,16 @@ def _step(model, targets, settings, profile=None, *, sample_weight=None, precisi
             views.append(forward("encode_normalized", *zip(*clouds), bounds, profile=profile))
     _elapsed(device, start, "encode", profile)
     weights = settings["loss_weights"] if loss_weights is None else loss_weights
+    cameras_per_step = settings["cameras_per_step"]
+    camera_indices = None
+    if training and cameras_per_step > 0:
+        camera_indices = []
+        for target in targets:
+            num_cams = len(target.views["viewmat"])
+            if cameras_per_step < num_cams:
+                camera_indices.append(torch.randperm(num_cams, device=device)[:cameras_per_step])
+            else:
+                camera_indices.append(torch.arange(num_cams, device=device))
     reports = {}
     latent_grads = []
     for view_index, latent in enumerate(views):
@@ -153,13 +159,11 @@ def _step(model, targets, settings, profile=None, *, sample_weight=None, precisi
             outputs = forward("decode", decoder_latent, bounds)
         _elapsed(device, start, "decode", profile)
         start = perf_counter()
-        terms, metrics = reconstruction_terms(outputs, targets, settings, profile=profile)
+        terms, metrics = reconstruction_terms(
+            outputs, targets, settings, profile=profile, training=training, camera_indices=camera_indices
+        )
         loss = sum(weights[name] * value for name, value in terms.items())
         _elapsed(device, start, "supervision", profile)
-        if profile is not None and "matching_events" in profile:
-            events = profile.pop("matching_events")
-            milliseconds = sum(begin.elapsed_time(end) for begin, end in events)
-            profile["matching"] = profile.get("matching", 0.0) + milliseconds / 1000
         if not torch.isfinite(loss):
             raise RuntimeError("3DWS 重建损失出现非有限值")
         start = perf_counter()
@@ -285,8 +289,8 @@ def _train(settings, resume, run, lock):
     same_output = bool(path is not None and path.parent == output)
     if same_output:
         run.primary(lock.enter_context, output_lock(output))
-    manifest = split_episodes(settings["data"], settings["validation_fraction"], settings["seed"],
-                              frame_stride=settings["frame_stride"])
+    manifest = split_view_episodes(settings["data"], settings["validation_fraction"], settings["seed"],
+                                   frame_stride=settings["frame_stride"], cameras=settings["render_cameras"])
     sampling = {key: settings[key] for key in SAMPLING_KEYS}
     saved = None
     if resume:
@@ -330,10 +334,9 @@ def _train(settings, resume, run, lock):
     batch_size = settings["batch_size"]
     accumulation = settings["accumulation_steps"]
     effective = batch_size * accumulation * run.size
-    use_previous = settings["foreground"]["dynamic_weight"] > 1.0
-    with (CloudFrames(manifest["train"], open_files=settings["open_files_per_worker"],
-                      include_previous=use_previous) as training,
-          CloudFrames(manifest["validation"], include_previous=use_previous) as validation):
+    with (ViewCloudFrames(manifest["train"], open_files=settings["open_files_per_worker"],
+                          render_size=settings["render_size"]) as training,
+          ViewCloudFrames(manifest["validation"], render_size=settings["render_size"]) as validation):
         if not len(training):
             raise ValueError("3DWS 自编码器训练划分没有有效点云帧")
         total_steps = ceil(len(training) / effective) * settings["epochs"]

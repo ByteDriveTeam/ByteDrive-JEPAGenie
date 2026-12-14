@@ -712,7 +712,7 @@ def test_prepare_cache_and_train_four_stages(tmp_path, monkeypatch):
     autoencoder = {**config["world3d_encoder_decoder"], "grid_size": [8, 8, 8]}
     checkpoint = tmp_path / "encoder.pt"
     encoder = PointCloudAutoencoder(autoencoder)
-    torch.save({"kind": "world3d_encoder_decoder", "version": 13, "settings": autoencoder,
+    torch.save({"kind": "world3d_encoder_decoder", "version": 14, "settings": autoencoder,
                 "model": encoder.state_dict()}, checkpoint)
     architecture = {"dim": 48, "heads": 3, "ffn_mult": 1.5, "film_hidden": 24, "no_rope_heads": 2}
     settings = {**config["world3d_world_model"], **architecture, "device": "cpu", "layers": 2, "epochs": 1,
@@ -822,7 +822,7 @@ def test_prepare_cache_and_train_four_stages(tmp_path, monkeypatch):
     checkpoint = tmp_path / "different-encoder.pt"
     with torch.no_grad():
         encoder.latent.bias.add_(.1)
-    torch.save({"kind": "world3d_encoder_decoder", "version": 13, "settings": autoencoder,
+    torch.save({"kind": "world3d_encoder_decoder", "version": 14, "settings": autoencoder,
                 "model": encoder.state_dict()}, checkpoint)
     different = prepare({**settings, "encoder_checkpoint": str(checkpoint)})
     assert different["manifest"] != prepared["manifest"] and different["reused"] == 0
@@ -854,7 +854,7 @@ def test_stream_non_overlapping_and_periodic_validation(tmp_path, monkeypatch):
         _archive(data / f"{seed}.h5", config["storage"]["numeric_export"], seed, sparse=False)
     autoencoder = {**config["world3d_encoder_decoder"], "grid_size": [8, 8, 8]}
     checkpoint = tmp_path / "encoder.pt"
-    torch.save({"kind": "world3d_encoder_decoder", "version": 13, "settings": autoencoder,
+    torch.save({"kind": "world3d_encoder_decoder", "version": 14, "settings": autoencoder,
                 "model": PointCloudAutoencoder(autoencoder).state_dict()}, checkpoint)
     settings = {**config["world3d_world_model"], "dim": 48, "heads": 3, "ffn_mult": 1.5, "film_hidden": 24,
                 "no_rope_heads": 2, "device": "cpu", "layers": 2, "epochs": 1, "batch_size": 1,

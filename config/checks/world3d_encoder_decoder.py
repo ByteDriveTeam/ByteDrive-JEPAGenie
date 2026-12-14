@@ -1,4 +1,4 @@
-"""校验 3DWS 点云自编码器配置的有限值、网格和训练参数。"""
+"""校验 3DWS 点云自编码器配置的有限值、网格、3DGS 渲染与训练参数。"""
 
 import math
 import re
@@ -6,9 +6,7 @@ import re
 from .training import validate_training
 
 
-LOSS_WEIGHT_KEYS = frozenset(
-    {"occupancy", "coordinates", "color", "uniformity", "continuity", "background", "consistency"}
-)
+LOSS_WEIGHT_KEYS = frozenset({"rgb", "depth", "seg", "occupancy", "opacity", "consistency"})
 
 
 def _finite_number(value, path):
@@ -23,28 +21,49 @@ def validate_encoder_decoder(settings):
     grid = settings["grid_size"]
     if not isinstance(grid, list) or len(grid) != 3 or any(type(n) is not int or n < 8 or n % 8 for n in grid):
         raise ValueError(f"{prefix}.grid_size: 三个轴须为 8 的正整数倍")
-    for key in ("latent_channels", "position_bands", "gaussians_per_voxel", "epochs", "batch_size",
-                "accumulation_steps", "checkpoint_every",
-                "color_top_k", "color_chunk", "seed", "max_steps", "num_workers", "prefetch_batches",
-                "open_files_per_worker", "frame_stride", "shuffle_block_frames", "shuffle_buffer_blocks",
-                "grad_norm_log_every"):
-        minimum = 0 if key in ("seed", "max_steps", "num_workers", "grad_norm_log_every") else (
-            2 if key == "gaussians_per_voxel" else 1
-        )
+    for key in ("latent_channels", "position_bands", "gaussians_per_voxel", "sh_degree", "semantic_classes",
+                "epochs", "batch_size", "accumulation_steps", "checkpoint_every", "cameras_per_step",
+                "seed", "max_steps", "num_workers", "prefetch_batches", "open_files_per_worker",
+                "frame_stride", "shuffle_block_frames", "shuffle_buffer_blocks", "grad_norm_log_every"):
+        minimum = 0 if key in ("sh_degree", "cameras_per_step", "seed", "max_steps", "num_workers",
+                               "grad_norm_log_every") else (2 if key == "gaussians_per_voxel" else 1)
         if type(settings[key]) is not int or settings[key] < minimum:
             raise ValueError(f"{prefix}.{key}: 必须为不小于 {minimum} 的整数")
+    if settings["sh_degree"] > 3:
+        raise ValueError(f"{prefix}.sh_degree: 必须在 0..3 之间")
     if settings["shuffle_mode"] not in ("episode_blocks", "global"):
         raise ValueError(f"{prefix}.shuffle_mode: 需要 episode_blocks 或 global")
-    for key in ("validation_fraction", "mask_fraction", "background_opacity", "noise_std", "minimum_mass",
-                "occupancy_focal_gamma", "occupancy_dice_weight",
-                "learning_rate", "weight_decay", "clip_grad"):
+    for key in ("validation_fraction", "mask_fraction", "noise_std", "opacity_margin", "opacity_init",
+                "ssim_weight", "depth_near_m", "depth_far_m", "occupancy_focal_gamma",
+                "occupancy_dice_weight", "learning_rate", "weight_decay", "clip_grad"):
         value = _finite_number(settings[key], f"{prefix}.{key}")
         if value < 0:
             raise ValueError(f"{prefix}.{key}: 必须为有限非负数")
     if not 0 <= settings["validation_fraction"] < 1 or not 0 <= settings["mask_fraction"] < 1:
         raise ValueError(f"{prefix}: 验证比例和遮蔽比例必须小于 1")
-    if settings["background_opacity"] >= 1 or min(settings["learning_rate"], settings["clip_grad"]) <= 0:
-        raise ValueError(f"{prefix}: 背景不透明度须小于 1，学习率和梯度裁剪须为正")
+    if not 0 < settings["opacity_margin"] < 0.5:
+        raise ValueError(f"{prefix}.opacity_margin: 必须在 (0, 0.5) 内")
+    if not 0 < settings["opacity_init"] < 1:
+        raise ValueError(f"{prefix}.opacity_init: 必须在 (0, 1) 内")
+    if settings["ssim_weight"] > 1:
+        raise ValueError(f"{prefix}.ssim_weight: 必须在 [0, 1] 内")
+    if not 0 < settings["depth_near_m"] < settings["depth_far_m"]:
+        raise ValueError(f"{prefix}: 要求 0 < depth_near_m < depth_far_m")
+    if type(settings["random_background"]) is not bool:
+        raise ValueError(f"{prefix}.random_background: 必须为布尔值")
+    render_size = settings["render_size"]
+    if render_size is not None and (
+        not isinstance(render_size, list) or len(render_size) != 2
+        or any(type(dim) is not int or dim < 1 for dim in render_size)
+    ):
+        raise ValueError(f"{prefix}.render_size: 必须为 null 或两个正整数 [宽, 高]")
+    render_cameras = settings["render_cameras"]
+    if (not isinstance(render_cameras, list)
+            or any(not isinstance(name, str) or not name for name in render_cameras)
+            or len(set(render_cameras)) != len(render_cameras)):
+        raise ValueError(f"{prefix}.render_cameras: 必须为无重复的非空相机名称列表")
+    if min(settings["learning_rate"], settings["clip_grad"]) <= 0:
+        raise ValueError(f"{prefix}: 学习率和梯度裁剪须为正")
     for key in ("data", "output", "device"):
         if not isinstance(settings[key], str) or not settings[key]:
             raise ValueError(f"{prefix}.{key}: 必须为非空字符串")
@@ -68,13 +87,3 @@ def validate_encoder_decoder(settings):
     for key, value in scales.items():
         if _finite_number(value, f"{prefix}.loss_curriculum.start_scales.{key}") < 0:
             raise ValueError(f"{prefix}.loss_curriculum.start_scales.{key}: 必须为有限非负数")
-    fg = settings["foreground"]
-    fg_keys = {"table_height_m", "height_margin_m", "foreground_weight", "dynamic_weight"}
-    if not isinstance(fg, dict) or set(fg) != fg_keys:
-        raise ValueError(f"{prefix}.foreground: 必须包含 {sorted(fg_keys)}")
-    _finite_number(fg["table_height_m"], f"{prefix}.foreground.table_height_m")
-    if _finite_number(fg["height_margin_m"], f"{prefix}.foreground.height_margin_m") < 0:
-        raise ValueError(f"{prefix}.foreground.height_margin_m: 必须为有限非负数")
-    for key in ("foreground_weight", "dynamic_weight"):
-        if _finite_number(fg[key], f"{prefix}.foreground.{key}") < 1:
-            raise ValueError(f"{prefix}.foreground.{key}: 必须不小于 1.0")

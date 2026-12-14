@@ -2,6 +2,7 @@
 world3d_encoder_decoder:
   data: datasets_output/world3d-cloth-4h
   frame_stride: 5  # 2 Hz 固定步长抽帧：14.4 万帧 -> ~2.88 万帧（训练 ~2.59 万帧）
+  render_size: [424, 240]
   epochs: 20  # 单卡有效批量 32 时约 1.62 万步
   batch_size: 8
   accumulation_steps: 4

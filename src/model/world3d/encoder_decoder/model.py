@@ -1,9 +1,9 @@
-"""用共享的稀疏规则表打包编码彩色点云，并解码带纹理的 3D Gaussian。
+"""用共享的稀疏规则表打包编码彩色点云，并解码多视角 3D Gaussian（SH 颜色与语义）。
 
 模块: src/model/world3d/encoder_decoder/model.py
-依赖: torch, .sparse, .checks
+依赖: torch, .sparse, .checks, .renderer
 读取配置: world3d_encoder_decoder
-对外接口: PointCloudAutoencoder, GaussianGrid, DecoderOutput, RMSNorm, FuseBlock, normalize_xyz, normalize_latent, unit_vectors, orthonormalize_6d, rotation_matrix, icnr_init_3d
+对外接口: PointCloudAutoencoder, GaussianGrid, DecoderOutput, RMSNorm, FuseBlock, gaussian_channels, normalize_xyz, normalize_latent, unit_vectors, orthonormalize_6d, rotation_matrix, icnr_init_3d
 """
 
 from dataclasses import dataclass
@@ -20,7 +20,9 @@ from .sparse import (LOCAL_GEOM_DIM, RMSNorm, SerializedPointBlock, SparseBlock,
                      voxel_coordinates)
 
 
-GAUSSIAN_CHANNELS = 25
+def gaussian_channels(sh_degree, semantic_classes):
+    """返回单个 3D Gaussian 的原始预测通道数：位置(3)+尺度(3)+6D旋转(6)+不透明度(1)+SH+语义。"""
+    return 13 + 3 * (sh_degree + 1) ** 2 + semantic_classes
 
 
 def normalize_xyz(xyz, bounds):
@@ -120,13 +122,14 @@ def _record(device, start, name, profile):
 
 @dataclass
 class GaussianGrid:
-    """字段按 [B,X,Y,Z,K,...] 排列，中心和局部标准差以米计，旋转为世界系正交化 6D 朝向 [...,6]。"""
+    """字段按 [B,X,Y,Z,K,...] 排列，中心和局部标准差以米计，旋转为世界系正交化 6D 朝向 [...,6]，color 为 SH 系数，semantic 为前景类概率。"""
 
     center: torch.Tensor
     scale: torch.Tensor
     rotation: torch.Tensor
     opacity: torch.Tensor
-    texture: torch.Tensor
+    color: torch.Tensor
+    semantic: torch.Tensor
 
 
 @dataclass
@@ -212,7 +215,17 @@ class PointCloudAutoencoder(nn.Module):
         )
         self.decoder_norm = nn.ModuleList(nn.LayerNorm(c) for c in channels)
         self.occupancy = nn.ModuleList(nn.Conv3d(c, 1, 1) for c in channels)
-        self.splat_head = nn.Conv3d(channels[-1], settings["gaussians_per_voxel"] * GAUSSIAN_CHANNELS, 1)
+        self.sh_degree = settings["sh_degree"]
+        self.semantic_classes = settings["semantic_classes"]
+        self.opacity_margin = settings["opacity_margin"]
+        self.gaussian_channels = gaussian_channels(self.sh_degree, self.semantic_classes)
+        self.splat_head = nn.Conv3d(channels[-1], settings["gaussians_per_voxel"] * self.gaussian_channels, 1)
+        # 偏置初始化为低正不透明度，防止冷启动时全量不透明墙遮挡梯度或被 gsplat 直接剔除。
+        opacity_prob = (settings["opacity_init"] + self.opacity_margin) / (1.0 + 2.0 * self.opacity_margin)
+        opacity_bias = math.log(opacity_prob / (1.0 - opacity_prob))
+        with torch.no_grad():
+            self.splat_head.bias.zero_()
+            self.splat_head.bias.view(-1, self.gaussian_channels)[:, 12].fill_(opacity_bias)
         self._decode_impl = self._decode_tensors
 
     def _position(self, xyz):
@@ -308,7 +321,7 @@ class PointCloudAutoencoder(nn.Module):
         size = self.sizes[0]
         with torch.autocast(features.device.type, enabled=False):
             features = features.to(self.splat_head.weight.dtype)
-            raw = self.splat_head(features).movedim(1, -1).unflatten(-1, (-1, GAUSSIAN_CHANNELS))
+            raw = self.splat_head(features).movedim(1, -1).unflatten(-1, (-1, self.gaussian_channels))
         dtype = torch.promote_types(torch.float32, torch.promote_types(raw.dtype, bounds.dtype))
         bounds = bounds.to(device=raw.device, dtype=dtype)
         geometry = raw[..., :12].to(dtype)
@@ -323,18 +336,32 @@ class PointCloudAutoencoder(nn.Module):
         lower, upper = bounds.unbind(dim=1)
         center = torch.lerp(lower[:, None, None, None, None], upper[:, None, None, None, None], fractions)
         edge = shortest_voxel_edge(upper - lower, size).reshape(-1, 1, 1, 1, 1, 1)
-        minimum = 0.05 * edge
-        tangent = minimum + 0.70 * edge * geometry[..., 3:5].sigmoid()
-        thickness = minimum + (tangent.amin(-1, keepdim=True) - minimum) * geometry[..., 5:6].sigmoid()
-        scale = torch.cat((tangent, thickness), dim=-1)
+        scale = 0.05 * edge + 0.70 * edge * geometry[..., 3:6].sigmoid()
         rotation = orthonormalize_6d(geometry[..., 6:12])
-        opacity = raw[..., 12].sigmoid()
-        texture = raw[..., 13:].sigmoid().unflatten(-1, (2, 2, 3))
-        return tuple(occupancy), center, scale, rotation, opacity, texture
+        margin = self.opacity_margin
+        opacity = ((1.0 + 2.0 * margin) * raw[..., 12].to(dtype).sigmoid() - margin).clamp(0.0, 1.0)
+        sh_count = (self.sh_degree + 1) ** 2
+        sh_dim = 3 * sh_count
+        color = raw[..., 13:13 + sh_dim].to(dtype).unflatten(-1, (sh_count, 3))
+        semantic = F.softmax(raw[..., 13 + sh_dim:].to(dtype), dim=-1)
+        return tuple(occupancy), center, scale, rotation, opacity, color, semantic
 
     def decode(self, latent, bounds):
-        """给定米制工作区 [B,2,3]，解码米制 Gaussian 及四级占用 logits。"""
+        """给定米制工作区 [B,2,3]，解码米制 3DGS 字段及四级占用 logits。"""
         validate_latent(latent, self.decoder_input.in_channels, self.sizes[-1])
         validate_decode_bounds(bounds, latent.shape[0])
-        occupancy, center, scale, rotation, opacity, texture = self._decode_impl(latent, bounds)
-        return DecoderOutput(occupancy, GaussianGrid(center, scale, rotation, opacity, texture))
+        occupancy, center, scale, rotation, opacity, color, semantic = self._decode_impl(latent, bounds)
+        return DecoderOutput(occupancy, GaussianGrid(center, scale, rotation, opacity, color, semantic))
+
+    def render(self, decoded, viewmats, Ks, width, height, *, item=0, near_plane=None, far_plane=None, backend="auto"):
+        """从解码出的 GaussianGrid 按精确 opacity > 0 渲染多视角 RGB、期望深度与语义概率。"""
+        from .renderer import render_gaussians
+
+        gs = decoded.gaussians
+        near = self.settings["depth_near_m"] if near_plane is None else near_plane
+        far = self.settings["depth_far_m"] if far_plane is None else far_plane
+        return render_gaussians(
+            gs.center[item], gs.scale[item], gs.rotation[item], gs.opacity[item],
+            gs.color[item], gs.semantic[item], viewmats, Ks, width, height,
+            sh_degree=self.sh_degree, near_plane=near, far_plane=far, backend=backend,
+        )

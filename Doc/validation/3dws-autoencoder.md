@@ -256,3 +256,22 @@ Windows、Python 3.12、PyTorch 2.15 CPU 读取基准。使用 128 个独立 HDF
 - **`B=8, N=24576` 单视图调用次数对比（双视图单步再乘 2）**：`_coordinate_matches` 由 `8` 次降至 **`1`** 次（匹配分块由 `88` 降至 **`21`**）、`binary_cross_entropy_with_logits` 由 `32` 次降至 **`4`** 次、`rotation_matrix` 由 `8` 次降至 **`1`** 次、颜色/连续性 checkpoint 块数由 `192`（双视图 `384`）降至 **`12`**（双视图 **`24`**，减少 **16×**）。
 
 本机无 CUDA GPU，目标 CUDA 训练机上 `B=8, N=24576, precision=bf16` 的实际 GPU 利用率、单步加速比与峰值显存待实测验证。
+
+### v14 多视角 3DGS 可微渲染与训练目标 v7
+
+在项目环境 Python 3.12.9、PyTorch CPU 路径运行 3DWS、配置与采集回归测试集（`tests/world3d/test_encoder_decoder.py`、`tests/world3d/test_training_io.py`、`tests/world3d/test_training_ddp.py`、`tests/world3d/test_world_model.py`、`tests/test_config_loading.py`、`tests/test_world3d.py`），CPU 路径全部通过（仅 CUDA 对齐测试 `test_gsplat_matches_torch_reference` 因本地无 GPU / 未安装 `gsplat` 跳过），覆盖：
+
+- 无 STE 平移缩放截断 `[0,1]` 不透明度（`opacity_margin: 0.05`、`opacity_init: 0.05`）、独立三轴尺度、`sh_degree: 1`（每体素 32 个 Gaussian，每 Gaussian 29 通道）及四分支 `matrix_to_quaternion`；
+- 纯 PyTorch 可微 EWA 3DGS 参考光栅化器与精确 `opacity > 0` 统一剔除、`rgb`/`depth`/`semantic` 反向有限梯度、`seg == 0` 背景清零与有效前景深度掩码一致性、随机纯色背景训练开关与 1-SSIM；
+- 跨任务 4 类前景语义（`table`、`left_arm`、`right_arm`、`object`）+ 背景 `1 - alpha` 概率单纯形、`ViewCloudFrames` 双线性 RGB 与像素中心对齐最近邻 Depth/Valid/Seg 重采样及 `camera_matrices`；
+- v14 检查点与训练目标 v7 契约（拒绝 v13 检查点与 v6 目标）、确定性 `cameras_per_step` 采样、`encoding_revision: 4` 与双进程 CPU/Gloo 精确续训。
+
+两项实测基准如下（均在本机 CPU FP32 执行）：
+
+1. **合成 18 步 3DGS 场直接优化收敛对照（`8×8×8` 网格、`K=2`、2 视角 `16×16`、`random_background=False`、`ssim_weight=0.0`）**：总损失由 `1.3228` 降至 `0.0526`，`rgb_psnr` 由 `10.2764 dB` 升至 `30.7683 dB`，`depth_mae_mm` 由 `255.0427 mm` 降至 `73.8786 mm`，`seg_acc` 由 `0.4492` 升至 `0.9961`，`active_gaussian_fraction` 由 `1.0000` 稀疏化至 `0.3633`，四级占用 IoU 均由 `0.0000` 升至 `1.0000`。
+2. **实采叠布归档冒烟（`output/3dws-encoder-decoder-cpu-final/episodes/cloth-godot.h5` 第 0 帧，5 相机、`24,576` 点）**：
+   - `camera_matrices` 与 `point_cloud/xyz` 反投影一致性：`424×240` 与 `64×36` 下全 5 路前景有效像素反投影至点云的最近邻中位距离均为 `1.63–1.92 mm`（涵盖 5 类语义 `[0, 1, 2, 3, 4]`）；
+   - 默认 v14 结构（`48×48×24` 网格、`K=32`、`sh_degree=1`）：参数量 `4,208,964`，单帧 `encode + decode` 耗时 `1.61 s`，初始均值不透明度 `0.0735`（`active_frac=0.9213`）；
+   - CPU 可微光栅化单步前反向（`16×16×8` 网格、`K=4`、2 相机 `64×36`）：单步耗时 `5.84 s`，全部损失（`total=1.1628`，`rgb=0.1255`、`depth=0.7710`、`seg=1.1236`、`occupancy=0.4453`、`opacity=0.0920`）与参数梯度（`point_input=5.5695`、`decoder_input=6.4339`、`splat_head=3.1159`）均有限健康。
+
+已知限制：本地无 CUDA GPU 且未安装 `gsplat`，`_rasterize_gsplat`（`gsplat.rasterization(..., render_mode="RGB+ED", packed=True)`）的 CUDA 内核等价性、默认 `48×48×24`（`K=32`、177 万候选 Gaussian、`424×240` 分辨率）CUDA BF16 显存与单步吞吐及长程重建收敛效果待在目标 GPU 环境实测。

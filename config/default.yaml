@@ -327,12 +327,12 @@ world3d:
   # fit_workspace 仅对固定机位生效，自动替换 lookat 和 fovy。clip_workspace 裁掉框外像素。
   # modalities: [] 关闭相机图像存档，仍可在 point_cloud.cameras 中显式选作深度源。
   cameras:
-    overhead: {mount: world, position: [0, 0, 1.40], lookat: [0, 0, 0], up: [0, 1, 0], fovy: 55, width: 848, height: 480, near: 0.01, far: 2.0, every: 5, modalities: [rgb, depth], fit_workspace: true, clip_workspace: true}
-    front_left: {mount: world, position: [-0.74, -0.93, 0.74], lookat: [0, 0, 0.05], up: [0, 0, 1], fovy: 52, width: 848, height: 480, near: 0.02, far: 2.5, every: 5, modalities: [rgb, depth], fit_workspace: true, clip_workspace: true}
-    front_right: {mount: world, position: [0.74, -0.93, 0.74], lookat: [0, 0, 0.05], up: [0, 0, 1], fovy: 52, width: 848, height: 480, near: 0.02, far: 2.5, every: 5, modalities: [rgb, depth], fit_workspace: true, clip_workspace: true}
+    overhead: {mount: world, position: [0, 0, 1.40], lookat: [0, 0, 0], up: [0, 1, 0], fovy: 55, width: 848, height: 480, near: 0.01, far: 2.0, every: 5, modalities: [rgb, depth, seg_semantic], fit_workspace: true, clip_workspace: true}
+    front_left: {mount: world, position: [-0.74, -0.93, 0.74], lookat: [0, 0, 0.05], up: [0, 0, 1], fovy: 52, width: 848, height: 480, near: 0.02, far: 2.5, every: 5, modalities: [rgb, depth, seg_semantic], fit_workspace: true, clip_workspace: true}
+    front_right: {mount: world, position: [0.74, -0.93, 0.74], lookat: [0, 0, 0.05], up: [0, 0, 1], fovy: 52, width: 848, height: 480, near: 0.02, far: 2.5, every: 5, modalities: [rgb, depth, seg_semantic], fit_workspace: true, clip_workspace: true}
     # 左右腕部使用相同局部机位。从指间上方斜看抓取区，保持夹爪在画面下沿。
-    wrist_left: {mount: left, position: [0.111, 0, 0.063], lookat: [0.189, 0, -0.010], up: [0, 0, 1], fovy: 65, width: 848, height: 480, near: 0.008, far: 1.2, every: 5, modalities: [rgb, depth], fit_workspace: false, clip_workspace: true}
-    wrist_right: {mount: right, position: [0.111, 0, 0.063], lookat: [0.189, 0, -0.010], up: [0, 0, 1], fovy: 65, width: 848, height: 480, near: 0.008, far: 1.2, every: 5, modalities: [rgb, depth], fit_workspace: false, clip_workspace: true}
+    wrist_left: {mount: left, position: [0.111, 0, 0.063], lookat: [0.189, 0, -0.010], up: [0, 0, 1], fovy: 65, width: 848, height: 480, near: 0.008, far: 1.2, every: 5, modalities: [rgb, depth, seg_semantic], fit_workspace: false, clip_workspace: true}
+    wrist_right: {mount: right, position: [0.111, 0, 0.063], lookat: [0.189, 0, -0.010], up: [0, 0, 1], fovy: 65, width: 848, height: 480, near: 0.008, far: 1.2, every: 5, modalities: [rgb, depth, seg_semantic], fit_workspace: false, clip_workspace: true}
 
 # 模型与训练不改变原始采集格式；torch 仅为训练依赖。
 model:
@@ -413,7 +413,11 @@ world3d_encoder_decoder:
   grid_size: [48, 48, 24]
   latent_channels: 64
   position_bands: 4
-  gaussians_per_voxel: 16
+  gaussians_per_voxel: 32
+  sh_degree: 1  # 球谐阶数（0..3），每 Gaussian 颜色通道为 3*(sh_degree+1)^2
+  semantic_classes: 4  # 前景语义类别数（table/left_arm/right_arm/object）；背景由 1-alpha 给出
+  opacity_margin: 0.05  # 平移缩放 sigmoid 的界外余量，截断至 [0,1] 后可精确输出 0 与 1
+  opacity_init: 0.05  # splat_head 不透明度初始偏置对应的初始不透明度
   data: output/3dworldsimulator
   output: output/training/3dws-encoder-decoder
   device: auto
@@ -441,23 +445,19 @@ world3d_encoder_decoder:
   clip_grad: 1.0
   mask_fraction: 0.15
   noise_std: 0.01  # [-1,1] 工作区坐标中的标准差
-  color_top_k: 16  # 颜色和连续性共用的每点最近 Gaussian 数
-  color_chunk: 16384  # 每次跨 batch 打包颜色和连续性检查点处理的点数
-  background_opacity: 0.01
-  minimum_mass: 0.25  # 真实点处的最低 Gaussian 核响应
+  render_size: [424, 240]  # [宽, 高]；null 表示保持归档原分辨率
+  render_cameras: []  # 空列表使用帧内全部具 RGB+Depth+Seg 的相机，也可指定子集
+  cameras_per_step: 0  # 0 渲染全部可用相机；正整数按步确定性抽样相机数
+  ssim_weight: 0.2  # RGB 损失中 1-SSIM 占比
+  random_background: true  # 训练期在背景区合成随机纯色，抑制黑背景漂浮物
+  depth_near_m: 0.01  # 光栅化与对数深度下界（米）
+  depth_far_m: 3.0  # 光栅化与对数深度上界（米）
   occupancy_focal_gamma: 2.0  # 四级占用 Focal 调制指数；0.0 退化为类别平衡 BCE
   occupancy_dice_weight: 0.5  # 非空占用层叠加的 Soft Dice 权重；0.0 关闭
-  # 目标权重按 v12 实采梯度范数标定，使主损失项在共享解码器入口处于同量级。
-  loss_weights: {occupancy: 0.25, coordinates: 2.0, color: 2.0, uniformity: 0.1,
-                 continuity: 0.1, background: 0.5, consistency: 0.1}
+  loss_weights: {rgb: 1.0, depth: 0.5, seg: 0.5, occupancy: 0.2, opacity: 0.01, consistency: 0.1}
   loss_curriculum:
     ramp_fraction: 0.2  # 前 20% 计划优化步由起始倍率余弦过渡至 1.0；0.0 关闭课程
-    start_scales: {occupancy: 2.0, coordinates: 0.5, color: 0.25}
-  foreground:
-    table_height_m: 0.0  # 世界坐标系桌面顶面高度（米），与 world3d worktop 一致
-    height_margin_m: 0.001  # 非桌面高度容差 ε（米），保留贴桌沉降布料
-    foreground_weight: 4.0  # 非桌面点与体素的损失权重倍率；1.0 关闭高度加权
-    dynamic_weight: 2.0  # 相邻帧新增占用体素的额外权重倍率；1.0 关闭且免读前帧
+    start_scales: {occupancy: 2.0, rgb: 0.5, depth: 0.5, seg: 0.5}
   grad_norm_log_every: 50  # 0 关闭；正整数按优化步周期（含第 1 步）记录各损失项加权梯度 L2 范数
 
 # 3DWS 预测器。离线编码和训练分别指定 Encoder 权重与缓存 manifest。

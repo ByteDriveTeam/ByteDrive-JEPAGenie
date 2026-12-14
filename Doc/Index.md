@@ -12,7 +12,7 @@
 - `requirements-dev.txt` — 声明开发测试依赖。
 - `requirements-lock.txt` — 固定验收环境中的精确依赖版本。
 - `config/default.yaml` — 集中维护仿真、场景、传感、存储、导出及模型训练默认值。
-- `config/world3d-cloth-4h.yaml` — 使用 Godot 采集叠布的物理状态、彩色点云、双臂动作、末端状态与指腹接触力。
+- `config/world3d-cloth-4h.yaml` — 使用 Godot 采集叠布的物理状态、彩色点云、2 Hz 五路 RGB/Depth/Seg、双臂动作、末端状态与指腹接触力。
 - `config/world3d-train-4h.yaml` — 面向 4 小时 10 Hz 大规模数据的 3DWS 自编码器与预测器训练预设。
 - `config/schema.py` — 校验统一配置及跨字段约束，解析双臂任务的共享和局部工作区。
 - `config/__init__.py` — 安全加载 YAML（优先 LibYAML），提供递归覆盖、历史回合配置兼容及项目路径解析。
@@ -131,20 +131,21 @@
 
 ## 3DWS 点云自编码器
 
-- `config/checks/world3d_encoder_decoder.py` — 校验点云自编码器的网格、Gaussian 候选数、增强、损失和训练设置。
-- `data/world3d/__init__.py` — 导出 3DWS 回合划分与点云帧读取接口。
-- `data/world3d/point_clouds.py` — 发现并划分完整点云回合，通过进程内归档句柄缓存读取成对 XYZ/RGB 及可选前帧坐标。
+- `config/checks/world3d_encoder_decoder.py` — 校验点云自编码器的网格、3DGS 渲染头（SH/语义/不透明度余量）、相机采样、损失与训练设置。
+- `data/world3d/__init__.py` — 导出 3DWS 回合划分、点云帧读取与多视角渲染帧读取接口。
+- `data/world3d/point_clouds.py` — 发现并划分完整点云与多视角回合，重映射四类前景语义并重采样对齐 RGB/Depth/Seg 与相机矩阵。
 - `src/model/world3d/__init__.py` — 标识 3DWS 模型包。
-- `src/model/world3d/encoder_decoder/__init__.py` — 导出点云自编码器、稠密解码结果和归一化接口。
+- `src/model/world3d/encoder_decoder/__init__.py` — 导出点云自编码器、3DGS 渲染器及稠密解码结果。
 - `src/model/world3d/encoder_decoder/checks/__init__.py` — 校验点云、latent 与编解码工作区输入。
 - `src/model/world3d/encoder_decoder/sparse.py` — 实现双序 3D 莫顿序列化、10 维无特征分解局部几何特征、序列化局部注意力块、可复用稀疏规则表及体素池化和降采样。
-- `src/model/world3d/encoder_decoder/model.py` — 打包编码变长点云并共享同级稀疏规则表，以 6D 旋转、Pre-Norm 融合/解码归一化及 3D ICNR 上采样解码米制 Gaussian。
-- `src/model/world3d/encoder_decoder/losses.py` — 计算 Focal/Dice 占用、前景与动态区域权重、权重课程、局部双向坐标及近邻 Gaussian 颜色与连续性损失。
+- `src/model/world3d/encoder_decoder/model.py` — 打包编码变长点云并共享同级稀疏规则表，以 6D 旋转、Pre-Norm 融合/解码归一化、无 STE 截断不透明度、SH 颜色与语义概率解码并渲染 3DGS 场。
+- `src/model/world3d/encoder_decoder/renderer.py` — 将 3D Gaussian 场通过 gsplat 或等价纯 PyTorch EWA 参考光栅化器渲染为多视角 RGB、期望深度与语义概率。
+- `src/model/world3d/encoder_decoder/losses.py` — 计算多视角 3DGS 渲染损失（RGB/对数深度/语义单纯形）、四级辅助占用、不透明度 L1 稀疏、权重课程及双视图一致性。
 - `src/training/world3d/__init__.py` — 标识 3DWS 训练组件包。
 - `src/training/world3d/encoder_decoder/__init__.py` — 导出点云自编码器训练、设备选择和检查点加载接口。
-- `src/training/world3d/encoder_decoder/cloud_batches.py` — 管理点云分块混洗、分布式采样、变长组批与并行预取。
-- `src/training/world3d/encoder_decoder/engine.py` — 管理分视图反传、权重课程、梯度范数探测、混合精度、梯度累积、验证和采样游标恢复。
-- `tests/world3d/test_encoder_decoder.py` — 验证双序序列化、局部几何先验、序列化局部注意力、共享稀疏规则表、Gaussian 粗筛、分图反传与确定性 CPU 续训。
+- `src/training/world3d/encoder_decoder/cloud_batches.py` — 管理点云与多视角帧的分块混洗、分布式采样、变长组批与并行预取。
+- `src/training/world3d/encoder_decoder/engine.py` — 管理 v14 分视图反传、确定性相机抽样、权重课程、梯度范数探测、混合精度、梯度累积、验证与游标恢复。
+- `tests/world3d/test_encoder_decoder.py` — 验证序列化局部注意力前端、3DGS 光栅化与梯度、多视角语义重映射及 v14 确定性 CPU 续训。
 
 ## 3DWS 动作条件预测器
 
@@ -207,7 +208,7 @@
 
 - `Doc/models/meanflow-architecture.md` — 说明 MeanFlow v3 的骨干、局部编码、遮蔽、采样和训练损失。
 - `Doc/models/meanflow-training.md` — 说明训练窗口、离线标准化、精度退火、检查点与验证命令。
-- `Doc/models/3dws-autoencoder-reference.md` — 记录 v13 自编码器的双序莫顿序列化局部注意力前端、10 维局部几何、网络结构与训练目标 v6（Focal+Dice、权重课程、前景/动态损失加权、梯度监控与续训契约）。
+- `Doc/models/3dws-autoencoder-reference.md` — 记录 v14 自编码器的序列化局部注意力前端、多视角 3DGS 渲染解码（无 STE 不透明度、SH、语义单纯形）与训练目标 v7 契约。
 - `Doc/models/3dws-predictor-reference.md` — 记录预测器的全时空注意力、架构配置、两级记忆和流式训练契约。
 
 ## 性能报告技术文档

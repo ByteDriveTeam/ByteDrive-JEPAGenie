@@ -14,11 +14,11 @@
 
 `1×1×1` 投影后，沿各体素自身的通道做 FP32 RMSNorm。它使用 `eps=1e-5` 和无仿射参数，分母为通道平方均值加 epsilon 后的平方根。零向量保持为零并具有有限梯度，常规幅值的向量被缩放至接近单位 RMS。`world3d_encoder_decoder.latent_channels` 设置通道数，默认为 64。
 
-## Gaussian 解码与训练监督
+## Gaussian 解码与多视角 3DGS 渲染监督
 
-`decode(latent, bounds)` 接收 latent（默认形状 `[B,64,6,6,3]`）和每个样本的米制工作区边界 `[B,2,3]`，经三次应用 3D ICNR 初始化（子核 Kaiming 正态初始化并按 `repeat_interleave(8)` 复制、零偏置）的 `1×1×1` 卷积与 3D 像素洗牌预测四级占用，并在每级 `DenseBlock` 精细化后执行逐体素 `LayerNorm` 再输入占用头、上采样层和 `splat_head`。各层 logits 依次对应 `6×6×3`、`12×12×6`、`24×24×12` 和 `48×48×24`，大于零判为占用。各 Gaussian 字段采用 `[B,X,Y,Z,K,...]`，其中 `K` 为 `gaussians_per_voxel`（每 Gaussian 预测 25 通道）。`center` 是米制世界坐标，`scale` 是三个局部轴的米制标准差，`rotation` 是经二次 Gram-Schmidt 正交化后的世界系 6D 朝向 `[...,6]`（旋转矩阵前两列按列展开，与 `robot/cartesian_action` 一致）。用 `rotation_matrix` 构造的局部轴矩阵 `R`（`b₃ = b₁ × b₂`）和尺度 `s` 直接构成世界系协方差 `R diag(s²) Rᵀ`。同时输出不透明度和 `[2,2,3]` RGB 纹理。两条切向轴用于双线性纹理采样，第三条轴定义厚度。局部纹理采样参考 [A²TG](https://arxiv.org/html/2601.09243v2#S4.SS1)。
+`decode(latent, bounds)` 接收 latent（默认形状 `[B,64,6,6,3]`）和每个样本的米制工作区边界 `[B,2,3]`，经三次应用 3D ICNR 初始化（子核 Kaiming 正态初始化并按 `repeat_interleave(8)` 复制、零偏置）的 `1×1×1` 卷积与 3D 像素洗牌预测四级占用，并在每级 `DenseBlock` 精细化后执行逐体素 `LayerNorm` 再输入占用头、上采样层和 `splat_head`。各层 logits 依次对应 `6×6×3`、`12×12×6`、`24×24×12` 和 `48×48×24`，大于零判为占用。各 Gaussian 字段采用 `[B,X,Y,Z,K,...]`，其中 `K` 为 `gaussians_per_voxel`（默认 `32`），每 Gaussian 默认预测 `29` 通道（`3 + 3 + 6 + 1 + 3*(sh_degree+1)^2 + semantic_classes`，默认 `sh_degree: 1` 即 12 维球谐系数、`semantic_classes: 4`）：`center` 是米制世界坐标，`scale` 是三个独立局部轴的米制标准差（均由 `0.05e + 0.70e * sigmoid` 给出），`rotation` 是经二次 Gram-Schmidt 正交化后的世界系 6D 朝向 `[...,6]`（旋转矩阵前两列按列展开，与 `robot/cartesian_action` 一致）。用 `rotation_matrix` 构造的局部轴矩阵 `R`（`b₃ = b₁ × b₂`）和尺度 `s` 直接构成世界系协方差 `R diag(s²) Rᵀ`。不透明度采用无 STE 的平移缩放并截断：`((1 + 2 * opacity_margin) * sigmoid(raw) - opacity_margin).clamp(0, 1)`（默认 `opacity_margin: 0.05`），输出精确闭区间 `[0, 1]`，并将 `splat_head` 不透明度偏置初始化为对应 `opacity_init: 0.05`，避免冷启动全量不透明墙或被光栅化器预剔除。`color` 为 `[(sh_degree+1)^2, 3]` 球谐系数，按观察方向求值后经 `sigmoid` 落入 `[0, 1]`；`semantic` 对四类跨任务前景语义（`1=table`、`2=left_arm`、`3=right_arm`、`4=object`）做 `softmax`，与渲染背景概率 `1 - alpha` 共同组成 `[1 - alpha, P_1..P_4]` 精确概率单纯形。
 
-设实际体素边长为 `d = (upper - lower) / grid_size`，尺度基准 `e = min(d)` 对三个局部轴共用。两条切向标准差各在 `0.05e` 至 `0.75e` 范围内，厚度标准差上限为两条切向标准差的较小值，下限为 `0.05e`。默认工作区的三轴体素边长约为 `12.08、11.25、12.92 mm`，因此 `e = 11.25 mm`。
+设实际体素边长为 `d = (upper - lower) / grid_size`，尺度基准 `e = min(d)` 对三个局部轴共用。三轴标准差均独立在 `0.05e` 至 `0.75e` 范围内参数化，不再施加强行对称或人工厚度上限。默认工作区的三轴体素边长约为 `12.08、11.25、12.92 mm`，因此 `e = 11.25 mm`。
 
 | 阶段与执行方向 | 每级 ConvNeXt 块数 | 每级深度卷积核边长 | 每级点卷积扩展倍率 |
 | --- | --- | --- | --- |
@@ -27,22 +27,23 @@
 
 Decoder 的各级块在该级上采样之后、逐体素 `LayerNorm` 与占用预测之前执行。最高级输出按预测体素索引，每个 Gaussian 的中心可在该体素和相邻 26 格组成的 `3×3×3` 区域内连续移动。边缘区域限于工作区，正负方向分别按可达距离映射。
 
-每个点云生成两份独立遮蔽和加噪视图（`augmented_view` 保持均匀随机遮蔽与加噪，不改变输入点密度分布），分别重建干净点云。Decoder 使用从 Encoder 图分离的 latent 逐视图反传重建损失，释放该视图的激活并收集 latent 梯度。两份重建梯度与加权一致性损失通过一次反传更新 Encoder。双视图一致性按最粗网格的真实占用，将逐体素通道半均方误差分别在加权占用体素与空体素内平均，再等权平均可用组别。四级占用标签均由干净点云在该级网格的实际落点生成，正负体素分别在类别平衡框架下使用 Focal BCE（默认 `occupancy_focal_gamma: 2.0`）并在非空层叠加 Soft Dice（默认 `occupancy_dice_weight: 0.5`）；设两者为 `0.0` 可退化为原类别平衡 BCE。同时按 `foreground` 配置在**纯损失侧**执行前景与动态区域加权：非桌面点（世界坐标 $z > z_{\text{table}} + \epsilon$，默认 `table_height_m: 0.0`、`height_margin_m: 0.001`，保留贴桌沉降布料）叠乘 `foreground_weight`（默认 `4.0`），同回合相邻采样帧在最高分辨率网格新增占用的体素叠乘 `dynamic_weight`（默认 `2.0`，设为 `1.0` 时免读前帧），并在各分辨率体素上取落入点权重的最大值（空体素为 `1.0`）加权占用正类与 Soft Dice。Gaussian 监督在最高分辨率使用两种互斥的掩码。
+每个点云生成两份独立遮蔽和加噪视图（`augmented_view` 保持均匀随机遮蔽与加噪），分别通过编码器、分离后的 `latent` 和解码器完成视角内反传并汇总至编码器（多视角采样视图由批次双视图共享 `render_size`，默认 `[424, 240]`）。训练目标 v7 彻底移除点云近邻搜索与手工背景/高度代理损失，直接采用 `render_gaussians` 按精确 `opacity > 0` 统一过滤活跃 Gaussian（`auto` 在 CUDA 上调用 `gsplat.rasterization(..., sh_degree=None, render_mode="RGB+ED", packed=True)`，在 CPU 上调用等价纯 PyTorch 可微 EWA 参考光栅化器 `_rasterize_torch`，几何与渲染全程保持 FP32）：
 
-- 锚体素的 `3×3×3` 邻域有真实点时，Gaussian 和真实点在邻域内按米制平方距离双向选择最近邻，两个方向都允许多个源选同一个目标。分块距离计算和归约在当前训练设备执行，反向传播只使用选中的坐标对。残差逐轴除以 `e` 后，对两个方向分别计算 `beta=1` 的 Smooth L1 并按点/匹配点权重归一化加权，再等权平均。三个坐标轴共用 `e`，因此相同的米制偏差得到相同惩罚。同锚体素的中心间距也按 `e` 归一化、受上下界惩罚并按各锚点最大匹配权重加权平均。本身无落点但邻域有点的锚体素仍参与重建，其占用标签为负类。
-- 颜色和连续性从同一个平方距离分块中为每个真实点保留最近的至多 `color_top_k` 个 Gaussian。距离并列时可选任一等距候选。点差在所选 Gaussian 的局部轴上投影后除以对应标准差，随后执行纹理双线性采样、颜色 softmax 加权和连续性核质量累加，最后按逐点权重加权汇总并除以点权重总和。整个批次的非空样本通过打包隔离索引合并执行，选择索引在反向中复用，非重入检查点每次跨 batch 处理至多 `color_chunk` 个点。两项默认分别为 16 个 Gaussian 和 16,384 个真实点。将 `color_top_k` 设为至少 `27 × gaussians_per_voxel` 可进行全候选对照。
-- 锚体素的整个邻域无真实点时，仅对该锚体素的 Gaussian 使用背景损失，密度强度由不透明度监督，目标默认为 `0.01`，纹理目标为白色。邻域在工作区边界裁剪。整帧点云为空时，四级均为占用负类，跳过 Dice，所有 Gaussian 均走背景监督。
+- **RGB 重建（`rgb`）**：采用 `(1 - ssim_weight) * L1 + ssim_weight * (1 - SSIM)`（默认 `ssim_weight: 0.2`）。训练期在 `random_background: true` 下为前/真值同步合成每相机随机纯色背景，验证期及关闭开关时在 `seg == 0` 背景区统一清零真值，保持与 `1 - alpha` 语义一致并抑制黑背景漂浮物。
+- **期望深度（`depth`）**：以相机期望深度在有效前景像素掩码 `depth_valid & (seg > 0) & (alpha > 1e-4) & (depth > 0)` 上截取至 `[depth_near_m, depth_far_m]`（默认 `[0.01, 3.0]`）后计算对数深度 Smooth L1 损失。
+- **统一前景/背景语义（`seg`）**：将实体元数据统一重映射至 4 类跨任务前景类（`1..4`）与背景类 `0`，对精确概率单纯形 `[1 - alpha, sem]` 直接计算负对数似然交叉熵损失，同时监督轮廓不透明度与各实体语义分类。
+- **辅助占用、不透明度稀疏与双视图一致性（`occupancy`、`opacity`、`consistency`）**：四级占用标签由干净点云在该级网格实际落点生成，使用类别平衡 Focal BCE（默认 `occupancy_focal_gamma: 2.0`）与非空层 Soft Dice（默认 `occupancy_dice_weight: 0.5`）作为轻量辅助几何引导；`opacity` 为全网格预测不透明度均值 L1 稀疏正则，抑制透明区或无视野遮挡体素残留伪影；双视图一致性按最粗网格真实占用分别在占用与空体素内均方对齐。
 
-目标损失权重 `loss_weights` 默认为 `{occupancy: 0.25, coordinates: 2.0, color: 2.0, uniformity: 0.1, continuity: 0.1, background: 0.5, consistency: 0.1}`，使各主损失项在共享解码器入口处于同量级；训练期支持通过 `loss_curriculum` 在前 `ramp_fraction`（默认 `0.2`）计划优化步内从起始倍率（默认 `{occupancy: 2.0, coordinates: 0.5, color: 0.25}`）余弦平滑过渡到 `1.0`。验证始终使用最终目标 `loss_weights`，保证跨步可比与 `best.pt` 选优一致性。配置 `grad_norm_log_every > 0` 时，在第 1 步及每隔相应优化器步于首个微批首视图无副作用探测各损失项在 `decoder_input.weight` 与 `latent` 上的加权梯度 L2 范数及相对 `occupancy` 比值，写入 `metrics.jsonl` 与训练返回值。
+目标损失权重 `loss_weights` 默认为 `{rgb: 1.0, depth: 0.5, seg: 0.5, occupancy: 0.2, opacity: 0.01, consistency: 0.1}`；训练期支持通过 `loss_curriculum` 在前 `ramp_fraction`（默认 `0.2`）计划优化步内从起始倍率（默认 `{occupancy: 2.0, rgb: 0.5, depth: 0.5, seg: 0.5}`）余弦平滑过渡到 `1.0`。验证始终使用最终目标 `loss_weights`，保证跨步可比与 `best.pt` 选优一致性。配置 `grad_norm_log_every > 0` 时，在第 1 步及每隔相应优化器步于首个微批首视图无副作用探测各损失项在 `decoder_input.weight` 与 `latent` 上的加权梯度 L2 范数及相对 `occupancy` 比值，写入 `metrics.jsonl` 与训练返回值。
 
 ## 训练与检查点
 
 [训练命令](3dws-autoencoder.zh-CN.md#训练与检查点)支持显式 `--data`、`--output` 和 `--device cpu`。同一次训练可用 `--resume latest` 恢复。
 
-模型推理、v4 latent 缓存与精确续训均要求 v13（`encoding_revision: 4`；拒绝 v12 及更早版本检查点），精确续训要求训练目标 v6。v13 检查点的 `model` 是验证和推理使用的权重，`online_model` 连同 AdamW、调度器、各 rank 随机状态、源回合清单及全局样本游标用于精确续训，续训需保持相同的训练日程和 world size。从较早检查点恢复时指定另一个输出目录。可用 `src.training.world3d.encoder_decoder.load_model` 加载推理权重，再发布 v4 latent 缓存并[从第 1 阶段训练预测器](3dws-predictor.zh-CN.md#缓存与四阶段训练)。
+模型推理要求 **v14**（`encoding_revision: 4`；拒绝 v13 及更早版本检查点），精确续训要求训练目标 **v7**（[4 小时采集预设](../../config/world3d-cloth-4h.yaml) 以 `every: 5` 归档五路 `rgb`、`depth` 与 `seg_semantic`）。由于编码器与潜空间语义未变更，已发布 `encoding_revision: 4` 的 v4 离线 latent 缓存仍保持兼容，但新部署与训练统一以 v14 权重为准。v14 检查点的 `model` 是验证和推理使用的 EMA 权重，`online_model` 连同 AdamW、调度器、各 rank 随机状态、源回合清单及全局样本游标用于精确续训，续训需保持相同的训练日程、相机选择和 world size。从较早检查点恢复时指定另一个输出目录。可用 `src.training.world3d.encoder_decoder.load_model` 加载推理权重，再发布 v4 latent 缓存并[从第 1 阶段训练预测器](3dws-predictor.zh-CN.md#缓存与四阶段训练)。
 
-训练按回合划分验证集，同任务同种子的多个渲染版本进入同一组。可通过 `frame_stride` 设置固定步长抽帧（默认 `1` 保留全部采样帧；大规模 4 小时 10 Hz 预设 [world3d-train-4h.yaml](../../config/world3d-train-4h.yaml) 设为 `5`），抽帧结果冻结在检查点 `manifest` 中。每个完整 epoch 保存 `epoch_XXXXXX.pt`，保留最近五份。轮内每隔 `checkpoint_every` 个优化器步或提前停止时保存 `last.pt`；配置 `validate_every > 0` 时按优化器步周期执行验证并追加 `partial: true` 记录。验证用 FP32 运行保存的 EMA 权重，`ema_decay: 0` 时使用在线权重。`best.pt` 记录历次验证（含轮内周期验证与完整 epoch 验证）的最低 `validation.total`，无验证样本时跳过。`compile: auto` 在具备 Triton 的 CUDA 设备上对 `decode` 静态内核启用 `torch.compile`，同时保持模型权重键名不变。日志记录学习率、精度、有效 `loss_weights`、周期性 `grad_norms`、各损失、四级占用指标及前景/桌面分项重建指标（`foreground_color`、`table_color`、`foreground_coordinates`、`table_coordinates`、`foreground_occupancy_recall`、`foreground_fraction`、`dynamic_fraction`）。`coordinates` 为权重乘入前的坐标损失。
+训练使用 `view_episodes` / `split_view_episodes` 与 `ViewCloudFrames` 按回合划分验证集，同任务同种子的多个渲染版本进入同一组；相机内参由 `camera_matrices` 按标定尺寸与 `render_size` 的缩放比同步调整半像素主点，RGB 采用双线性重采样，Depth/Valid/Seg 采用像素中心对齐最近邻重采样。可通过 `frame_stride` 设置固定步长抽帧（默认 `1` 保留全部采样帧；大规模 4 小时 10 Hz 预设 [world3d-train-4h.yaml](../../config/world3d-train-4h.yaml) 设为 `5` 并设 `render_size: [424, 240]`），`cameras_per_step > 0` 时按步确定性轮流抽样相机，抽帧结果冻结在检查点 `manifest` 中。每个完整 epoch 保存 `epoch_XXXXXX.pt`，保留最近五份。轮内每隔 `checkpoint_every` 个优化器步或提前停止时保存 `last.pt`；配置 `validate_every > 0` 时按优化器步周期执行验证并追加 `partial: true` 记录。验证用 FP32 运行保存的 EMA 权重，`ema_decay: 0` 时使用在线权重。`best.pt` 记录历次验证（含轮内周期验证与完整 epoch 验证）的最低 `validation.total`，无验证样本时跳过。`compile: auto` 在具备 Triton 的 CUDA 设备上对 `decode` 静态内核启用 `torch.compile`，同时保持模型权重键名不变。日志记录学习率、精度、有效 `loss_weights`、周期性 `grad_norms`、各损失、四级占用指标及渲染指标（`rgb_psnr`、`depth_mae_mm`、`seg_acc`、`active_gaussian_fraction`）。
 
-CUDA 的 BF16 autocast 覆盖编码器与解码器主干。归一化坐标、体素索引、Gaussian 输出与 6D 旋转 Gram-Schmidt 正交化、重建和一致性损失保持 FP32。训练在每个 rank 上累计实际微批，DDP 按全局实有样本数缩放梯度，尾组和验证均使用真实帧计数。
+CUDA 的 BF16 autocast 覆盖编码器与解码器主干。归一化坐标、体素索引、Gaussian 解码/SH 求值、6D 旋转 Gram-Schmidt 正交化、3DGS 光栅化与损失保持 FP32。训练在每个 rank 上累计实际微批，DDP 按全局实有样本数缩放梯度，尾组和验证均使用真实帧计数。
 
-[原始点云字段](../architecture/world3d-modalities.md#归档字段) · [自编码器 CPU 验收](../validation/3dws-autoencoder.md)
+[原始点云与相机字段](../architecture/world3d-modalities.md#归档字段) · [自编码器 CPU 验收](../validation/3dws-autoencoder.md)
