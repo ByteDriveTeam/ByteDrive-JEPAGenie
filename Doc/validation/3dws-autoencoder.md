@@ -242,3 +242,17 @@ Windows、Python 3.12、PyTorch 2.15 CPU 读取基准。使用 128 个独立 HDF
 | `uniformity` | `2.863×10⁻²` (`5.0× > coord`) | `5.002×10⁻²` (`0.212×`) | `5.002×10⁻²` (`0.424×`) | `2.916×10⁻³` |
 
 在两条实采叠布归档上进行 `48×48×24` 网格（`gaussians_per_voxel=4`、`batch_size=1`、`grad_norm_log_every=1`）CPU 两步训练与第 1 步中断续训冒烟验证：第 2 步 `decoder_input` 加权梯度 `occupancy=0.0791`、`coordinates=0.1630`（`2.06×`）、`color=0.1432`（`1.81×`）、`background=0.1198`（`1.51×`）、`continuity=2.32×10⁻⁴`，验证 `total=1.12678`（`foreground_occupancy_recall=0.56603`、`foreground_color=0.2532`、`table_color=0.09042`）。文件索引（`tools/check_index.py`，201 个文件）与 `git diff --check` 通过。本机无 CUDA GPU，CUDA BF16 路径、吞吐及长程收敛效果仍待目标 GPU 环境实测。
+
+### v13 `reconstruction_terms` 跨 Batch 向量化合并
+
+3DWS 与配置回归测试集（`tests/world3d/test_encoder_decoder.py`、`tests/world3d/test_training_io.py`、`tests/world3d/test_training_ddp.py`、`tests/test_config_loading.py`）在项目环境 CPU 路径通过 **83 项**（133.03 秒），新增覆盖：
+
+- 变长混合批次（含空点云、不同工作区边界 `bounds` / 体素边长 `edge`、跨样本 `color_chunk` 分块，分别在开启与关闭 `Focal/Dice` + 前景/动态加权下）的 6 项损失、全部占用/前景分项指标及 4 级占用 + 5 个 Gaussian 字段完整反向梯度与逐样本平均的严格等价性，以及全空批次零同步/有限梯度；
+- 跨 batch 合并后的调用计数断言（`_coordinate_matches`、4 级 `binary_cross_entropy_with_logits`、`rotation_matrix`、打包 `color_chunk` 次数及 `profile["matching"]`）与带权 `point_color` 验证。
+
+在本地 CPU（FP32，4 线程，默认 `48×48×24` 网格、`gaussians_per_voxel=16`、`color_top_k=16`、开启前景/动态加权与 Focal/Dice）上将优化前后（`_COORDINATE_PAIR_BUDGET: 1_048_576 → 4_194_304`，`color_chunk: 1024 → 16384`）对比：
+
+- **`B=8, N=2048` 数值与梯度等价及耗时**：损失项最大绝对差 `5.960×10⁻⁸`、指标最大绝对差 `1.490×10⁻⁸`、全部输入叶节点梯度最大绝对差 `2.328×10⁻¹⁰`；CPU 前向+反向耗时由 `6.973s` 降至 `3.939s`（**1.77×**）。
+- **`B=8, N=24576` 单视图调用次数对比（双视图单步再乘 2）**：`_coordinate_matches` 由 `8` 次降至 **`1`** 次（匹配分块由 `88` 降至 **`21`**）、`binary_cross_entropy_with_logits` 由 `32` 次降至 **`4`** 次、`rotation_matrix` 由 `8` 次降至 **`1`** 次、颜色/连续性 checkpoint 块数由 `192`（双视图 `384`）降至 **`12`**（双视图 **`24`**，减少 **16×**）。
+
+本机无 CUDA GPU，目标 CUDA 训练机上 `B=8, N=24576, precision=bf16` 的实际 GPU 利用率、单步加速比与峰值显存待实测验证。

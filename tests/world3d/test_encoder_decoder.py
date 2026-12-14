@@ -1448,3 +1448,206 @@ def test_grad_norm_probing_is_side_effect_free_and_logged(tmp_path):
     rows = [json.loads(line) for line in (Path(base_cfg["data"]).parent / "probed" / "metrics.jsonl").read_text().splitlines()]
     assert rows[-1]["grad_norms"] == probed["grad_norms"]
     assert rows[-1]["loss_weights"] == probed["loss_weights"]
+
+
+@pytest.mark.parametrize("with_foreground", [False, True])
+def test_reconstruction_terms_batched_matches_per_sample_values_and_gradients(with_foreground):
+    torch.manual_seed(42)
+    cfg = {
+        **settings(),
+        "color_top_k": 3,
+        "color_chunk": 4,
+        "occupancy_focal_gamma": 2.0 if with_foreground else 0.0,
+        "occupancy_dice_weight": 0.5 if with_foreground else 0.0,
+    }
+    model = PointCloudAutoencoder(cfg)
+    bounds_list = [
+        torch.tensor([[-0.5, -0.4, -0.2], [0.5, 0.4, 0.3]]),
+        torch.tensor([[-1.0, -1.0, -1.0], [1.0, 1.0, 1.0]]),
+        torch.tensor([[-0.3, -0.6, -0.15], [0.6, 0.2, 0.45]]),
+        torch.tensor([[-0.8, -0.5, -0.25], [0.4, 0.7, 0.35]]),
+    ]
+    counts = [5, 0, 3, 7]
+    targets = []
+    for box, count in zip(bounds_list, counts):
+        if count == 0:
+            xyz = torch.empty(0, 3)
+            rgb = torch.empty(0, 3, dtype=torch.uint8)
+            pw = torch.empty(0) if with_foreground else None
+            fg = torch.empty(0, dtype=torch.bool) if with_foreground else None
+            dyn = torch.empty(0, dtype=torch.bool) if with_foreground else None
+        else:
+            frac = torch.rand(count, 3)
+            xyz = box[0] + (box[1] - box[0]) * frac
+            rgb = torch.randint(0, 256, (count, 3), dtype=torch.uint8)
+            if with_foreground:
+                pw = torch.tensor([1.0 + (i % 4) * 1.5 for i in range(count)])
+                fg = torch.tensor([i % 2 == 0 for i in range(count)], dtype=torch.bool)
+                dyn = torch.tensor([i % 3 == 0 for i in range(count)], dtype=torch.bool)
+            else:
+                pw = fg = dyn = None
+        targets.append(PointTargets(xyz, rgb, model.sizes, box,
+                                    point_weights=pw, foreground_mask=fg, dynamic_mask=dyn))
+
+    bounds = torch.stack(bounds_list)
+    latent = torch.randn(len(targets), cfg["latent_channels"], *model.sizes[-1])
+    with torch.no_grad():
+        base = model.decode(latent, bounds)
+    occupancy = tuple(torch.randn_like(level, requires_grad=True) for level in base.occupancy)
+    fields = replace(
+        base.gaussians,
+        center=(base.gaussians.center + 0.01 * torch.randn_like(base.gaussians.center)).detach().requires_grad_(),
+        scale=base.gaussians.scale.detach().requires_grad_(),
+        rotation=base.gaussians.rotation.detach().requires_grad_(),
+        opacity=base.gaussians.opacity.detach().requires_grad_(),
+        texture=base.gaussians.texture.detach().requires_grad_(),
+    )
+    decoded = replace(base, occupancy=occupancy, gaussians=fields)
+
+    batched_terms, batched_metrics = reconstruction_terms(decoded, targets, cfg)
+    assert all(not value.requires_grad for value in batched_metrics.values())
+    batched_loss = sum(cfg["loss_weights"][k] * v for k, v in batched_terms.items())
+    leaf_inputs = (*occupancy, fields.center, fields.scale, fields.rotation, fields.opacity, fields.texture)
+    batched_grads = torch.autograd.grad(batched_loss, leaf_inputs)
+
+    per_terms, per_metrics = {}, {}
+    per_losses = []
+    for index, target in enumerate(targets):
+        single_occ = tuple(level[index:index + 1] for level in occupancy)
+        single_fields = replace(
+            fields,
+            center=fields.center[index:index + 1],
+            scale=fields.scale[index:index + 1],
+            rotation=fields.rotation[index:index + 1],
+            opacity=fields.opacity[index:index + 1],
+            texture=fields.texture[index:index + 1],
+        )
+        t_item, m_item = reconstruction_terms(replace(base, occupancy=single_occ, gaussians=single_fields),
+                                              [target], cfg)
+        for k, v in t_item.items():
+            per_terms[k] = per_terms.get(k, 0) + v / len(targets)
+        for k, v in m_item.items():
+            per_metrics[k] = per_metrics.get(k, 0) + v / len(targets)
+        per_losses.append(sum(cfg["loss_weights"][k] * v for k, v in t_item.items()) / len(targets))
+    per_grads = torch.autograd.grad(sum(per_losses), leaf_inputs)
+
+    for key in batched_terms:
+        torch.testing.assert_close(batched_terms[key], per_terms[key], atol=1e-6, rtol=1e-5)
+    assert set(batched_metrics) == set(per_metrics)
+    for key in batched_metrics:
+        torch.testing.assert_close(batched_metrics[key], per_metrics[key], atol=1e-6, rtol=1e-5)
+    for actual_g, expected_g in zip(batched_grads, per_grads, strict=True):
+        torch.testing.assert_close(actual_g, expected_g, atol=1e-6, rtol=1e-5)
+
+    # 全空批次检查
+    empty_targets = [
+        PointTargets(torch.empty(0, 3), torch.empty(0, 3, dtype=torch.uint8), model.sizes, bounds_list[0],
+                     point_weights=torch.empty(0) if with_foreground else None,
+                     foreground_mask=torch.empty(0, dtype=torch.bool) if with_foreground else None,
+                     dynamic_mask=torch.empty(0, dtype=torch.bool) if with_foreground else None)
+        for _ in range(2)
+    ]
+    empty_occ = tuple(torch.zeros_like(level[:2], requires_grad=True) for level in occupancy)
+    empty_fields = replace(
+        fields,
+        center=fields.center[:2].detach().requires_grad_(),
+        scale=fields.scale[:2].detach().requires_grad_(),
+        rotation=fields.rotation[:2].detach().requires_grad_(),
+        opacity=fields.opacity[:2].detach().requires_grad_(),
+        texture=fields.texture[:2].detach().requires_grad_(),
+    )
+    empty_terms, empty_metrics = reconstruction_terms(
+        replace(base, occupancy=empty_occ, gaussians=empty_fields), empty_targets, cfg
+    )
+    assert all(torch.isfinite(v) and v.dtype == torch.float32 for v in empty_terms.values())
+    assert all(empty_terms[k] == 0 for k in ("coordinates", "color", "uniformity", "continuity"))
+    if with_foreground:
+        assert empty_metrics["foreground_occupancy_recall"] == 0.0
+        assert empty_metrics["foreground_color"] == 0.0
+    empty_loss = sum(cfg["loss_weights"][k] * v for k, v in empty_terms.items())
+    empty_loss.backward()
+    assert all(t.grad is None or t.grad.isfinite().all() for t in (*empty_occ, empty_fields.opacity, empty_fields.texture))
+
+
+@pytest.mark.parametrize("with_foreground", [False, True])
+def test_reconstruction_terms_batches_calls_and_weighted_point_color(monkeypatch, with_foreground):
+    torch.manual_seed(7)
+    cfg = {**settings(), "color_top_k": 3, "color_chunk": 5}
+    model = PointCloudAutoencoder(cfg)
+    targets = []
+    total_points = 0
+    for count in (3, 4, 2, 3):
+        xyz = torch.rand(count, 3) * 1.6 - 0.8
+        rgb = torch.randint(0, 256, (count, 3), dtype=torch.uint8)
+        pw = torch.linspace(1.0, 3.0, count) if with_foreground else None
+        fg = torch.tensor([i % 2 == 0 for i in range(count)], dtype=torch.bool) if with_foreground else None
+        targets.append(PointTargets(xyz, rgb, model.sizes, UNIT_BOUNDS,
+                                    point_weights=pw, foreground_mask=fg))
+        total_points += count
+
+    bounds = UNIT_BOUNDS[None].expand(len(targets), -1, -1)
+    outputs = model.decode(torch.zeros(len(targets), cfg["latent_channels"], *model.sizes[-1]), bounds)
+
+    counts = {"matches": 0, "rotation": 0, "bce": 0, "color_chunks": 0}
+    orig_matches = losses._coordinate_matches
+    orig_rotation = losses.rotation_matrix
+    orig_bce = F.binary_cross_entropy_with_logits
+    orig_pc = losses.point_color
+    orig_pcc = losses._point_color_chunk
+
+    def count_matches(centers, target, color_top_k=None):
+        counts["matches"] += 1
+        return orig_matches(centers, target, color_top_k)
+
+    def count_rotation(rotation):
+        counts["rotation"] += 1
+        return orig_rotation(rotation)
+
+    def count_bce(*args, **kwargs):
+        counts["bce"] += 1
+        return orig_bce(*args, **kwargs)
+
+    def count_pc(*args, **kwargs):
+        counts["color_chunks"] += 1
+        return orig_pc(*args, **kwargs)
+
+    def count_pcc(*args, **kwargs):
+        counts["color_chunks"] += 1
+        return orig_pcc(*args, **kwargs)
+
+    monkeypatch.setattr(losses, "_coordinate_matches", count_matches)
+    monkeypatch.setattr(losses, "rotation_matrix", count_rotation)
+    monkeypatch.setattr(F, "binary_cross_entropy_with_logits", count_bce)
+    monkeypatch.setattr(losses, "point_color", count_pc)
+    monkeypatch.setattr(losses, "_point_color_chunk", count_pcc)
+
+    profile = {}
+    with torch.no_grad():
+        reconstruction_terms(outputs, targets, cfg, profile=profile)
+    assert counts["matches"] == 1
+    assert counts["rotation"] == 1
+    assert counts["bce"] == len(outputs.occupancy)
+    assert counts["color_chunks"] == math.ceil(total_points / cfg["color_chunk"])
+    assert profile["matching"] > 0
+
+    # 验证 point_color(..., weights=...) 行为
+    c = torch.rand(2, 3)
+    s = torch.full((2, 3), 0.3)
+    ax = torch.eye(3).expand(2, 3, 3)
+    op = torch.full((2,), 0.5)
+    tx = torch.rand(2, 2, 2, 3)
+    pts = torch.rand(3, 3)
+    exp = torch.rand(3, 3)
+    cand = torch.tensor([[0, 1], [1, -1], [0, -1]])
+    w = torch.tensor([0.2, 0.5, 0.3])
+    c_unweighted, cov_unweighted = orig_pc(c, s, ax, op, tx, pts, exp, cand, 0.25)
+    c_ones, cov_ones = orig_pc(c, s, ax, op, tx, pts, exp, cand, 0.25, weights=torch.ones(3))
+    torch.testing.assert_close((c_ones, cov_ones), (c_unweighted, cov_unweighted))
+    c_w, cov_w = orig_pc(c, s, ax, op, tx, pts, exp, cand, 0.25, weights=w)
+    per_c = torch.stack([orig_pc(c, s, ax, op, tx, pts[i:i + 1], exp[i:i + 1], cand[i:i + 1], 0.25)[0]
+                         for i in range(3)])
+    per_cov = torch.stack([orig_pc(c, s, ax, op, tx, pts[i:i + 1], exp[i:i + 1], cand[i:i + 1], 0.25)[1]
+                           for i in range(3)])
+    torch.testing.assert_close(c_w, (per_c * w).sum())
+    torch.testing.assert_close(cov_w, (per_cov * w).sum())
+    assert load_config()["world3d_encoder_decoder"]["color_chunk"] == 16384

@@ -6,6 +6,7 @@
 对外接口: PointTargets, compute_point_weights, scheduled_loss_weights, reconstruction_terms, consistency_loss, augmented_view
 """
 
+from dataclasses import dataclass
 from itertools import product
 import math
 from time import perf_counter
@@ -18,7 +19,7 @@ from .model import normalize_xyz, rotation_matrix, shortest_voxel_edge
 from .sparse import flat_index, grid_coordinates, voxel_coordinates
 
 
-_COORDINATE_PAIR_BUDGET = 1_048_576
+_COORDINATE_PAIR_BUDGET = 4_194_304
 
 
 def compute_point_weights(xyz, bounds, size, settings, prev_xyz=None):
@@ -174,12 +175,156 @@ def _coordinate_matches(centers, target, color_top_k=None):
     return nearest_gaussians, nearest_points.clamp_max_(num_points - 1), retained
 
 
+@dataclass(frozen=True)
+class _PackedTargets:
+    """将批次内非空样本打包为隔离的连续索引，供跨样本向量化监督。"""
+
+    batch_size: int
+    active_batch_size: int
+    anchor_keys: torch.Tensor
+    anchor_batch: torch.Tensor | None
+    xyz: torch.Tensor
+    rgb: torch.Tensor
+    inverse: torch.Tensor
+    gaussian_neighbors: torch.Tensor
+    anchor_edge: torch.Tensor
+    point_edge: torch.Tensor
+    point_weights: torch.Tensor
+    norm_point_weight: torch.Tensor
+    fg_metric_weight: torch.Tensor | None
+    table_metric_weight: torch.Tensor | None
+    foreground_fraction: torch.Tensor | None
+    dynamic_fraction: torch.Tensor | None
+
+
+def _pack_targets(targets, volume, dtype, has_foreground):
+    batch_size = len(targets)
+    anchor_keys_parts, xyz_parts, rgb_parts, inverse_parts, neighbor_parts = [], [], [], [], []
+    pw_parts, norm_pw_parts, fg_w_parts, tbl_w_parts = [], [], [], []
+    fg_fracs, dyn_fracs = [], []
+    edges, anchor_counts, point_counts = [], [], []
+    voxel_offset = 0
+    anchor_offset = 0
+    for item, target in enumerate(targets):
+        num_points = len(target.xyz)
+        if not num_points:
+            continue
+        num_anchors = len(target.gaussian_keys)
+        anchor_keys_parts.append(target.gaussian_keys if item == 0 else target.gaussian_keys + item * volume)
+        xyz_parts.append(target.xyz)
+        rgb_parts.append(target.rgb)
+        inverse_parts.append(target.inverse if voxel_offset == 0 else target.inverse + voxel_offset)
+        neighbors = target.gaussian_neighbors
+        neighbor_parts.append(neighbors if anchor_offset == 0
+                              else torch.where(neighbors >= 0, neighbors + anchor_offset, -1))
+        pw = target.point_weights
+        pw_parts.append(pw)
+        norm_pw_parts.append(pw / (batch_size * pw.sum().clamp_min(1e-12)))
+        if has_foreground:
+            if target.foreground_mask is not None:
+                fg = target.foreground_mask
+                bg = ~fg
+                fg_w_parts.append(fg.float() / (batch_size * fg.sum().clamp_min(1)))
+                tbl_w_parts.append(bg.float() / (batch_size * bg.sum().clamp_min(1)))
+                fg_fracs.append(fg.float().mean())
+                dyn_fracs.append(target.dynamic_mask.float().mean() if target.dynamic_mask is not None
+                                 else pw.new_zeros(()))
+            else:
+                zero_pts = pw.new_zeros(num_points)
+                fg_w_parts.append(zero_pts)
+                tbl_w_parts.append(zero_pts)
+                fg_fracs.append(pw.new_zeros(()))
+                dyn_fracs.append(pw.new_zeros(()))
+        edges.append(target.edge)
+        anchor_counts.append(num_anchors)
+        point_counts.append(num_points)
+        voxel_offset += len(neighbors)
+        anchor_offset += num_anchors
+    if not xyz_parts:
+        return None
+    device = xyz_parts[0].device
+    active_batch_size = len(xyz_parts)
+    if active_batch_size == 1:
+        edge = edges[0].to(device=device, dtype=dtype)
+        num_points = point_counts[0]
+        return _PackedTargets(
+            batch_size=batch_size,
+            active_batch_size=1,
+            anchor_keys=anchor_keys_parts[0],
+            anchor_batch=None,
+            xyz=xyz_parts[0],
+            rgb=rgb_parts[0],
+            inverse=inverse_parts[0],
+            gaussian_neighbors=neighbor_parts[0],
+            anchor_edge=edge.expand(anchor_offset),
+            point_edge=edge.expand(num_points),
+            point_weights=pw_parts[0],
+            norm_point_weight=norm_pw_parts[0],
+            fg_metric_weight=fg_w_parts[0] if has_foreground else None,
+            table_metric_weight=tbl_w_parts[0] if has_foreground else None,
+            foreground_fraction=fg_fracs[0] / batch_size if has_foreground else None,
+            dynamic_fraction=dyn_fracs[0] / batch_size if has_foreground else None,
+        )
+    total_points = sum(point_counts)
+    anchor_counts_t = torch.tensor(anchor_counts, device=device, dtype=torch.long)
+    point_counts_t = torch.tensor(point_counts, device=device, dtype=torch.long)
+    edges_t = torch.stack(edges).to(device=device, dtype=dtype)
+    anchor_batch = torch.arange(active_batch_size, device=device).repeat_interleave(
+        anchor_counts_t, output_size=anchor_offset
+    )
+    return _PackedTargets(
+        batch_size=batch_size,
+        active_batch_size=active_batch_size,
+        anchor_keys=torch.cat(anchor_keys_parts),
+        anchor_batch=anchor_batch,
+        xyz=torch.cat(xyz_parts),
+        rgb=torch.cat(rgb_parts),
+        inverse=torch.cat(inverse_parts),
+        gaussian_neighbors=torch.cat(neighbor_parts),
+        anchor_edge=edges_t.repeat_interleave(anchor_counts_t, output_size=anchor_offset),
+        point_edge=edges_t.repeat_interleave(point_counts_t, output_size=total_points),
+        point_weights=torch.cat(pw_parts),
+        norm_point_weight=torch.cat(norm_pw_parts),
+        fg_metric_weight=torch.cat(fg_w_parts) if has_foreground else None,
+        table_metric_weight=torch.cat(tbl_w_parts) if has_foreground else None,
+        foreground_fraction=torch.stack(fg_fracs).sum() / batch_size if has_foreground else None,
+        dynamic_fraction=torch.stack(dyn_fracs).sum() / batch_size if has_foreground else None,
+    )
+
+
+def _packed_coordinate_loss(centers, target, matches):
+    nearest_gaussians, nearest_points, _ = matches
+    slots = centers.shape[1]
+    flat = centers.float().flatten(0, 1)
+    points = target.xyz.float()
+    to_points = (flat - points[nearest_points]).view(len(centers), slots, 3) / target.anchor_edge.to(flat.dtype)[:, None, None]
+    to_gaussians = (flat[nearest_gaussians] - points) / target.point_edge.to(flat.dtype)[:, None]
+    zero = to_points.new_zeros(())
+    to_points_err = F.smooth_l1_loss(to_points, zero.expand_as(to_points), reduction="none").mean(-1)
+    to_gaussians_err = F.smooth_l1_loss(to_gaussians, zero.expand_as(to_gaussians), reduction="none").mean(-1)
+    w_gaussians = target.point_weights[nearest_points].view(len(centers), slots).to(to_points_err.dtype)
+    if target.active_batch_size == 1:
+        loss_to_points = (to_points_err * w_gaussians).sum() / (w_gaussians.sum().clamp_min(1e-12) * target.batch_size)
+    else:
+        num = to_points_err.new_zeros(target.active_batch_size).index_add(
+            0, target.anchor_batch, (to_points_err * w_gaussians).sum(-1)
+        )
+        den = w_gaussians.new_zeros(target.active_batch_size).index_add(
+            0, target.anchor_batch, w_gaussians.sum(-1)
+        )
+        loss_to_points = (num / den.clamp_min(1e-12)).sum() / target.batch_size
+    loss_to_gaussians = (to_gaussians_err * target.norm_point_weight.to(to_gaussians_err.dtype)).sum()
+    return 0.5 * (loss_to_points + loss_to_gaussians), to_gaussians_err
+
+
 def coordinate_loss(centers, target, *, matches=None):
     """按局部双向最近邻计算最短体素边长单位下的加权坐标损失。"""
     if not len(target.xyz):
         return centers.float().sum() * 0
     if matches is None:
         matches = _coordinate_matches(centers, target)
+    if isinstance(target, _PackedTargets):
+        return _packed_coordinate_loss(centers, target, matches)[0]
     nearest_gaussians, nearest_points, _ = matches
     flat = centers.float().flatten(0, 1)
     points = target.xyz.float()
@@ -230,167 +375,170 @@ def point_color(centers, scale, axes, opacity, texture, xyz, expected, candidate
 
 
 def _point_color_chunk(centers, scale, axes, opacity, texture, xyz, expected, candidates, minimum_mass, weights,
-                       fg_mask):
+                       fg_weights, table_weights):
     color_error, continuity_error = _point_color_errors(
         centers, scale, axes, opacity, texture, xyz, expected, candidates, minimum_mass
     )
     weights_f = weights.to(color_error.dtype)
-    fg_f = fg_mask.to(color_error.dtype)
     detached = color_error.detach()
     return (
         (color_error * weights_f).sum(),
         (continuity_error * weights_f).sum(),
-        (detached * fg_f).sum(),
-        (detached * (1.0 - fg_f)).sum(),
+        (detached * fg_weights.to(detached.dtype)).sum(),
+        (detached * table_weights.to(detached.dtype)).sum(),
     )
 
 
 def reconstruction_terms(decoded, targets, settings, profile=None):
-    """按样本及各监督层平均，结合 Focal/Dice 占用及前景/动态权重抑制背景梯度主导。"""
+    """跨 batch 向量化计算占用、背景、局部 Gaussian 几何与近邻纹理监督。"""
     fields = decoded.gaussians
     gamma = settings["occupancy_focal_gamma"]
     dice_weight = settings["occupancy_dice_weight"]
     metrics = {}
-    names = ("occupancy", "coordinates", "color", "uniformity", "continuity", "background")
-    totals = dict.fromkeys(names, 0)
-    for item, target in enumerate(targets):
-        occupancies = []
-        for level, (prediction, label, vw) in enumerate(zip(decoded.occupancy, target.occupied, target.voxel_weights)):
-            scores = prediction[item].float()
-            label_f = label.to(scores.dtype)
-            per_cell = F.binary_cross_entropy_with_logits(scores, label_f, reduction="none")
-            if gamma > 0:
-                pt = torch.exp(-per_cell)
-                per_cell = ((1.0 - pt) ** gamma) * per_cell
-            positives = label.sum()
-            negatives = label.numel() - positives
-            pos_w = label_f * vw
-            neg_w = (~label).to(scores.dtype)
-            positive_loss = (per_cell * pos_w).sum() / pos_w.sum().clamp_min(1.0)
-            negative_loss = (per_cell * neg_w).sum() / neg_w.sum().clamp_min(1.0)
-            occ_term = (positive_loss + negative_loss) / ((positives > 0).int() + (negatives > 0).int())
-            if dice_weight > 0 and positives > 0:
-                probs = scores.sigmoid()
-                cell_w = torch.where(label, vw, torch.ones_like(vw))
-                dice = 1.0 - (2.0 * (cell_w * probs * label_f).sum() + 1.0) / (
-                    (cell_w * probs).sum() + (cell_w * label_f).sum() + 1.0
-                )
-                occ_term = occ_term + dice_weight * dice
-            occupancies.append(occ_term)
-            chosen = scores > 0
-            correct = (chosen & label).sum()
-            for name, value in (("precision", correct / chosen.sum().clamp_min(1)),
-                                ("recall", correct / positives.clamp_min(1)),
-                                ("iou", correct / (chosen | label).sum().clamp_min(1))):
-                key = f"occupancy_{level}_{name}"
-                metrics[key] = metrics.get(key, 0) + value.detach()
-            if level == len(target.occupied) - 1 and target.foreground_occupied is not None:
-                fg_occ = target.foreground_occupied
-                fg_recall = (
-                    (chosen & fg_occ).sum() / fg_occ.sum().clamp_min(1)
-                    if fg_occ.any()
-                    else scores.new_zeros(())
-                )
-                metrics["foreground_occupancy_recall"] = metrics.get("foreground_occupancy_recall", 0) + fg_recall.detach()
-        totals["occupancy"] += torch.stack(occupancies).mean()
-        background = target.background
-        opacity_error = (fields.opacity[item] - settings["background_opacity"]).square().mean(-1)
-        texture_error = (fields.texture[item] - 1).square().mean((-1, -2, -3, -4))
-        totals["background"] += ((opacity_error + texture_error) * background).sum() / background.sum().clamp_min(1)
-        zero = fields.center[item, 0, 0, 0, 0, 0] * 0
-        if not len(target.xyz):
-            for key in ("coordinates", "color", "uniformity", "continuity"):
-                totals[key] += zero
-            if target.foreground_mask is not None:
-                for key in ("foreground_fraction", "dynamic_fraction", "foreground_color",
-                            "table_color", "foreground_coordinates", "table_coordinates"):
-                    metrics[key] = metrics.get(key, 0) + zero.detach()
-            continue
-        active = tuple(value[item].flatten(0, 2)[target.gaussian_keys] for value in
-                       (fields.center, fields.scale, fields.rotation, fields.opacity, fields.texture))
-        center, scale, rotation, opacity, texture = active
-        cuda_profile = profile is not None and center.is_cuda
-        if cuda_profile:
-            stream = torch.cuda.current_stream(center.device)
-            matching_start = torch.cuda.Event(enable_timing=True)
-            matching_end = torch.cuda.Event(enable_timing=True)
-            matching_start.record(stream)
-        elif profile is not None:
-            start = perf_counter()
-        matches = _coordinate_matches(center, target, settings["color_top_k"])
-        totals["coordinates"] += coordinate_loss(center, target, matches=matches)
-        nearest_gaussians, nearest_points, candidates = matches
-        if cuda_profile:
-            matching_end.record(stream)
-            profile.setdefault("matching_events", []).append((matching_start, matching_end))
-        elif profile is not None:
-            profile["matching"] = profile.get("matching", 0.0) + perf_counter() - start
-        if target.foreground_mask is not None:
-            fg_mask = target.foreground_mask
-            bg_pts = ~fg_mask
-            to_g_err = F.smooth_l1_loss(
-                (center.float().flatten(0, 1)[nearest_gaussians] - target.xyz.float()) / target.edge,
-                torch.zeros_like(target.xyz.float()),
-                reduction="none",
-            ).mean(-1).detach()
-            metrics["foreground_fraction"] = metrics.get("foreground_fraction", 0) + fg_mask.float().mean()
-            dyn_frac = target.dynamic_mask.float().mean() if target.dynamic_mask is not None else zero.detach()
-            metrics["dynamic_fraction"] = metrics.get("dynamic_fraction", 0) + dyn_frac
-            metrics["foreground_coordinates"] = metrics.get("foreground_coordinates", 0) + (
-                (to_g_err * fg_mask).sum() / fg_mask.sum().clamp_min(1)
+    occupancies = []
+    num_levels = len(decoded.occupancy)
+    has_fg_occupied = any(target.foreground_occupied is not None for target in targets)
+    for level, prediction in enumerate(decoded.occupancy):
+        scores = prediction.float().flatten(1)
+        labels = torch.stack([target.occupied[level] for target in targets]).flatten(1)
+        vw = torch.stack([target.voxel_weights[level] for target in targets]).flatten(1).to(scores.dtype)
+        label_f = labels.to(scores.dtype)
+        per_cell = F.binary_cross_entropy_with_logits(scores, label_f, reduction="none")
+        if gamma > 0:
+            pt = torch.exp(-per_cell)
+            per_cell = ((1.0 - pt) ** gamma) * per_cell
+        positives = labels.sum(1)
+        negatives = labels.shape[1] - positives
+        pos_w = label_f * vw
+        neg_w = (~labels).to(scores.dtype)
+        positive_loss = (per_cell * pos_w).sum(1) / pos_w.sum(1).clamp_min(1.0)
+        negative_loss = (per_cell * neg_w).sum(1) / neg_w.sum(1).clamp_min(1.0)
+        occ_term = (positive_loss + negative_loss) / ((positives > 0).int() + (negatives > 0).int())
+        if dice_weight > 0:
+            probs = scores.sigmoid()
+            cell_w = torch.where(labels, vw, torch.ones_like(vw))
+            dice = 1.0 - (2.0 * (cell_w * probs * label_f).sum(1) + 1.0) / (
+                (cell_w * probs).sum(1) + (cell_w * label_f).sum(1) + 1.0
             )
-            metrics["table_coordinates"] = metrics.get("table_coordinates", 0) + (
-                (to_g_err * bg_pts).sum() / bg_pts.sum().clamp_min(1)
-            )
-        delta = center[:, :, None] - center[:, None, :]
-        distance = ((delta / target.edge).square().sum(-1) + 1e-12).sqrt()
-        diagonal = torch.eye(distance.shape[-1], device=distance.device, dtype=torch.bool)
-        nearest = distance.masked_fill(diagonal, torch.inf).amin(-1)
-        uni_per_anchor = ((0.125 - nearest).relu().square() + (nearest - 0.375).relu().square()).mean(-1)
-        anchor_w = target.point_weights[nearest_points.view(len(center), -1)].amax(-1)
-        totals["uniformity"] += (uni_per_anchor * anchor_w).sum() / anchor_w.sum().clamp_min(1e-12)
-        axes = rotation_matrix(rotation)
-        fields_flat = tuple(value.flatten(0, 1) for value in (center, scale, axes, opacity, texture))
-        colors, coverage = zero, zero
-        fg_colors, table_colors = zero.detach(), zero.detach()
-        for start in range(0, len(target.xyz), settings["color_chunk"]):
-            end = start + settings["color_chunk"]
-            if target.foreground_mask is not None:
-                arguments = (*fields_flat, target.xyz[start:end], target.rgb[start:end],
-                             candidates[start:end], settings["minimum_mass"],
-                             target.point_weights[start:end], target.foreground_mask[start:end])
-                if torch.is_grad_enabled():
-                    color, continuity, fg_c, tbl_c = checkpoint(
-                        _point_color_chunk, *arguments, use_reentrant=False, preserve_rng_state=False
-                    )
-                else:
-                    color, continuity, fg_c, tbl_c = _point_color_chunk(*arguments)
-                fg_colors = fg_colors + fg_c
-                table_colors = table_colors + tbl_c
+            occ_term = occ_term + torch.where(positives > 0, dice_weight * dice, scores.new_zeros(()))
+        occupancies.append(occ_term.mean())
+        chosen = scores.detach() > 0
+        correct = (chosen & labels).sum(1)
+        for name, value in (("precision", (correct / chosen.sum(1).clamp_min(1)).mean()),
+                            ("recall", (correct / positives.clamp_min(1)).mean()),
+                            ("iou", (correct / (chosen | labels).sum(1).clamp_min(1)).mean())):
+            metrics[f"occupancy_{level}_{name}"] = value
+        if level == num_levels - 1 and has_fg_occupied:
+            fg_occ = torch.stack([
+                target.foreground_occupied if target.foreground_occupied is not None
+                else torch.zeros_like(target.occupied[level])
+                for target in targets
+            ]).flatten(1)
+            metrics["foreground_occupancy_recall"] = ((chosen & fg_occ).sum(1) / fg_occ.sum(1).clamp_min(1)).mean()
+
+    background = torch.stack([target.background for target in targets]).flatten(1)
+    opacity_error = (fields.opacity - settings["background_opacity"]).square().mean(-1).flatten(1)
+    texture_error = (fields.texture - 1).square().mean((-1, -2, -3, -4)).flatten(1)
+    totals = {
+        "occupancy": torch.stack(occupancies).mean(),
+        "background": (((opacity_error + texture_error) * background).sum(1)
+                       / background.sum(1).clamp_min(1)).mean(),
+    }
+
+    has_foreground = any(target.foreground_mask is not None for target in targets)
+    volume = math.prod(fields.center.shape[1:4])
+    packed = _pack_targets(targets, volume, fields.center.dtype, has_foreground)
+    if packed is None:
+        zero = fields.center[0, 0, 0, 0, 0, 0] * 0
+        for key in ("coordinates", "color", "uniformity", "continuity"):
+            totals[key] = zero
+        if has_foreground:
+            for key in ("foreground_fraction", "dynamic_fraction", "foreground_color",
+                        "table_color", "foreground_coordinates", "table_coordinates"):
+                metrics[key] = zero.detach()
+        return totals, metrics
+
+    center, scale, rotation, opacity, texture = (
+        value.flatten(0, 3)[packed.anchor_keys]
+        for value in (fields.center, fields.scale, fields.rotation, fields.opacity, fields.texture)
+    )
+    cuda_profile = profile is not None and center.is_cuda
+    if cuda_profile:
+        stream = torch.cuda.current_stream(center.device)
+        matching_start = torch.cuda.Event(enable_timing=True)
+        matching_end = torch.cuda.Event(enable_timing=True)
+        matching_start.record(stream)
+    elif profile is not None:
+        start = perf_counter()
+    matches = _coordinate_matches(center, packed, settings["color_top_k"])
+    totals["coordinates"], to_g_err = _packed_coordinate_loss(center, packed, matches)
+    _, nearest_points, candidates = matches
+    if cuda_profile:
+        matching_end.record(stream)
+        profile.setdefault("matching_events", []).append((matching_start, matching_end))
+    elif profile is not None:
+        profile["matching"] = profile.get("matching", 0.0) + perf_counter() - start
+
+    if has_foreground:
+        to_g_detached = to_g_err.detach()
+        metrics["foreground_fraction"] = packed.foreground_fraction.detach()
+        metrics["dynamic_fraction"] = packed.dynamic_fraction.detach()
+        metrics["foreground_coordinates"] = (to_g_detached * packed.fg_metric_weight).sum()
+        metrics["table_coordinates"] = (to_g_detached * packed.table_metric_weight).sum()
+
+    delta = center[:, :, None] - center[:, None, :]
+    distance = (delta.square().sum(-1) / packed.anchor_edge[:, None, None].square() + 1e-12).sqrt()
+    diagonal = torch.eye(distance.shape[-1], device=distance.device, dtype=torch.bool)
+    nearest = distance.masked_fill(diagonal, torch.inf).amin(-1)
+    uni_per_anchor = ((0.125 - nearest).relu().square() + (nearest - 0.375).relu().square()).mean(-1)
+    anchor_w = packed.point_weights[nearest_points.view(len(center), -1)].amax(-1).to(uni_per_anchor.dtype)
+    if packed.active_batch_size == 1:
+        totals["uniformity"] = (uni_per_anchor * anchor_w).sum() / (anchor_w.sum().clamp_min(1e-12) * packed.batch_size)
+    else:
+        uni_num = uni_per_anchor.new_zeros(packed.active_batch_size).index_add(
+            0, packed.anchor_batch, uni_per_anchor * anchor_w
+        )
+        uni_den = anchor_w.new_zeros(packed.active_batch_size).index_add(0, packed.anchor_batch, anchor_w)
+        totals["uniformity"] = (uni_num / uni_den.clamp_min(1e-12)).sum() / packed.batch_size
+
+    axes = rotation_matrix(rotation)
+    fields_flat = tuple(value.flatten(0, 1) for value in (center, scale, axes, opacity, texture))
+    colors, coverage = None, None
+    fg_colors, table_colors = None, None
+    for start in range(0, len(packed.xyz), settings["color_chunk"]):
+        end = start + settings["color_chunk"]
+        if has_foreground:
+            arguments = (*fields_flat, packed.xyz[start:end], packed.rgb[start:end],
+                         candidates[start:end], settings["minimum_mass"],
+                         packed.norm_point_weight[start:end], packed.fg_metric_weight[start:end],
+                         packed.table_metric_weight[start:end])
+            if torch.is_grad_enabled():
+                color, continuity, fg_c, tbl_c = checkpoint(
+                    _point_color_chunk, *arguments, use_reentrant=False, preserve_rng_state=False
+                )
             else:
-                arguments = (*fields_flat, target.xyz[start:end], target.rgb[start:end],
-                             candidates[start:end], settings["minimum_mass"],
-                             target.point_weights[start:end])
-                if torch.is_grad_enabled():
-                    color, continuity = checkpoint(
-                        point_color, *arguments, use_reentrant=False, preserve_rng_state=False
-                    )
-                else:
-                    color, continuity = point_color(*arguments)
-            colors = colors + color
-            coverage = coverage + continuity
-        weight_sum = target.point_weights.sum().clamp_min(1e-12)
-        totals["color"] += colors / weight_sum
-        totals["continuity"] += coverage / weight_sum
-        if target.foreground_mask is not None:
-            metrics["foreground_color"] = metrics.get("foreground_color", 0) + (
-                fg_colors / target.foreground_mask.sum().clamp_min(1)
-            )
-            metrics["table_color"] = metrics.get("table_color", 0) + (
-                table_colors / (~target.foreground_mask).sum().clamp_min(1)
-            )
-    return ({name: value / len(targets) for name, value in totals.items()},
-            {name: value / len(targets) for name, value in metrics.items()})
+                color, continuity, fg_c, tbl_c = _point_color_chunk(*arguments)
+            fg_colors = fg_c if fg_colors is None else fg_colors + fg_c
+            table_colors = tbl_c if table_colors is None else table_colors + tbl_c
+        else:
+            arguments = (*fields_flat, packed.xyz[start:end], packed.rgb[start:end],
+                         candidates[start:end], settings["minimum_mass"],
+                         packed.norm_point_weight[start:end])
+            if torch.is_grad_enabled():
+                color, continuity = checkpoint(
+                    point_color, *arguments, use_reentrant=False, preserve_rng_state=False
+                )
+            else:
+                color, continuity = point_color(*arguments)
+        colors = color if colors is None else colors + color
+        coverage = continuity if coverage is None else coverage + continuity
+
+    totals["color"] = colors
+    totals["continuity"] = coverage
+    if has_foreground:
+        metrics["foreground_color"] = fg_colors.detach()
+        metrics["table_color"] = table_colors.detach()
+    return totals, metrics
 
 
 def consistency_loss(first, second, targets):
