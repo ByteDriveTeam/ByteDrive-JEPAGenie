@@ -134,6 +134,7 @@ def reconstruction_terms(decoded, targets, settings, profile=None, *, training=F
     batch_size = len(targets)
     near = float(settings["depth_near_m"])
     far = float(settings["depth_far_m"])
+    depth_beta = float(settings["depth_smooth_l1_beta"])
     ssim_w = float(settings["ssim_weight"])
     sh_degree = int(settings["sh_degree"])
 
@@ -186,6 +187,7 @@ def reconstruction_terms(decoded, targets, settings, profile=None, *, training=F
             depth_loss = F.smooth_l1_loss(
                 rendered.depth[depth_mask].clamp(near, far).log(),
                 cam_depth[depth_mask].clamp(near, far).log(),
+                beta=depth_beta,
             )
         else:
             depth_loss = rendered.depth.sum() * 0.0

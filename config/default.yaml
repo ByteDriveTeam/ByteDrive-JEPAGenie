@@ -454,12 +454,13 @@ world3d_encoder_decoder:
   random_background: true  # 训练期在背景区合成随机纯色，抑制黑背景漂浮物
   depth_near_m: 0.01  # 光栅化与对数深度下界（米）
   depth_far_m: 3.0  # 光栅化与对数深度上界（米）
+  depth_smooth_l1_beta: 0.01  # 对数深度 Smooth L1 转入线性区的阈值，约 1% 相对深度误差
   occupancy_focal_gamma: 2.0  # 四级占用 Focal 调制指数；0.0 退化为类别平衡 BCE
   occupancy_dice_weight: 0.5  # 非空占用层叠加的 Soft Dice 权重；0.0 关闭
-  loss_weights: {rgb: 1.0, depth: 0.5, seg: 0.5, occupancy: 0.2, opacity: 0.01, consistency: 0.1}
+  loss_weights: {rgb: 1.0, depth: 0.10, seg: 0.05, occupancy: 0.15, opacity: 0.01, consistency: 0.1}
   loss_curriculum:
     ramp_fraction: 0.2  # 前 20% 计划优化步由起始倍率余弦过渡至 1.0；0.0 关闭课程
-    start_scales: {occupancy: 2.0, rgb: 0.5, depth: 0.5, seg: 0.5}
+    start_scales: {occupancy: 0.75, rgb: 0.5, depth: 0.125, seg: 0.5}  # 抑制初期大深度残差主导共享梯度
   grad_norm_log_every: 50  # 0 关闭；正整数按优化步周期（含第 1 步）记录各损失项加权梯度 L2 范数
 
 # 3DWS 预测器。离线编码和训练分别指定 Encoder 权重与缓存 manifest。

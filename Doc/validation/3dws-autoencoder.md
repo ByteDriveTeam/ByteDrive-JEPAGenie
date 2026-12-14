@@ -285,3 +285,19 @@ Windows、Python 3.12、PyTorch 2.15 CPU 读取基准。使用 128 个独立 HDF
 - 验证期 `_evaluate` 在 `0.0` 与 `0.15` 下输出严格相等的确定性指标、`compat_defaults`（`latent_noise_max: 0.0`、`latent_noise_prob: 1.0` 且双方均为 `0` 时放行 `latent_noise_prob`）对缺失相关键早期 v14 检查点的续训兼容保护与修改拒绝、双进程 CPU/Gloo DDP EMA 精确续训、以及 `latent_noise_max` / `latent_noise_prob` 在 `[0, 1]` 外的配置校验拒绝。
 
 文件索引（`tools/check_index.py`，203 个文件）与 `git diff --check` 通过。本机无 CUDA GPU，目标 GPU 环境下真实长程训练、CUDA BF16 / `compile_decode` 吞吐及下游 `WorldModel` 100–300 步自回归 rollout 解码稳定性对比待在目标 GPU 训练机实测。
+
+### 训练目标 v9 对数深度与梯度平衡
+
+使用项目环境 Python 3.12.9、PyTorch 2.15.0 的 CPU FP32 路径执行 `pytest -q tests/world3d tests/test_config_loading.py`，191 项通过，1 项 CUDA `gsplat` 对齐测试跳过，耗时 193.13 秒。覆盖 1.2 m 处 10 mm 和 50 mm 深度误差的 Smooth L1 数值与反传方向、空深度掩码、非法阈值、首步及最终权重、v9 精确续训、阈值或损失权重变化拒绝续训，以及用训练目标 v8 的模型 v14 检查点做推理。
+
+单回合 CPU 梯度校准使用 `output/3dws-encoder-decoder-cpu-final/episodes/` 中的 Godot 和 OpenGL 叠布归档，取同一回合的第 0、5、6 帧，共 6 个帧与渲染器组合。每次输入全部五路相机，渲染分辨率 `48×28`，体素网格 `16×16×8`，每体素 4 个候选 Gaussian，模型随机初始化。通过 `config/world3d-train-4h.yaml` 加载损失配置，使用与训练日志相同的探针测量首步各加权损失对 latent 的梯度 L2 范数。以下为相对 RGB 的中位比值，权重对照均使用 `β=0.01`，旧权重的值由同图梯度按权重比换算。
+
+| 损失项 | 原权重中位比 | v9 首步权重中位比 | v9 六个样本范围 |
+| --- | ---: | ---: | ---: |
+| Depth | 29.29 | 1.46 | 1.12–1.79 |
+| Seg | 10.15 | 1.02 | 0.71–1.72 |
+| Occupancy | 4.96 | 1.40 | 0.67–3.11 |
+
+10 mm 受控误差对照使用 Godot 归档第 0 帧的 `front_left` 和 `front_right` 相机，分辨率 `64×36`，对 601 个合格前景像素构造深度目标。同一模型前向图上，采用最终权重时，深度的加权 latent 梯度范数从旧目标（`β=1.0`、权重 `0.5`）的 `6.78e-5` 提升到 v9（`β=0.01`、权重 `0.10`）的 `1.36e-3`，约 20 倍。同期 RGB、语义和占用范数分别为 `7.03e-3`、`7.81e-3` 和 `4.54e-3`。
+
+以上梯度结果限于单回合、随机初始化和 CPU 小网格。跨回合表现、课程后期的梯度分布、CUDA 和长程收敛待验证。

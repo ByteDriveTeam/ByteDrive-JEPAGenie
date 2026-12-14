@@ -23,7 +23,7 @@ from config import load_config
 from data import ArrayArchiveWriter
 from data.world3d import (FOREGROUND_SEMANTIC_NAMES, ViewCloudFrames, semantic_class_lookup, split_view_episodes,
                           view_episodes)
-from src.model.world3d.encoder_decoder import (PointCloudAutoencoder, camera_matrices, eval_sh_colors,
+from src.model.world3d.encoder_decoder import (PointCloudAutoencoder, RenderedViews, camera_matrices, eval_sh_colors,
                                                gaussian_channels, matrix_to_quaternion, normalize_latent,
                                                orthonormalize_6d, render_gaussians, rotation_matrix)
 from src.model.world3d.encoder_decoder import losses, sparse
@@ -975,6 +975,35 @@ def test_view_archive_loading_semantic_remapping_and_resizing(tmp_path):
         assert views["viewmat"].shape == (2, 4, 4) and views["K"].shape == (2, 3, 3)
 
 
+@pytest.mark.parametrize("error_m", [0.01, -0.05])
+def test_log_depth_smooth_l1_geometry_gradient(monkeypatch, error_m):
+    cfg = settings()
+    model = PointCloudAutoencoder(cfg)
+    target_m = 1.2
+    predicted_m = target_m + error_m
+    views = _synthetic_views(size=(1, 1), num_cams=1, fill_depth=target_m)
+    target = RenderTargets(torch.empty(0, 3), torch.empty(0, 3, dtype=torch.uint8), model.sizes, UNIT_BOUNDS, views=views)
+    with torch.no_grad():
+        outputs = model.decode(torch.zeros(1, cfg["latent_channels"], 1, 1, 1), UNIT_BOUNDS[None])
+    depth = torch.full((1, 1, 1), predicted_m, requires_grad=True)
+    rendered = RenderedViews(views["rgb"], depth, torch.full((1, 1, 1, 4), 0.25), torch.ones_like(depth))
+    monkeypatch.setattr(losses, "render_gaussians", lambda *args, **kwargs: rendered)
+
+    terms, metrics = reconstruction_terms(outputs, [target], cfg)
+    (gradient,) = torch.autograd.grad(terms["depth"], depth)
+    log_error = math.log(predicted_m / target_m)
+    beta = 0.01
+    if abs(log_error) < beta:
+        expected_loss = 0.5 * log_error**2 / beta
+        expected_slope = log_error / beta
+    else:
+        expected_loss = abs(log_error) - 0.5 * beta
+        expected_slope = math.copysign(1.0, log_error)
+    assert terms["depth"].item() == pytest.approx(expected_loss, rel=3e-5)
+    assert gradient.item() == pytest.approx(expected_slope / predicted_m, rel=3e-5)
+    assert metrics["depth_mae_mm"].item() == pytest.approx(abs(error_m) * 1000, abs=1e-3)
+
+
 def test_empty_cloud_with_views_supervision():
     cfg = settings()
     model = PointCloudAutoencoder(cfg)
@@ -1283,6 +1312,10 @@ def test_epoch_rotation_mid_epoch_resume_and_reload(tmp_path):
         train({**cfg, "latent_noise_max": 0.2}, resume="latest")
     with pytest.raises(ValueError, match="续训配置与检查点不兼容"):
         train({**cfg, "latent_noise_prob": 0.5}, resume="latest")
+    with pytest.raises(ValueError, match="续训配置与检查点不兼容"):
+        train({**cfg, "depth_smooth_l1_beta": 0.02}, resume="latest")
+    with pytest.raises(ValueError, match="续训配置与检查点不兼容"):
+        train({**cfg, "loss_weights": {**cfg["loss_weights"], "depth": 0.5}}, resume="latest")
     widened = train({**cfg, "latent_channels": 32, "output": str(tmp_path / "widened")})
     assert load_model(widened["checkpoint"], "cpu").decoder_input.in_channels == 32
     continued = train({**cfg, "max_steps": 0}, resume="latest")
@@ -1290,7 +1323,7 @@ def test_epoch_rotation_mid_epoch_resume_and_reload(tmp_path):
     left = torch.load(continued["checkpoint"], weights_only=True)
     right = torch.load(uninterrupted["checkpoint"], weights_only=True)
     assert left["version"] == right["version"] == 14
-    assert left["training_objective_version"] == right["training_objective_version"] == 8
+    assert left["training_objective_version"] == right["training_objective_version"] == 9
     assert left["settings"]["latent_channels"] == 16
     assert continued["step"] == uninterrupted["step"] == 12
     assert all(torch.equal(tensor, right["model"][name]) for name, tensor in left["model"].items())
@@ -1315,8 +1348,8 @@ def test_epoch_rotation_mid_epoch_resume_and_reload(tmp_path):
     assert (model.decode(torch.zeros(1, 16, 1, 1, 1), torch.tensor([bounds])).gaussians.opacity.shape
             == (1, 8, 8, 8, 2))
     previous_objective = tmp_path / "previous_objective.pt"
-    left["training_objective_version"] = 7
-    del left["settings"]["occupancy_focal_gamma"]
+    left["training_objective_version"] = 8
+    del left["settings"]["depth_smooth_l1_beta"]
     torch.save(left, previous_objective)
     assert load_model(previous_objective, "cpu").decoder_input.in_channels == 16
     with pytest.raises(ValueError, match="训练目标与当前版本不兼容"):
@@ -1546,6 +1579,11 @@ def test_frame_stride_periodic_validation_and_compile_decode(tmp_path, monkeypat
     ("opacity_init", 1.0),
     ("ssim_weight", 1.5),
     ("depth_near_m", 5.0),
+    ("depth_smooth_l1_beta", 0.0),
+    ("depth_smooth_l1_beta", -0.01),
+    ("depth_smooth_l1_beta", True),
+    ("depth_smooth_l1_beta", float("nan")),
+    ("depth_smooth_l1_beta", float("inf")),
     ("random_background", 1),
     ("render_size", [0, 240]),
     ("render_cameras", ["overhead", "overhead"]),
@@ -1625,6 +1663,13 @@ def test_occupancy_focal_and_dice():
 
 
 def test_loss_curriculum_and_stationary_validation(tmp_path, monkeypatch):
+    defaults = settings()
+    assert scheduled_loss_weights(defaults, 0, 100) == pytest.approx(
+        {"rgb": 0.5, "depth": 0.0125, "seg": 0.025, "occupancy": 0.1125, "opacity": 0.01, "consistency": 0.1}
+    )
+    assert scheduled_loss_weights(defaults, 20, 100) == pytest.approx(
+        {"rgb": 1.0, "depth": 0.10, "seg": 0.05, "occupancy": 0.15, "opacity": 0.01, "consistency": 0.1}
+    )
     cfg = {
         **settings(),
         "loss_weights": {"rgb": 1.0, "depth": 0.5, "seg": 0.5, "occupancy": 0.2, "opacity": 0.01, "consistency": 0.1},

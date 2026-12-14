@@ -33,7 +33,7 @@ from .cloud_batches import SAMPLING_KEYS, CloudOrder, cloud_loader
 
 VERSION = 14
 INFERENCE_VERSIONS = (VERSION,)
-TRAINING_OBJECTIVE_VERSION = 8
+TRAINING_OBJECTIVE_VERSION = 9
 
 
 def select_device(name):

@@ -18,9 +18,9 @@ Encoder 将每个视图的点云打包，通过样本前缀偏移和带批索引
 
 ## 训练与检查点
 
-训练目标 v7 直接以多视角 3DGS 可微渲染监督几何、外观与语义：RGB 采用 `L1 + (1 - SSIM)` 并在训练期对背景区合成随机纯色抑制黑背景漂浮物；期望深度在有效前景像素上计算对数深度 Smooth L1；语义使用包含 `1 - alpha` 背景概率的 5 类精确概率单纯形交叉熵；四级占用保持为类别平衡 Focal + Soft Dice 辅助损失，并辅以全网格不透明度 L1 稀疏正则、双视图一致性、解码前潜空间去噪扰动（`latent_noise_max: 0.15`、`latent_noise_prob: 0.75`，按样本以 75% 概率注入体素 RMS 尺度高斯噪声并经 `normalize_latent` 重归一化，25% 保持严格干净，增强 Decoder 对下游预测器 rollout 漂移的鲁棒性）、余弦课程 `loss_curriculum` 与周期梯度范数探测 `grad_norm_log_every`。
+训练目标 v9 直接以多视角 3DGS 可微渲染监督几何、外观与语义：RGB 采用 `L1 + (1 - SSIM)` 并在训练期对背景区合成随机纯色抑制黑背景漂浮物；期望深度在有效前景像素上计算对数深度 Smooth L1；语义使用包含 `1 - alpha` 背景概率的 5 类精确概率单纯形交叉熵；四级占用保持为类别平衡 Focal + Soft Dice 辅助损失，并辅以全网格不透明度 L1 稀疏正则、双视图一致性、解码前潜空间去噪扰动（`latent_noise_max: 0.15`、`latent_noise_prob: 0.75`，按样本以 75% 概率注入体素 RMS 尺度高斯噪声并经 `normalize_latent` 重归一化，25% 保持严格干净，增强 Decoder 对下游预测器 rollout 漂移的鲁棒性）、余弦课程 `loss_curriculum` 与周期梯度范数探测 `grad_norm_log_every`。默认 `depth_smooth_l1_beta: 0.01`，约 1% 相对深度误差时进入线性区。RGB、深度、语义、占用的权重在前 20% 计划优化步内逐步达到目标值 `1.0`、`0.10`、`0.05`、`0.15`。
 
-使用 `train-3dws-encoder-decoder` 从兼具点云与多视角图像的原始归档训练（默认 `render_size: [424, 240]`）。v14 检查点保存用于验证的 EMA 权重，以及供精确续训使用的在线权重。每轮保存检查点并保留最近五份，轮内使用滚动 `last.pt`，`best.pt` 对应以最终目标权重计量的最低验证损失。同一训练用 `--resume latest` 续训。v14 检查点用于推理及生成 v4 latent 缓存（`encoding_revision: 4`），精确续训要求模型 v14 与训练目标 v7。
+使用 `train-3dws-encoder-decoder` 从兼具点云与多视角图像的原始归档训练（默认 `render_size: [424, 240]`）。v14 检查点保存用于验证的 EMA 权重，以及供精确续训使用的在线权重。每轮保存检查点并保留最近五份，轮内使用滚动 `last.pt`，`best.pt` 对应以最终目标权重计量的最低验证损失。同一训练用 `--resume latest` 续训。推理和 v4 latent 缓存生成（`encoding_revision: 4`）使用 v14 检查点，包括训练目标 v8 生成的检查点。精确续训要求训练目标 v9，且深度阈值、损失权重等训练配置需与检查点一致。
 
 CUDA 默认使用 BF16 autocast，几何、6D 旋转正交化与损失使用 FP32。CPU 使用 FP32。学习率在计划优化器更新步数的前 5% 预热，随后余弦衰减。可用 YAML 中每 rank 的 `accumulation_steps` 增大有效批量。训练默认打乱每回合的 64 帧块，再混洗每组 8 块内的帧。每 rank 有 4 个持久 worker，各预取 2 批。设 `num_workers: 0` 可同步加载，新训练可设 `shuffle_mode: global` 做全局置换。[训练依赖](../usage/setup.zh-CN.md#训练依赖) · [默认配置](../../config/default.yaml)
 

@@ -53,6 +53,8 @@ def validate_encoder_decoder(settings):
         raise ValueError(f"{prefix}.ssim_weight: 必须在 [0, 1] 内")
     if not 0 < settings["depth_near_m"] < settings["depth_far_m"]:
         raise ValueError(f"{prefix}: 要求 0 < depth_near_m < depth_far_m")
+    if _finite_number(settings["depth_smooth_l1_beta"], f"{prefix}.depth_smooth_l1_beta") <= 0:
+        raise ValueError(f"{prefix}.depth_smooth_l1_beta: 必须为有限正数")
     if type(settings["random_background"]) is not bool:
         raise ValueError(f"{prefix}.random_background: 必须为布尔值")
     render_size = settings["render_size"]
