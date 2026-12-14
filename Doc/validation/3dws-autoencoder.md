@@ -278,10 +278,10 @@ Windows、Python 3.12、PyTorch 2.15 CPU 读取基准。使用 128 个独立 HDF
 
 ### v14 Decoder Latent Denoising（解码前潜空间去噪）
 
-在项目环境 Python 3.12.9、PyTorch CPU 路径运行 3DWS 与配置回归测试集（`tests/world3d/test_encoder_decoder.py`、`tests/world3d/test_training_ddp.py`、`tests/world3d/test_training_io.py`、`tests/world3d/test_world_model.py`、`tests/test_config_loading.py`），通过 **169 项**、跳过 **1 项**（`test_gsplat_matches_torch_reference`，因本地无 CUDA / `gsplat` 跳过），耗时 `149.42s`，覆盖：
+在项目环境 Python 3.12.9、PyTorch CPU 路径运行 3DWS 与配置回归测试集（`tests/world3d/test_encoder_decoder.py`、`tests/world3d/test_training_ddp.py`、`tests/world3d/test_training_io.py`、`tests/world3d/test_world_model.py`、`tests/test_config_loading.py`），通过 **182 项**、跳过 **1 项**（`test_gsplat_matches_torch_reference`，因本地无 CUDA / `gsplat` 跳过），耗时 `143.40s`，覆盖：
 
-- `perturb_latent` 在 `latent_noise_max: 0.0` 下原样返回且不消耗 RNG，在 `latent_noise_max: 0.15` 下按样本独立采样 $\sigma \sim \text{Uniform}(0, 0.15)$ 并在 FP32 中按分离体素 RMS 注入高斯噪声后经 `normalize_latent` 重归一化回单位 RMS；验证全零体素保持精确为零且反传梯度有限无 NaN（缩放因子 `1e-5 ** -0.5`）、非零体素梯度有限非零；
-- `latent_noise_max` 为 `0.0` 与 `0.15` 两种配置下的分视图反传与联合反传梯度/更新逐张量等价、解码图及时释放、干净 `views` 的 `consistency_loss` 计算及无副作用 `grad_norms` 梯度范数探测；
-- 验证期 `_evaluate` 在 `0.0` 与 `0.15` 下输出严格相等的确定性指标、`compat_defaults["latent_noise_max"] = 0.0` 对缺失该键早期 v14 检查点的续训兼容保护与修改拒绝、双进程 CPU/Gloo DDP EMA 精确续训、以及 `latent_noise_max` 在 `[0, 1]` 外的配置校验拒绝。
+- `perturb_latent` 在 `latent_noise_max: 0.0` 或 `latent_noise_prob: 0.0` 下原样返回且不消耗 RNG；在 `latent_noise_max: 0.15`、`latent_noise_prob: 0.75` 下按样本独立以 75% 概率采样 $\sigma \sim \text{Uniform}(0, 0.15)$ 并在 FP32 中按分离体素 RMS 注入高斯噪声后经 `normalize_latent` 重归一化回单位 RMS，其余 25% 保持严格干净恒等映射与单位梯度；验证全零体素保持精确为零且反传梯度有限无 NaN（缩放因子 `1e-5 ** -0.5`）、非零体素梯度有限非零；
+- `latent_noise_max` 为 `0.0` 与 `0.15`（默认 `latent_noise_prob: 0.75`）两种配置下的分视图反传与联合反传梯度/更新逐张量等价、解码图及时释放、干净 `views` 的 `consistency_loss` 计算及无副作用 `grad_norms` 梯度范数探测；
+- 验证期 `_evaluate` 在 `0.0` 与 `0.15` 下输出严格相等的确定性指标、`compat_defaults`（`latent_noise_max: 0.0`、`latent_noise_prob: 1.0` 且双方均为 `0` 时放行 `latent_noise_prob`）对缺失相关键早期 v14 检查点的续训兼容保护与修改拒绝、双进程 CPU/Gloo DDP EMA 精确续训、以及 `latent_noise_max` / `latent_noise_prob` 在 `[0, 1]` 外的配置校验拒绝。
 
-文件索引（`tools/check_index.py`，202 个文件）与 `git diff --check` 通过。本机无 CUDA GPU，目标 GPU 环境下真实长程训练、CUDA BF16 / `compile_decode` 吞吐及下游 `WorldModel` 100–300 步自回归 rollout 解码稳定性对比待在目标 GPU 训练机实测。
+文件索引（`tools/check_index.py`，203 个文件）与 `git diff --check` 通过。本机无 CUDA GPU，目标 GPU 环境下真实长程训练、CUDA BF16 / `compile_decode` 吞吐及下游 `WorldModel` 100–300 步自回归 rollout 解码稳定性对比待在目标 GPU 训练机实测。

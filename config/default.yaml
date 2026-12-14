@@ -446,6 +446,7 @@ world3d_encoder_decoder:
   mask_fraction: 0.15
   noise_std: 0.01  # [-1,1] 工作区坐标中的标准差
   latent_noise_max: 0.15  # 解码前注入 latent 的高斯噪声标准差上限（相对体素通道 RMS，重归一化回单位 RMS）；0 关闭
+  latent_noise_prob: 0.75  # 训练期对单个样本注入解码前潜空间噪声的概率（其余样本保持严格干净）；0 关闭
   render_size: [424, 240]  # [宽, 高]；null 表示保持归档原分辨率
   render_cameras: []  # 空列表使用帧内全部具 RGB+Depth+Seg 的相机，也可指定子集
   cameras_per_step: 0  # 0 渲染全部可用相机；正整数按步确定性抽样相机数

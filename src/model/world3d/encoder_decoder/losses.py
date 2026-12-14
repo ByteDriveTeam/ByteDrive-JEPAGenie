@@ -241,13 +241,20 @@ def augmented_view(points, rgb, settings):
 
 
 def perturb_latent(latent, settings):
-    """解码前向逐体素 RMS 归一化的 latent 注入轻度高斯噪声并重归一化。"""
+    """解码前按概率向逐体素 RMS 归一化的 latent 注入轻度高斯噪声并重归一化。"""
     maximum = settings["latent_noise_max"]
-    if not maximum:
+    probability = settings["latent_noise_prob"]
+    if not maximum or not probability:
         return latent
-    sigma = torch.rand((latent.shape[0], 1, 1, 1, 1), device=latent.device, dtype=torch.float32) * maximum
+    shape = (latent.shape[0], 1, 1, 1, 1)
+    sigma = torch.rand(shape, device=latent.device, dtype=torch.float32) * maximum
+    active = None
+    if probability < 1.0:
+        active = torch.rand(shape, device=latent.device, dtype=torch.float32) < probability
+        sigma = torch.where(active, sigma, sigma.new_zeros(()))
     values = latent.float()
     # detach 体素 RMS 尺度，避免全零体素在 vector_norm 反向求导产生 NaN。
     voxel_rms = torch.linalg.vector_norm(values.detach(), dim=1, keepdim=True) / math.sqrt(values.shape[1])
     noisy = values + torch.randn_like(values) * (sigma * voxel_rms)
-    return normalize_latent(noisy.movedim(1, -1)).movedim(-1, 1)
+    renormalized = normalize_latent(noisy.movedim(1, -1)).movedim(-1, 1)
+    return torch.where(active, renormalized, values) if active is not None else renormalized

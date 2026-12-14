@@ -310,9 +310,15 @@ def _train(settings, resume, run, lock):
         adjustable = {"output", "device", "max_steps", "checkpoint_every", "validate_every", "compile",
                       "num_workers", "prefetch_batches", "open_files_per_worker", "grad_norm_log_every",
                       *SAMPLING_KEYS}
-        compat_defaults = {"frame_stride": 1, "latent_noise_max": 0.0}
-        if any(settings[key] != saved["settings"].get(key, compat_defaults.get(key))
-               for key in settings if key not in adjustable):
+        compat_defaults = {"frame_stride": 1, "latent_noise_max": 0.0, "latent_noise_prob": 1.0}
+        saved_noise_max = saved["settings"].get("latent_noise_max", 0.0)
+
+        def _compatible(key):
+            if key == "latent_noise_prob" and settings["latent_noise_max"] == 0 and saved_noise_max == 0:
+                return True
+            return settings[key] == saved["settings"].get(key, compat_defaults.get(key))
+
+        if any(not _compatible(key) for key in settings if key not in adjustable):
             raise ValueError("续训配置与检查点不兼容，需保持原训练日程")
         if saved["manifest"] != manifest or device.type != saved["device"] or run.size != saved["world_size"]:
             raise ValueError("续训要求相同的数据回合清单、采样帧、设备类型和 world size")

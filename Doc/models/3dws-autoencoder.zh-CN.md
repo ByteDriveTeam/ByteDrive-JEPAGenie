@@ -18,7 +18,7 @@ Encoder 将每个视图的点云打包，通过样本前缀偏移和带批索引
 
 ## 训练与检查点
 
-训练目标 v7 直接以多视角 3DGS 可微渲染监督几何、外观与语义：RGB 采用 `L1 + (1 - SSIM)` 并在训练期对背景区合成随机纯色抑制黑背景漂浮物；期望深度在有效前景像素上计算对数深度 Smooth L1；语义使用包含 `1 - alpha` 背景概率的 5 类精确概率单纯形交叉熵；四级占用保持为类别平衡 Focal + Soft Dice 辅助损失，并辅以全网格不透明度 L1 稀疏正则、双视图一致性、解码前潜空间去噪扰动（`latent_noise_max: 0.15`，按体素 RMS 注入高斯噪声并经 `normalize_latent` 重归一化，增强 Decoder 对下游预测器 rollout 漂移的鲁棒性）、余弦课程 `loss_curriculum` 与周期梯度范数探测 `grad_norm_log_every`。
+训练目标 v7 直接以多视角 3DGS 可微渲染监督几何、外观与语义：RGB 采用 `L1 + (1 - SSIM)` 并在训练期对背景区合成随机纯色抑制黑背景漂浮物；期望深度在有效前景像素上计算对数深度 Smooth L1；语义使用包含 `1 - alpha` 背景概率的 5 类精确概率单纯形交叉熵；四级占用保持为类别平衡 Focal + Soft Dice 辅助损失，并辅以全网格不透明度 L1 稀疏正则、双视图一致性、解码前潜空间去噪扰动（`latent_noise_max: 0.15`、`latent_noise_prob: 0.75`，按样本以 75% 概率注入体素 RMS 尺度高斯噪声并经 `normalize_latent` 重归一化，25% 保持严格干净，增强 Decoder 对下游预测器 rollout 漂移的鲁棒性）、余弦课程 `loss_curriculum` 与周期梯度范数探测 `grad_norm_log_every`。
 
 使用 `train-3dws-encoder-decoder` 从兼具点云与多视角图像的原始归档训练（默认 `render_size: [424, 240]`）。v14 检查点保存用于验证的 EMA 权重，以及供精确续训使用的在线权重。每轮保存检查点并保留最近五份，轮内使用滚动 `last.pt`，`best.pt` 对应以最终目标权重计量的最低验证损失。同一训练用 `--resume latest` 续训。v14 检查点用于推理及生成 v4 latent 缓存（`encoding_revision: 4`），精确续训要求模型 v14 与训练目标 v7。
 

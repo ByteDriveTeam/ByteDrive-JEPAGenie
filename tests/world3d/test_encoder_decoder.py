@@ -1059,12 +1059,15 @@ def test_perturb_latent_renormalizes_preserves_zeros_and_flows_gradients():
     latent = base.clone().requires_grad_()
 
     rng_before = torch.get_rng_state()
-    unchanged = perturb_latent(latent, {"latent_noise_max": 0.0})
+    unchanged = perturb_latent(latent, {"latent_noise_max": 0.0, "latent_noise_prob": 0.75})
     assert unchanged is latent
+    assert torch.equal(torch.get_rng_state(), rng_before)
+    unchanged_prob = perturb_latent(latent, {"latent_noise_max": 0.15, "latent_noise_prob": 0.0})
+    assert unchanged_prob is latent
     assert torch.equal(torch.get_rng_state(), rng_before)
 
     torch.manual_seed(42)
-    low = perturb_latent(latent, {"latent_noise_max": 0.15})
+    low = perturb_latent(latent, {"latent_noise_max": 0.15, "latent_noise_prob": 1.0})
     assert low.dtype == torch.float32
     assert not torch.allclose(low[0, :, 1, 1, 1], latent[0, :, 1, 1, 1])
     torch.testing.assert_close(low[0, :, 0, 0, 0], torch.zeros(16))
@@ -1073,7 +1076,7 @@ def test_perturb_latent_renormalizes_preserves_zeros_and_flows_gradients():
     torch.testing.assert_close(non_zero_rms, torch.ones_like(non_zero_rms), atol=1e-4, rtol=1e-4)
 
     torch.manual_seed(42)
-    high = perturb_latent(latent, {"latent_noise_max": 0.45})
+    high = perturb_latent(latent, {"latent_noise_max": 0.45, "latent_noise_prob": 1.0})
     assert (high - latent).abs().mean() > (low - latent).abs().mean()
 
     weight = torch.randn_like(low)
@@ -1081,6 +1084,26 @@ def test_perturb_latent_renormalizes_preserves_zeros_and_flows_gradients():
     assert grad.isfinite().all()
     torch.testing.assert_close(grad[0, :, 0, 0, 0], weight[0, :, 0, 0, 0] * (1e-5 ** -0.5), atol=1e-3, rtol=1e-4)
     assert grad[0, :, 1, 1, 1].norm() > 0
+
+    # 按样本概率加噪：同一批次内同时包含严格干净样本（恒等映射及单位梯度）与单位 RMS 扰动样本。
+    torch.manual_seed(7)
+    batch_base = normalize_latent(torch.randn(32, 16, 2, 2, 2).movedim(1, -1)).movedim(-1, 1)
+    batch_latent = batch_base.clone().requires_grad_()
+    mixed = perturb_latent(batch_latent, {"latent_noise_max": 0.15, "latent_noise_prob": 0.75})
+    per_sample_diff = (mixed - batch_latent).abs().amax(dim=(1, 2, 3, 4))
+    clean_mask = per_sample_diff == 0.0
+    noisy_mask = ~clean_mask
+    assert clean_mask.any() and noisy_mask.any()
+    noisy_fraction = noisy_mask.float().mean().item()
+    assert 0.4 < noisy_fraction < 1.0
+    assert torch.equal(mixed[clean_mask], batch_latent[clean_mask])
+    noisy_rms = mixed[noisy_mask].square().mean(dim=1)
+    torch.testing.assert_close(noisy_rms, torch.ones_like(noisy_rms), atol=1e-4, rtol=1e-4)
+    batch_weight = torch.randn_like(mixed)
+    (batch_grad,) = torch.autograd.grad((mixed * batch_weight).sum(), (batch_latent,))
+    assert batch_grad.isfinite().all()
+    torch.testing.assert_close(batch_grad[clean_mask], batch_weight[clean_mask])
+    assert not torch.allclose(batch_grad[noisy_mask], batch_weight[noisy_mask])
 
 
 @pytest.mark.parametrize("latent_noise_max", [0.0, 0.15])
@@ -1256,6 +1279,8 @@ def test_epoch_rotation_mid_epoch_resume_and_reload(tmp_path):
         train({**cfg, "latent_channels": 32}, resume="latest")
     with pytest.raises(ValueError, match="续训配置与检查点不兼容"):
         train({**cfg, "latent_noise_max": 0.2}, resume="latest")
+    with pytest.raises(ValueError, match="续训配置与检查点不兼容"):
+        train({**cfg, "latent_noise_prob": 0.5}, resume="latest")
     widened = train({**cfg, "latent_channels": 32, "output": str(tmp_path / "widened")})
     assert load_model(widened["checkpoint"], "cpu").decoder_input.in_channels == 32
     continued = train({**cfg, "max_steps": 0}, resume="latest")
@@ -1305,6 +1330,7 @@ def test_epoch_rotation_mid_epoch_resume_and_reload(tmp_path):
     legacy_noise = tmp_path / "legacy-no-latent-noise.pt"
     legacy_state = deepcopy(state)
     del legacy_state["settings"]["latent_noise_max"]
+    del legacy_state["settings"]["latent_noise_prob"]
     torch.save(legacy_state, legacy_noise)
     with pytest.raises(ValueError, match="续训配置与检查点不兼容"):
         train({**old_settings, "latent_noise_max": 0.15}, resume=legacy_noise)
@@ -1529,6 +1555,11 @@ def test_frame_stride_periodic_validation_and_compile_decode(tmp_path, monkeypat
     ("latent_noise_max", True),
     ("latent_noise_max", float("nan")),
     ("latent_noise_max", float("inf")),
+    ("latent_noise_prob", -0.1),
+    ("latent_noise_prob", 1.1),
+    ("latent_noise_prob", True),
+    ("latent_noise_prob", float("nan")),
+    ("latent_noise_prob", float("inf")),
     ("loss_weights", {"extra": 1.0}),
     ("loss_weights", {"rgb": -0.1, "depth": 0.5, "seg": 0.5, "occupancy": 0.2, "opacity": 0.01, "consistency": 0.1}),
     ("loss_curriculum", {"ramp_fraction": 1.5, "start_scales": {}}),
