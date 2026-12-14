@@ -33,7 +33,7 @@ def validate_encoder_decoder(settings):
         raise ValueError(f"{prefix}.sh_degree: 必须在 0..3 之间")
     if settings["shuffle_mode"] not in ("episode_blocks", "global"):
         raise ValueError(f"{prefix}.shuffle_mode: 需要 episode_blocks 或 global")
-    for key in ("validation_fraction", "mask_fraction", "noise_std", "opacity_margin", "opacity_init",
+    for key in ("validation_fraction", "mask_fraction", "noise_std", "latent_noise_max", "opacity_margin", "opacity_init",
                 "ssim_weight", "depth_near_m", "depth_far_m", "occupancy_focal_gamma",
                 "occupancy_dice_weight", "learning_rate", "weight_decay", "clip_grad"):
         value = _finite_number(settings[key], f"{prefix}.{key}")
@@ -41,6 +41,8 @@ def validate_encoder_decoder(settings):
             raise ValueError(f"{prefix}.{key}: 必须为有限非负数")
     if not 0 <= settings["validation_fraction"] < 1 or not 0 <= settings["mask_fraction"] < 1:
         raise ValueError(f"{prefix}: 验证比例和遮蔽比例必须小于 1")
+    if settings["latent_noise_max"] > 1:
+        raise ValueError(f"{prefix}.latent_noise_max: 必须在 [0, 1] 内")
     if not 0 < settings["opacity_margin"] < 0.5:
         raise ValueError(f"{prefix}.opacity_margin: 必须在 (0, 0.5) 内")
     if not 0 < settings["opacity_init"] < 1:

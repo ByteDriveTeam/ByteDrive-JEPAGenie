@@ -3,7 +3,7 @@
 模块: src/model/world3d/encoder_decoder/losses.py
 依赖: torch, .model, .renderer, .sparse
 读取配置: world3d_encoder_decoder
-对外接口: RenderTargets, PointTargets, scheduled_loss_weights, ssim_loss, reconstruction_terms, consistency_loss, augmented_view
+对外接口: RenderTargets, PointTargets, scheduled_loss_weights, ssim_loss, reconstruction_terms, consistency_loss, augmented_view, perturb_latent
 """
 
 import math
@@ -11,7 +11,7 @@ import math
 import torch
 from torch.nn import functional as F
 
-from .model import normalize_xyz
+from .model import normalize_latent, normalize_xyz
 from .renderer import render_gaussians
 from .sparse import flat_index, voxel_coordinates
 
@@ -238,3 +238,16 @@ def augmented_view(points, rgb, settings):
     selected = points[ids]
     noise = torch.randn_like(selected) * settings["noise_std"]
     return (selected + noise).clamp(-1, 1), rgb[ids]
+
+
+def perturb_latent(latent, settings):
+    """解码前向逐体素 RMS 归一化的 latent 注入轻度高斯噪声并重归一化。"""
+    maximum = settings["latent_noise_max"]
+    if not maximum:
+        return latent
+    sigma = torch.rand((latent.shape[0], 1, 1, 1, 1), device=latent.device, dtype=torch.float32) * maximum
+    values = latent.float()
+    # detach 体素 RMS 尺度，避免全零体素在 vector_norm 反向求导产生 NaN。
+    voxel_rms = torch.linalg.vector_norm(values.detach(), dim=1, keepdim=True) / math.sqrt(values.shape[1])
+    noisy = values + torch.randn_like(values) * (sigma * voxel_rms)
+    return normalize_latent(noisy.movedim(1, -1)).movedim(-1, 1)

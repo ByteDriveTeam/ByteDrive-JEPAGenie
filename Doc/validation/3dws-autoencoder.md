@@ -275,3 +275,13 @@ Windows、Python 3.12、PyTorch 2.15 CPU 读取基准。使用 128 个独立 HDF
    - CPU 可微光栅化单步前反向（`16×16×8` 网格、`K=4`、2 相机 `64×36`）：单步耗时 `5.84 s`，全部损失（`total=1.1628`，`rgb=0.1255`、`depth=0.7710`、`seg=1.1236`、`occupancy=0.4453`、`opacity=0.0920`）与参数梯度（`point_input=5.5695`、`decoder_input=6.4339`、`splat_head=3.1159`）均有限健康。
 
 已知限制：本地无 CUDA GPU 且未安装 `gsplat`，`_rasterize_gsplat`（`gsplat.rasterization(..., render_mode="RGB+ED", packed=True)`）的 CUDA 内核等价性、默认 `48×48×24`（`K=32`、177 万候选 Gaussian、`424×240` 分辨率）CUDA BF16 显存与单步吞吐及长程重建收敛效果待在目标 GPU 环境实测。
+
+### v14 Decoder Latent Denoising（解码前潜空间去噪）
+
+在项目环境 Python 3.12.9、PyTorch CPU 路径运行 3DWS 与配置回归测试集（`tests/world3d/test_encoder_decoder.py`、`tests/world3d/test_training_ddp.py`、`tests/world3d/test_training_io.py`、`tests/world3d/test_world_model.py`、`tests/test_config_loading.py`），通过 **169 项**、跳过 **1 项**（`test_gsplat_matches_torch_reference`，因本地无 CUDA / `gsplat` 跳过），耗时 `149.42s`，覆盖：
+
+- `perturb_latent` 在 `latent_noise_max: 0.0` 下原样返回且不消耗 RNG，在 `latent_noise_max: 0.15` 下按样本独立采样 $\sigma \sim \text{Uniform}(0, 0.15)$ 并在 FP32 中按分离体素 RMS 注入高斯噪声后经 `normalize_latent` 重归一化回单位 RMS；验证全零体素保持精确为零且反传梯度有限无 NaN（缩放因子 `1e-5 ** -0.5`）、非零体素梯度有限非零；
+- `latent_noise_max` 为 `0.0` 与 `0.15` 两种配置下的分视图反传与联合反传梯度/更新逐张量等价、解码图及时释放、干净 `views` 的 `consistency_loss` 计算及无副作用 `grad_norms` 梯度范数探测；
+- 验证期 `_evaluate` 在 `0.0` 与 `0.15` 下输出严格相等的确定性指标、`compat_defaults["latent_noise_max"] = 0.0` 对缺失该键早期 v14 检查点的续训兼容保护与修改拒绝、双进程 CPU/Gloo DDP EMA 精确续训、以及 `latent_noise_max` 在 `[0, 1]` 外的配置校验拒绝。
+
+文件索引（`tools/check_index.py`，202 个文件）与 `git diff --check` 通过。本机无 CUDA GPU，目标 GPU 环境下真实长程训练、CUDA BF16 / `compile_decode` 吞吐及下游 `WorldModel` 100–300 步自回归 rollout 解码稳定性对比待在目标 GPU 训练机实测。

@@ -24,11 +24,11 @@ from data import ArrayArchiveWriter
 from data.world3d import (FOREGROUND_SEMANTIC_NAMES, ViewCloudFrames, semantic_class_lookup, split_view_episodes,
                           view_episodes)
 from src.model.world3d.encoder_decoder import (PointCloudAutoencoder, camera_matrices, eval_sh_colors,
-                                               gaussian_channels, matrix_to_quaternion, orthonormalize_6d,
-                                               render_gaussians, rotation_matrix)
+                                               gaussian_channels, matrix_to_quaternion, normalize_latent,
+                                               orthonormalize_6d, render_gaussians, rotation_matrix)
 from src.model.world3d.encoder_decoder import losses, sparse
 from src.model.world3d.encoder_decoder.losses import (RenderTargets, augmented_view, consistency_loss,
-                                                      reconstruction_terms, scheduled_loss_weights)
+                                                      perturb_latent, reconstruction_terms, scheduled_loss_weights)
 from src.model.world3d.encoder_decoder.model import FuseBlock, icnr_init_3d, normalize_xyz, pixel_shuffle_3d
 from src.model.world3d.encoder_decoder.sparse import (LOCAL_GEOM_DIM, POINT_PATCH_SIZE, SerializedPointBlock,
                                                      SparseBlock, SparseDownsample, flat_index, local_geometry_features,
@@ -1052,8 +1052,40 @@ def test_serialized_point_block_padding_invariance_rope_and_decay():
     assert bf16_feat.grad.isfinite().all()
 
 
-def test_viewwise_backward_matches_joint_gradients_and_releases_decoder(monkeypatch):
-    cfg = {**settings(), "cameras_per_step": 1, "random_background": False}
+def test_perturb_latent_renormalizes_preserves_zeros_and_flows_gradients():
+    torch.manual_seed(31)
+    base = normalize_latent(torch.randn(2, 16, 2, 2, 2).movedim(1, -1)).movedim(-1, 1)
+    base[0, :, 0, 0, 0] = 0.0
+    latent = base.clone().requires_grad_()
+
+    rng_before = torch.get_rng_state()
+    unchanged = perturb_latent(latent, {"latent_noise_max": 0.0})
+    assert unchanged is latent
+    assert torch.equal(torch.get_rng_state(), rng_before)
+
+    torch.manual_seed(42)
+    low = perturb_latent(latent, {"latent_noise_max": 0.15})
+    assert low.dtype == torch.float32
+    assert not torch.allclose(low[0, :, 1, 1, 1], latent[0, :, 1, 1, 1])
+    torch.testing.assert_close(low[0, :, 0, 0, 0], torch.zeros(16))
+    non_zero_rms = low.square().mean(dim=1)
+    non_zero_rms[0, 0, 0, 0] = 1.0
+    torch.testing.assert_close(non_zero_rms, torch.ones_like(non_zero_rms), atol=1e-4, rtol=1e-4)
+
+    torch.manual_seed(42)
+    high = perturb_latent(latent, {"latent_noise_max": 0.45})
+    assert (high - latent).abs().mean() > (low - latent).abs().mean()
+
+    weight = torch.randn_like(low)
+    (grad,) = torch.autograd.grad((low * weight).sum(), (latent,))
+    assert grad.isfinite().all()
+    torch.testing.assert_close(grad[0, :, 0, 0, 0], weight[0, :, 0, 0, 0] * (1e-5 ** -0.5), atol=1e-3, rtol=1e-4)
+    assert grad[0, :, 1, 1, 1].norm() > 0
+
+
+@pytest.mark.parametrize("latent_noise_max", [0.0, 0.15])
+def test_viewwise_backward_matches_joint_gradients_and_releases_decoder(monkeypatch, latent_noise_max):
+    cfg = {**settings(), "cameras_per_step": 1, "random_background": False, "latent_noise_max": latent_noise_max}
     torch.manual_seed(13)
     model = PointCloudAutoencoder(cfg)
     reference = deepcopy(model)
@@ -1076,7 +1108,8 @@ def test_viewwise_backward_matches_joint_gradients_and_releases_decoder(monkeypa
         return packed
 
     def observe(latent, workspace):
-        assert latent.is_leaf and latent.requires_grad
+        assert latent.requires_grad
+        assert latent.is_leaf == (latent_noise_max == 0.0)
         assert not encoder_backward
         assert all(item() is None for item in saved)
         decoded.append(True)
@@ -1094,7 +1127,7 @@ def test_viewwise_backward_matches_joint_gradients_and_releases_decoder(monkeypa
     cam_sel = [torch.randperm(len(t.views["viewmat"]))[:1] for t in targets]
 
     def reconstruction(latent):
-        terms, _ = reconstruction_terms(reference.decode(latent, bounds), targets, cfg,
+        terms, _ = reconstruction_terms(reference.decode(perturb_latent(latent, cfg), bounds), targets, cfg,
                                         training=True, camera_indices=cam_sel)
         return sum(cfg["loss_weights"][name] * term for name, term in terms.items())
 
@@ -1154,7 +1187,7 @@ def test_bf16_geometry_and_supervision_stay_fp32(empty, monkeypatch):
 
 
 def test_uneven_accumulation_matches_full_batch_gradients():
-    cfg = {**settings(), "mask_fraction": 0.0, "noise_std": 0.0, "random_background": False}
+    cfg = {**settings(), "mask_fraction": 0.0, "noise_std": 0.0, "latent_noise_max": 0.0, "random_background": False}
     model = PointCloudAutoencoder(cfg)
     reference = deepcopy(model)
     points = torch.tensor([[.2, .1, .05]])
@@ -1214,11 +1247,15 @@ def test_epoch_rotation_mid_epoch_resume_and_reload(tmp_path):
     state = torch.load(first["checkpoint"], weights_only=True)
     device = torch.device("cpu")
     with ViewCloudFrames(state["manifest"]["validation"], render_size=cfg["render_size"]) as validation:
-        report = _evaluate(load_model(first["checkpoint"], device), cloud_loader(validation, cfg, device), cfg,
-                           DistributedRun(device))
-        assert report == state["progress"]["partial_validation"] == first["validation"]
+        eval_model = load_model(first["checkpoint"], device)
+        report = _evaluate(eval_model, cloud_loader(validation, cfg, device), cfg, DistributedRun(device))
+        clean_report = _evaluate(eval_model, cloud_loader(validation, cfg, device),
+                                 {**cfg, "latent_noise_max": 0.0}, DistributedRun(device))
+        assert report == clean_report == state["progress"]["partial_validation"] == first["validation"]
     with pytest.raises(ValueError, match="latent_channels: 16"):
         train({**cfg, "latent_channels": 32}, resume="latest")
+    with pytest.raises(ValueError, match="续训配置与检查点不兼容"):
+        train({**cfg, "latent_noise_max": 0.2}, resume="latest")
     widened = train({**cfg, "latent_channels": 32, "output": str(tmp_path / "widened")})
     assert load_model(widened["checkpoint"], "cpu").decoder_input.in_channels == 32
     continued = train({**cfg, "max_steps": 0}, resume="latest")
@@ -1265,6 +1302,15 @@ def test_epoch_rotation_mid_epoch_resume_and_reload(tmp_path):
                 "open_files_per_worker"):
         del state["settings"][key]
     torch.save(state, before["checkpoint"])
+    legacy_noise = tmp_path / "legacy-no-latent-noise.pt"
+    legacy_state = deepcopy(state)
+    del legacy_state["settings"]["latent_noise_max"]
+    torch.save(legacy_state, legacy_noise)
+    with pytest.raises(ValueError, match="续训配置与检查点不兼容"):
+        train({**old_settings, "latent_noise_max": 0.15}, resume=legacy_noise)
+    legacy_zero = train({**old_settings, "latent_noise_max": 0.0, "max_steps": 2, "output": str(tmp_path / "legacy-zero")},
+                        resume=legacy_noise)
+    assert legacy_zero["step"] == 2
     after = train({**old_settings, "shuffle_mode": "episode_blocks", "max_steps": 2}, resume="latest")
     comparison = train({**old_settings, "max_steps": 2, "output": str(tmp_path / "global-sampling")})
     assert after["sampling"] == {"shuffle_mode": "global"}
@@ -1478,6 +1524,11 @@ def test_frame_stride_periodic_validation_and_compile_decode(tmp_path, monkeypat
     ("occupancy_focal_gamma", -0.1),
     ("occupancy_dice_weight", -1.0),
     ("grad_norm_log_every", -1),
+    ("latent_noise_max", -0.01),
+    ("latent_noise_max", 1.5),
+    ("latent_noise_max", True),
+    ("latent_noise_max", float("nan")),
+    ("latent_noise_max", float("inf")),
     ("loss_weights", {"extra": 1.0}),
     ("loss_weights", {"rgb": -0.1, "depth": 0.5, "seg": 0.5, "occupancy": 0.2, "opacity": 0.01, "consistency": 0.1}),
     ("loss_curriculum", {"ramp_fraction": 1.5, "start_scales": {}}),

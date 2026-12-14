@@ -131,7 +131,7 @@
 
 ## 3DWS 点云自编码器
 
-- `config/checks/world3d_encoder_decoder.py` — 校验点云自编码器的网格、3DGS 渲染头（SH/语义/不透明度余量）、相机采样、损失与训练设置。
+- `config/checks/world3d_encoder_decoder.py` — 校验点云自编码器的网格、3DGS 渲染头（SH/语义/不透明度余量）、潜空间去噪、相机采样、损失与训练设置。
 - `data/world3d/__init__.py` — 导出 3DWS 回合划分、点云帧读取与多视角渲染帧读取接口。
 - `data/world3d/point_clouds.py` — 发现并划分完整点云与多视角回合，重映射四类前景语义并重采样对齐 RGB/Depth/Seg 与相机矩阵。
 - `src/model/world3d/__init__.py` — 标识 3DWS 模型包。
@@ -140,12 +140,12 @@
 - `src/model/world3d/encoder_decoder/sparse.py` — 实现双序 3D 莫顿序列化、10 维无特征分解局部几何特征、序列化局部注意力块、可复用稀疏规则表及体素池化和降采样。
 - `src/model/world3d/encoder_decoder/model.py` — 打包编码变长点云并共享同级稀疏规则表，以 6D 旋转、Pre-Norm 融合/解码归一化、无 STE 截断不透明度、SH 颜色与语义概率解码并渲染 3DGS 场。
 - `src/model/world3d/encoder_decoder/renderer.py` — 将 3D Gaussian 场通过 gsplat 或等价纯 PyTorch EWA 参考光栅化器渲染为多视角 RGB、期望深度与语义概率。
-- `src/model/world3d/encoder_decoder/losses.py` — 计算多视角 3DGS 渲染损失（RGB/对数深度/语义单纯形）、四级辅助占用、不透明度 L1 稀疏、权重课程及双视图一致性。
+- `src/model/world3d/encoder_decoder/losses.py` — 计算多视角 3DGS 渲染损失（RGB/对数深度/语义单纯形）、四级辅助占用、不透明度 L1 稀疏、权重课程、双视图一致性及解码前潜空间去噪扰动。
 - `src/training/world3d/__init__.py` — 标识 3DWS 训练组件包。
 - `src/training/world3d/encoder_decoder/__init__.py` — 导出点云自编码器训练、设备选择和检查点加载接口。
 - `src/training/world3d/encoder_decoder/cloud_batches.py` — 管理点云与多视角帧的分块混洗、分布式采样、变长组批与并行预取。
 - `src/training/world3d/encoder_decoder/engine.py` — 管理 v14 分视图反传、确定性相机抽样、权重课程、梯度范数探测、混合精度、梯度累积、验证与游标恢复。
-- `tests/world3d/test_encoder_decoder.py` — 验证序列化局部注意力前端、3DGS 光栅化与梯度、多视角语义重映射及 v14 确定性 CPU 续训。
+- `tests/world3d/test_encoder_decoder.py` — 验证序列化局部注意力前端、3DGS 光栅化与梯度、潜空间去噪、多视角语义重映射及 v14 确定性 CPU 续训。
 
 ## 3DWS 动作条件预测器
 

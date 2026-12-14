@@ -18,7 +18,7 @@ from config import project_path
 from data.world3d import ViewCloudFrames, split_view_episodes
 from src.model.world3d.encoder_decoder import PointCloudAutoencoder
 from src.model.world3d.encoder_decoder.losses import (RenderTargets, augmented_view, consistency_loss,
-                                                      reconstruction_terms, scheduled_loss_weights)
+                                                      perturb_latent, reconstruction_terms, scheduled_loss_weights)
 from src.training.checkpoints import (EMA, output_lock, recover_best, restore_rng, rng_state, save_checkpoint,
                                       seed_torch, update_best)
 from src.training.checks import require_cuda_bf16
@@ -154,7 +154,8 @@ def _step(model, targets, settings, profile=None, *, sample_weight=None, precisi
     latent_grads = []
     for view_index, latent in enumerate(views):
         start = perf_counter()
-        decoder_latent = latent.detach().requires_grad_(True) if training else latent
+        base_latent = latent.detach().requires_grad_(True) if training else latent
+        decoder_latent = perturb_latent(base_latent, settings) if training else base_latent
         with torch.autocast(device.type, dtype=torch.bfloat16, enabled=precision == "bf16"):
             outputs = forward("decode", decoder_latent, bounds)
         _elapsed(device, start, "decode", profile)
@@ -169,15 +170,15 @@ def _step(model, targets, settings, profile=None, *, sample_weight=None, precisi
         start = perf_counter()
         if training:
             if probe_grad_norms and view_index == 0 and grad_norms_out is not None:
-                grad_norms_out.update(_probe_grad_norms(terms, weights, model.decoder_input.weight, decoder_latent))
+                grad_norms_out.update(_probe_grad_norms(terms, weights, model.decoder_input.weight, base_latent))
             (loss * (sample_weight / len(views))).backward()
-            latent_grads.append(decoder_latent.grad)
+            latent_grads.append(base_latent.grad)
         _elapsed(device, start, "backward", profile)
         summary = {**terms, **metrics, "total": loss}
         numbers = torch.stack([value.detach() for value in summary.values()]).tolist()
         for name, value in zip(summary, numbers):
             reports[name] = reports.get(name, 0.0) + value / len(views)
-        del decoder_latent, outputs, terms, metrics, loss, summary
+        del base_latent, decoder_latent, outputs, terms, metrics, loss, summary
     if training:
         start = perf_counter()
         consistency = consistency_loss(*views, targets)
@@ -308,7 +309,7 @@ def _train(settings, resume, run, lock):
         adjustable = {"output", "device", "max_steps", "checkpoint_every", "validate_every", "compile",
                       "num_workers", "prefetch_batches", "open_files_per_worker", "grad_norm_log_every",
                       *SAMPLING_KEYS}
-        compat_defaults = {"frame_stride": 1}
+        compat_defaults = {"frame_stride": 1, "latent_noise_max": 0.0}
         if any(settings[key] != saved["settings"].get(key, compat_defaults.get(key))
                for key in settings if key not in adjustable):
             raise ValueError("续训配置与检查点不兼容，需保持原训练日程")
