@@ -38,8 +38,10 @@
 
 CUDA 默认用 BF16 autocast，参数、优化器和损失为 FP32；`latent_cache_dtype: auto` 同步以 BF16 存储并驻留 latent 缓存，多卡 DDP 时每卡仅驻留本 rank 所属分片。默认第 4 阶段最后 4 个 epoch 切到完整 FP32 运算（4 小时预设为最后 2 个 epoch），关闭 TF32，仅在微批读取边界将当前微批转为 FP32。`compile: auto` 在具备 Triton 的 CUDA 设备上对 `forward_windows`/`forward_step` 启用动态形状 `torch.compile(..., dynamic=True)`，并在 `head_dim` 为 `[16, 256]` 范围内的 2 的幂次时启用 `flex_attention` 块稀疏因果掩码（`BlockMask` 在 CUDA 非外层编译路径下亦经独立动态编译调用）。CUDA 切换时使用继承状态和当前反传跨度探测微批量，DDP 采用各 rank 都能运行的批量。CPU 路径使用 FP32。DDP 按流分片和全局有效预测目标数汇总梯度。
 
-完整 epoch、轮内 `validate_every` 周期验证（若配置为正整数）和阶段末长程验证使用 FP32 评估 EMA，`ema_decay: 0` 时评估在线权重。`last.pt` 滚动保存，`best.pt` 记录历次验证最低的 `validation.loss`，验证集为空时跳过。两者的 `model` 均对应实际参与验证的权重。
+完整 epoch、轮内 `validate_every` 周期验证（若配置为正整数）和阶段末长程验证使用 FP32 评估 EMA，`ema_decay: 0` 时评估在线权重。`last.pt` 滚动保存，两种检查点的 `model` 均对应实际参与验证的权重。第 1、3、4 阶段按最低的 `validation.loss` 保存 `best.pt`，包含轮内周期验证。
+
+第 2 阶段在每个完整 epoch 额外做 16 步开环验证。用 `seed` 从留出集各连续段的有效起点无放回抽取最多 32 个窗口，所有 epoch 及续训使用同一批窗口。每窗从八帧真实历史和空记忆开始，随后连续回填预测。`validation_open_loop` 在指标文件和训练结果中报告按目标等权的半均方误差、逐步计数及复制初始末帧基线，DDP 汇总全局损失和计数。`best.pt` 只按完整 epoch 的 `validation_open_loop.loss` 更新，`validation` 继续报告干净教师强制结果。没有完整窗口时开环指标为 `null`，跳过选优。第 2 阶段精确续训要求检查点的 `best_metric` 为 `validation_open_loop.loss`。
 
 `last.pt` 在优化器步边界原子更新，`metrics.jsonl` 保存完整 epoch 和当前部分 epoch 的指标。`src.training.world3d.world_model.load_model` 提供推理加载，返回模型的 `encoder_sha256` 对应其训练用 Encoder。逐帧对齐、动作布局及缓存身份见 [动作对齐与 latent 缓存契约](../architecture/world3d-latents.md)。
 
-[当前预测器 CPU 验收](../validation/3dws-predictor.md#v15-qk-norm分轴-4d-rope-与动态编译-flexattention)
+[当前预测器 CPU 验收](../validation/3dws-predictor.md#阶段-2-开环选优)

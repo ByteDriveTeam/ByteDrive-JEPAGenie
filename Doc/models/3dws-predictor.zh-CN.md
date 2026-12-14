@@ -20,7 +20,9 @@
 
 将缓存准备命令返回的 manifest 路径传给 `train-3dws-world-model --stage 1`。每次优化器更新为每条活跃流处理一个块，第 1–3 阶段每块 8 步，第 4 阶段默认每块 16 步。默认每条流连续四块，分别覆盖最多 32 或 64 个预测步。默认每 8 个预测步截断反传，并启用激活检查点。自回归阶段结束时报告留出数据第 100、200、300 步的误差和有效样本数。[`world3d_world_model`](../../config/default.yaml)
 
-每个阶段独立预热并余弦衰减，默认峰值依次为 `3e-4`、`3e-4`、`1.5e-4` 和 `7.5e-5`。`last.pt` 滚动保存，`best.pt` 对应完整轮次的最低验证损失。两者的推理权重均为验证时使用的 EMA。用 `--resume latest` 恢复当前阶段的在线权重、优化器、随机状态及活跃流。下一阶段用 `--init-from` 继承上阶段保存的推理权重，并沿用同一 manifest 和架构。推理、阶段迁移与精确续训均要求 v15 检查点。
+每个阶段独立预热并余弦衰减，默认峰值依次为 `3e-4`、`3e-4`、`1.5e-4` 和 `7.5e-5`。`last.pt` 滚动保存。第 2 阶段每轮末在最多 32 个固定留出窗口上做 16 步开环验证，按最低的 `validation_open_loop.loss` 保存 `best.pt`，并在 `validation` 中记录干净教师强制损失。留出集没有完整窗口时，第 2 阶段只生成 `last.pt`。第 1、3、4 阶段按最低的 `validation.loss` 选优，包含启用的轮内周期验证。
+
+检查点的推理权重来自验证时使用的 EMA。用 `--resume latest` 恢复当前阶段的在线权重、优化器、随机状态及活跃流。下一阶段用 `--init-from` 继承上阶段保存的推理权重，并沿用同一 manifest 和架构。推理、阶段迁移与精确续训均要求 v15 检查点，阶段 2 精确续训还要求选优规则一致。
 
 以下示例读取四小时叠布预设产出的回合。使用其他采集结果时，将 `$data` 改为相应的原始回合目录。
 
@@ -30,10 +32,10 @@ $encoder = 'path/to/encoder/best.pt'  # 改为自编码器检查点路径
 $manifest = (.\.venv\Scripts\python.exe -B -m src.cli prepare-3dws-world-model --data $data --encoder-checkpoint $encoder | ConvertFrom-Json).manifest
 .\.venv\Scripts\python.exe -B -m src.cli train-3dws-world-model --stage 1 --manifest $manifest --output output/training/3dws/stage1
 .\.venv\Scripts\python.exe -B -m src.cli train-3dws-world-model --stage 2 --manifest $manifest --init-from output/training/3dws/stage1/last.pt --output output/training/3dws/stage2
-.\.venv\Scripts\python.exe -B -m src.cli train-3dws-world-model --stage 3 --manifest $manifest --init-from output/training/3dws/stage2/last.pt --output output/training/3dws/stage3
+.\.venv\Scripts\python.exe -B -m src.cli train-3dws-world-model --stage 3 --manifest $manifest --init-from output/training/3dws/stage2/best.pt --output output/training/3dws/stage3
 .\.venv\Scripts\python.exe -B -m src.cli train-3dws-world-model --stage 4 --manifest $manifest --init-from output/training/3dws/stage3/last.pt --output output/training/3dws/stage4
 ```
 
 在支持 CUDA/NCCL 的机器上，运行 `python -m torch.distributed.run --standalone --nproc-per-node=2 -m src.cli train-3dws-world-model --stage 1 --manifest $manifest --device cuda` 可用两个 rank 训练 Stage 1。批量和累积步数按 rank 配置。
 
-[训练细节与记忆接口](3dws-predictor-reference.md) · [训练自编码器](3dws-autoencoder.zh-CN.md) · [CPU 验收记录](../validation/3dws-predictor.md#v15-qk-norm分轴-4d-rope-与动态编译-flexattention)
+[训练细节与记忆接口](3dws-predictor-reference.md) · [训练自编码器](3dws-autoencoder.zh-CN.md) · [CPU 验收记录](../validation/3dws-predictor.md#阶段-2-开环选优)

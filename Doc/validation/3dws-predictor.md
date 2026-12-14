@@ -105,3 +105,9 @@ MeanFlow 改用共享调度和进程组管理后通过 78 项 CPU 回归。文�
 - **CPU 回归与数值等价**：`tests/world3d/test_world_model.py`、`tests/world3d/test_training_ddp.py`、`tests/world3d/test_training_io.py` 与 `tests/test_config_loading.py` 共 `99` 项测试全部通过，覆盖 QK-Norm 放缩不变性及非均匀权重下的 RoPE 平移不变性、四轴最低频带满跨度均衡性（均 `>= 0.5 rad`）、`BlockMask` 与显式块因果掩码 SDPA 数值等价（`rtol=1e-5, atol=1e-5`）、`head_dim > 256` 回退、`v1`–`v14` 检查点拒绝及合成四阶段/双进程 Gloo 续训。
 - **默认网格 BF16 冒烟**：以 `-W error::UserWarning` 对默认 12 层 `(6,6,3)` 模型启用 `activation_checkpointing=True` 执行 CPU BF16 autocast 前向与反向，零警告通过且全参数梯度有限。
 - **待实机验证项**：本机无可用 NVIDIA CUDA 设备（`torch 2.15.0+xpu`），真实 CUDA + Triton 环境下 `flex_attention` 内核编译、显存探测与吞吐表现以及真实叠布长程自回归收敛待在目标 CUDA GPU 上实测。
+
+### 阶段 2 开环选优
+
+3DWS 与配置回归共 194 项通过，CUDA gsplat 对齐测试跳过。合成测试覆盖 32 个固定留出窗口的抽取、数据断点和空验证、16 步预测回填与逐步计数。构造干净教师强制和开环损失排序相反的两轮，确认 `best.pt` 来自开环损失更低的一轮，轮内干净指标仅写入监控记录。
+
+双进程 CPU/Gloo 使用仅含一个完整开环窗口的留出集，覆盖一个 rank 无样本时的全局汇总。阶段 2 中断续训与连续运行的权重、优化器、指标和最优步一致。重新加载 `best.pt` 和 `last.pt` 后复算开环分数，并用阶段 2 的 `best.pt` 初始化阶段 3。真实叠布数据的鲁棒性收益和 CUDA 验证开销待实测。

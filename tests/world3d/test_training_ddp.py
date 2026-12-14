@@ -22,10 +22,11 @@ from data.world3d.latent_windows import LatentWindows, load_manifest
 from data.world3d.point_clouds import split_episode_groups
 from src.model.world3d.encoder_decoder import PointCloudAutoencoder
 from src.training import checkpoints
+from src.training.distributed import DistributedRun
 from src.training.schedule import warmup_cosine
 from src.training.world3d.encoder_decoder import train as train_encoder
 from src.training.world3d.world_model import load_model, prepare, train as train_predictor
-from src.training.world3d.world_model.engine import _evaluate
+from src.training.world3d.world_model.engine import _evaluate, _evaluate_schedule, _stage2_validation_schedule
 from test_world_model import _archive
 
 
@@ -41,10 +42,14 @@ def _worker(rank, encoder, predictor, store):
         train_encoder({**encoder, "max_steps": 1})
         train_encoder(encoder, resume="latest")
         train_encoder({**encoder, "output": encoder["output"] + "-baseline"})
-        train_predictor({**predictor, "max_steps": 1}, 3, init_from=predictor["previous"])
-        train_predictor(predictor, 3, resume="latest")
-        train_predictor({**predictor, "output": predictor["output"] + "-baseline"}, 3,
-                        init_from=predictor["previous"])
+        previous = predictor["previous"]
+        for stage in (2, 3):
+            output = f"{predictor['output']}-{stage}"
+            settings = {**predictor, "output": output}
+            train_predictor({**settings, "max_steps": 1}, stage, init_from=previous)
+            completed = train_predictor(settings, stage, resume="latest")
+            train_predictor({**settings, "output": output + "-baseline"}, stage, init_from=previous)
+            previous = completed["best_checkpoint"]
     finally:
         dist.destroy_process_group()
 
@@ -110,8 +115,9 @@ def test_distributed_ema_and_exact_resume(tmp_path):
                 "model": PointCloudAutoencoder(encoder).state_dict()}, model_checkpoint)
     episodes = tmp_path / "episodes"
     episodes.mkdir()
+    validation_seed = np.random.default_rng(config["world3d_world_model"]["seed"]).permutation(3)[0]
     for seed in range(3):
-        _archive(episodes / f"{seed}.h5", archive, seed)
+        _archive(episodes / f"{seed}.h5", archive, seed, frames=24 if seed == validation_seed else 28)
     predictor = {**config["world3d_world_model"], "dim": 16, "heads": 2, "layers": 2, "film_hidden": 8,
                  "no_rope_heads": 1, "data": str(episodes), "device": "cpu", "latent_residency": "mmap",
                  "encoder_checkpoint": str(model_checkpoint), "cache": str(tmp_path / "cache"),
@@ -122,10 +128,7 @@ def test_distributed_ema_and_exact_resume(tmp_path):
     try:
         predictor["manifest"] = prepare(predictor)["manifest"]
         previous = train_predictor({**predictor, "output": str(tmp_path / "previous"), "max_steps": 1}, 1)
-        legacy = _checkpoint(previous["checkpoint"])
-        legacy.update(version=15, stage=2)
-        predictor["previous"] = str(tmp_path / "predictor-v15.pt")
-        torch.save(legacy, predictor["previous"])
+        predictor["previous"] = previous["checkpoint"]
         mp.spawn(_worker, args=(encoder, predictor, (tmp_path / "rendezvous").as_uri()), nprocs=2, join=True)
 
         latest = "epoch_000002.pt"
@@ -142,22 +145,38 @@ def test_distributed_ema_and_exact_resume(tmp_path):
         state = _checkpoint(empty["checkpoint"])
         torch.testing.assert_close(state["model"], state["online_model"], rtol=0, atol=0)
 
-        root = Path(predictor["output"])
-        state = _checkpoint(root / "last.pt")
-        _assert_resumed(state, _checkpoint(Path(predictor["output"] + "-baseline") / "last.pt"))
-        assert state["progress"]["step"] == 6
-        assert all(row["validation"]["per_step_counts"] == [3] * 4 + [2] * 4
-                   for row in state["progress"]["history"])
         path, manifest = load_manifest(predictor["manifest"])
         splits = split_episode_groups(manifest["episodes"], predictor["validation_fraction"], predictor["seed"])
         device = torch.device("cpu")
-        with LatentWindows(path.parent, splits["validation"], 3, (8, 1, 1, 1), settings=predictor) as validation:
-            for name in ("best.pt", "last.pt"):
-                checkpoint = root / name
-                row = _checkpoint(checkpoint)["progress"]["history"][-1]
-                report = _evaluate(load_model(checkpoint, device), validation, 1, device, "fp32", 3, predictor)
-                assert report["per_step_counts"] == row["validation"]["per_step_counts"]
-                assert report["loss"] == pytest.approx(row["validation"]["loss"], rel=1e-7)
+        for stage in (2, 3):
+            output = f"{predictor['output']}-{stage}"
+            root = Path(output)
+            state = _checkpoint(root / "last.pt")
+            baseline = _checkpoint(Path(output + "-baseline") / "last.pt")
+            _assert_resumed(state, baseline)
+            assert state["progress"] == baseline["progress"]
+            assert state["progress"]["step"] == 6
+            history = state["progress"]["history"]
+            assert all(row["validation"]["per_step_counts"] == [2] * 8 for row in history)
+
+            key = "validation_open_loop" if stage == 2 else "validation"
+            best = _checkpoint(root / "best.pt")
+            assert best["progress"]["best_score"] == min(row[key]["loss"] for row in history)
+            with LatentWindows(path.parent, splits["validation"], stage, (8, 1, 1, 1), settings=predictor) as validation:
+                for name in ("best.pt", "last.pt"):
+                    checkpoint = root / name
+                    row = _checkpoint(checkpoint)["progress"]["history"][-1]
+                    model = load_model(checkpoint, device)
+                    if stage == 2:
+                        run = DistributedRun(device)
+                        schedule = _stage2_validation_schedule(validation, predictor, run)
+                        assert schedule.windows == 1 and row[key]["per_step_counts"] == [1] * 16
+                        report = _evaluate_schedule(model, validation, schedule, 1, device, "fp32", predictor,
+                                                    run, teacher_forcing=False)
+                    else:
+                        report = _evaluate(model, validation, 1, device, "fp32", stage, predictor)
+                    assert report["per_step_counts"] == row[key]["per_step_counts"]
+                    assert report["loss"] == pytest.approx(row[key]["loss"], rel=1e-7)
     finally:
         torch.set_num_threads(previous_threads)
 

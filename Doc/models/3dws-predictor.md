@@ -20,7 +20,9 @@ Preparation builds a contiguous cache beside the manifest. Training builds the s
 
 Run `train-3dws-world-model --stage 1` with the manifest path returned by preparation. Each optimizer update processes one block per active stream, with 8 steps in stages 1–3 and 16 by default in stage 4. The default four-block stream covers up to 32 or 64 prediction steps, respectively. Backpropagation truncates every 8 prediction steps by default, with activation checkpointing enabled. Completed autoregressive stages report held-out errors and sample counts at steps 100, 200, and 300. [`world3d_world_model`](../../config/default.yaml)
 
-Each stage restarts LR warmup and cosine decay. The default peak rates are `3e-4`, `3e-4`, `1.5e-4`, and `7.5e-5`. `last.pt` is the rolling checkpoint and `best.pt` tracks the lowest complete-epoch validation loss. Both expose the EMA weights evaluated on the validation set. Use `--resume latest` to restore the online model, optimizer, RNG, and streams for the current stage. Use `--init-from` to start the next stage with the previous stage's saved inference weights and the same manifest and architecture. Inference, stage transfer, and exact resume require v15 checkpoints.
+Each stage restarts LR warmup and cosine decay. The default peak rates are `3e-4`, `3e-4`, `1.5e-4`, and `7.5e-5`. `last.pt` is the rolling checkpoint. Stage 2 runs 16 open-loop steps on up to 32 fixed held-out windows after each completed epoch. It saves `best.pt` by the lowest `validation_open_loop.loss` and logs clean teacher-forced loss under `validation`. If the held-out split contains no full window, stage 2 produces only `last.pt`. Stages 1, 3, and 4 select by the lowest `validation.loss`, including periodic validation when enabled.
+
+Checkpoints expose the EMA weights used for validation. Use `--resume latest` to restore the online model, optimizer, RNG, and streams for the current stage. Use `--init-from` to start the next stage with the previous stage's saved inference weights and the same manifest and architecture. Inference, stage transfer, and exact resume require v15 checkpoints. Exact resume in stage 2 also requires the same selection metric.
 
 The example uses episodes from the four-hour cloth preset. Set `$data` to your original episode directory when using another collection.
 
@@ -30,10 +32,10 @@ $encoder = 'path/to/encoder/best.pt'  # Replace with the autoencoder checkpoint 
 $manifest = (.\.venv\Scripts\python.exe -B -m src.cli prepare-3dws-world-model --data $data --encoder-checkpoint $encoder | ConvertFrom-Json).manifest
 .\.venv\Scripts\python.exe -B -m src.cli train-3dws-world-model --stage 1 --manifest $manifest --output output/training/3dws/stage1
 .\.venv\Scripts\python.exe -B -m src.cli train-3dws-world-model --stage 2 --manifest $manifest --init-from output/training/3dws/stage1/last.pt --output output/training/3dws/stage2
-.\.venv\Scripts\python.exe -B -m src.cli train-3dws-world-model --stage 3 --manifest $manifest --init-from output/training/3dws/stage2/last.pt --output output/training/3dws/stage3
+.\.venv\Scripts\python.exe -B -m src.cli train-3dws-world-model --stage 3 --manifest $manifest --init-from output/training/3dws/stage2/best.pt --output output/training/3dws/stage3
 .\.venv\Scripts\python.exe -B -m src.cli train-3dws-world-model --stage 4 --manifest $manifest --init-from output/training/3dws/stage3/last.pt --output output/training/3dws/stage4
 ```
 
 On a CUDA/NCCL host, run stage 1 with two ranks using `python -m torch.distributed.run --standalone --nproc-per-node=2 -m src.cli train-3dws-world-model --stage 1 --manifest $manifest --device cuda`. Batch size and accumulation are per rank.
 
-[Training details and memory interface (Chinese)](3dws-predictor-reference.md) · [Train the autoencoder](3dws-autoencoder.md) · [CPU validation record (Chinese)](../validation/3dws-predictor.md#v15-qk-norm分轴-4d-rope-与动态编译-flexattention)
+[Training details and memory interface (Chinese)](3dws-predictor-reference.md) · [Train the autoencoder](3dws-autoencoder.md) · [CPU validation record (Chinese)](../validation/3dws-predictor.md#阶段-2-开环选优)

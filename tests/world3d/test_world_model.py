@@ -26,8 +26,10 @@ from src.model.world3d.encoder_decoder import PointCloudAutoencoder, normalize_l
 from src.model.world3d.world_model import WorldModel
 from src.model.world3d.world_model.model import (HIGH_MEMORY_TIMESCALE, LOW_MEMORY_TIMESCALE,
                                                _memory_gate_bias, _memory_scan, _phase)
+from src.training.distributed import DistributedRun
 from src.training.optimizer import adamw_param_groups
 from src.training.precision import select_batch
+from src.training.world3d.world_model import engine
 from src.training.world3d.world_model import load_model, prepare, train
 from src.training.world3d.world_model.engine import _evaluate_long, _lock_output
 from src.training.world3d.world_model.rollout import epoch_precision, noisy_history, rollout
@@ -669,6 +671,46 @@ def test_long_evaluation_reports_only_available_contiguous_steps():
     assert not any(start >= 320 or episode == 2 for episode, start, *_ in dataset.reads)
 
 
+def test_stage2_open_loop_sampling_and_feedback():
+    dataset = _SyntheticStream([(0, 0, 12), (0, 30, 38), (1, 100, 40), (2, 0, 15)])
+    settings = load_config()["world3d_world_model"]
+    device = torch.device("cpu")
+    run = DistributedRun(device)
+    schedule = engine._stage2_validation_schedule(dataset, settings, run)
+    sharded = engine._stage2_validation_schedule(dataset, settings, DistributedRun(device, size=3))
+    windows = sorted(window for lane in schedule.lanes for window in lane)
+    assert windows == sorted(window for lane in sharded.lanes for window in lane)
+    assert len(windows) == len(set(windows)) == 32
+    assert all(30 <= start <= 52 if episode == 0 else episode == 1 and 100 <= start <= 124
+               for episode, start, _ in windows)
+
+    rng = torch.get_rng_state()
+    report = engine._evaluate_schedule(_StreamPredictor(), dataset, schedule, 2, device, "fp32", settings,
+                                       run, teacher_forcing=False)
+    assert torch.equal(rng, torch.get_rng_state())
+    assert sorted(dataset.reads) == [(episode, start, 16, True) for episode, start, _ in windows]
+    assert report["per_step_counts"] == [32] * 16
+    ages = np.arange(16)
+    increments = [(start + 7 + ages) * .01 + ages * .002 for _, start, _ in windows]
+    steps = ages + 1
+    losses = .5 * np.mean((np.cumsum(increments, axis=1) - steps) ** 2, axis=0)
+    np.testing.assert_allclose(report["per_step"], losses, rtol=1e-5)
+    assert report["loss"] == pytest.approx(losses.mean(), rel=1e-5)
+    assert report["copy_last_per_step"] == (.5 * steps**2).tolist()
+
+
+@pytest.mark.parametrize("runs", [[], [(0, 0, 15), (0, 30, 15)]])
+def test_stage2_open_loop_skips_missing_full_windows(runs):
+    dataset = _SyntheticStream(runs)
+    settings = load_config()["world3d_world_model"]
+    device = torch.device("cpu")
+    run = DistributedRun(device)
+    schedule = engine._stage2_validation_schedule(dataset, settings, run)
+    assert engine._evaluate_schedule(_StreamPredictor(), dataset, schedule, 2, device, "fp32", settings,
+                                     run, teacher_forcing=False) is None
+    assert dataset.reads == []
+
+
 def test_precision_tail_and_batch_choice():
     settings = load_config()["world3d_world_model"]
     cuda, cpu = SimpleNamespace(type="cuda"), SimpleNamespace(type="cpu")
@@ -725,14 +767,14 @@ def test_window_lengths_keep_discontinuous_segments_separate():
         _window_lengths(rows, 38, "test.h5")
 
 
-def _archive(path, settings, seed, sparse=False, gap=None):
+def _archive(path, settings, seed, sparse=False, gap=None, *, frames=28):
     description = {"task": {"workspace": [[0, 0, 0], [1, 1, 1]]}}
     attributes = {"pipeline": "world3d", "task": "cloth", "seed": seed, "bundle_id": f"{seed:064x}"}
     xyz = np.array([[.1, .1, .1], [.13, .14, .15], [.52, .52, .52]], np.float32)
     with ArrayArchiveWriter(path, settings, description, attributes) as writer:
-        for frame in range(28):
-            terminal = frame == 27
-            action_valid = 6 <= frame < 27 and (gap, frame) != ("action", 14)
+        for frame in range(frames):
+            terminal = frame == frames - 1
+            action_valid = frame >= 6 and not terminal and (gap, frame) != ("action", 14)
             arrays = {"robot/cartesian_action": _command(frame)} if action_valid else {}
             if (not sparse or frame % 2 == 0) and (gap, frame) != ("cloud", 14):
                 arrays.update({"point_cloud/xyz": xyz + frame / 1000,
@@ -943,6 +985,34 @@ def test_stream_non_overlapping_and_periodic_validation(tmp_path, monkeypatch):
     steps = [row["step"] for row in rows]
     assert len(steps) == len(set(steps)) == result["step"]
     assert rows[-1].get("partial", False) is False
+
+    # 教师强制偏好第一轮，开环偏好第二轮，轮内分数进一步低于两者。
+    partial_scores = [0.0] * (result["step"] - 1)
+    clean_scores = iter([*partial_scores, .1, *partial_scores, .2])
+    open_scores = iter([.6, .4])
+    evaluate, evaluate_schedule = engine._evaluate, engine._evaluate_schedule
+
+    def clean_report(*args, **kwargs):
+        return {**evaluate(*args, **kwargs), "loss": next(clean_scores)}
+
+    def open_report(*args, teacher_forcing, **kwargs):
+        report = evaluate_schedule(*args, teacher_forcing=teacher_forcing, **kwargs)
+        return report if teacher_forcing else {**report, "loss": next(open_scores)}
+
+    monkeypatch.setattr(engine, "_evaluate", clean_report)
+    monkeypatch.setattr(engine, "_evaluate_schedule", open_report)
+    stage2 = {**settings, "output": str(tmp_path / "stage2"), "epochs": 2}
+    partial = train({**stage2, "max_steps": 1}, 2, init_from=result["checkpoint"])
+    assert partial["validation"]["loss"] == 0.0 and partial["validation_open_loop"] is None
+    assert partial["best_checkpoint"] is None and not (Path(stage2["output"]) / "best.pt").exists()
+    completed = train(stage2, 2, resume="latest")
+    best = torch.load(completed["best_checkpoint"], weights_only=True)
+    assert best["progress"]["best_score"] == .4
+    assert best["progress"]["best_step"] == completed["step"]
+    rows = [json.loads(line) for line in (Path(stage2["output"]) / "metrics.jsonl").read_text().splitlines()]
+    assert [row["validation"]["loss"] for row in rows if not row.get("partial")] == [.1, .2]
+    assert [row["validation_open_loop"]["loss"] for row in rows if not row.get("partial")] == [.6, .4]
+    assert all("validation_open_loop" not in row for row in rows if row.get("partial"))
 
 
 def test_compile_helper_local_backward_and_flex_attention_routing(monkeypatch):
