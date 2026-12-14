@@ -501,6 +501,7 @@ world3d_world_model:
   clip_grad: 1.0
   noise_max: 0.25  # 阶段 2 的噪声标准差相对于体素通道 RMS 的比例上限
   noise_ramp_fraction: 0.25  # 线性升幅占计划优化步数的比例
+  noise_ar_rho: 0.7  # 阶段 2 帧间 AR(1) 噪声自相关系数，0 退化为帧间独立白噪声，范围 [0, 1)
   precision: bf16
   compile: auto  # auto 在具备 Triton 的 CUDA 上启用 torch.compile 与 flex_attention
   fp32_epochs: [0, 0, 0, 4]  # 各阶段末尾切回 FP32 的轮数

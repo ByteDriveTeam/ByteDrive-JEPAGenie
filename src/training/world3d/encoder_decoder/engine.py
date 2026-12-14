@@ -24,6 +24,7 @@ from src.training.checkpoints import (EMA, output_lock, recover_best, restore_rn
 from src.training.checks import require_cuda_bf16
 from src.training.compile import resolve_compile
 from src.training.distributed import LocalBackward, distributed_run, synchronize_gradients
+from src.training.optimizer import adamw_param_groups
 from src.training.precision import fp32_math
 from src.training.schedule import warmup_cosine
 
@@ -32,7 +33,7 @@ from .cloud_batches import SAMPLING_KEYS, CloudOrder, cloud_loader
 
 VERSION = 14
 INFERENCE_VERSIONS = (VERSION,)
-TRAINING_OBJECTIVE_VERSION = 7
+TRAINING_OBJECTIVE_VERSION = 8
 
 
 def select_device(name):
@@ -325,8 +326,8 @@ def _train(settings, resume, run, lock):
                 raise ValueError("恢复到新目录时，请将训练上限设在检查点进度之后")
     seed_torch(settings["seed"] + run.rank, device)
     model = PointCloudAutoencoder(settings).to(device)
-    optimizer = torch.optim.AdamW(model.parameters(), lr=settings["learning_rate"],
-                                  weight_decay=settings["weight_decay"])
+    optimizer = torch.optim.AdamW(adamw_param_groups(model, settings["weight_decay"]),
+                                  lr=settings["learning_rate"])
     progress = {"epoch": 0, "cursor": 0, "step": 0, "totals": {}, "history": [], "elapsed": 0.0,
                 "partial_validation": None, "loss_weights": None, "grad_norms": None}
     checkpoint_path = path if same_output else output / "last.pt"
@@ -357,10 +358,11 @@ def _train(settings, resume, run, lock):
                 progress.pop("best_step", None)
                 progress.pop("best_score", None)
         forward = LocalBackward(model, run)
+        ema = EMA(model, settings["ema_decay"], saved["model"] if saved is not None else None,
+                  step=progress["step"])
         compile_enabled = resolve_compile(settings["compile"], device)
         if compile_enabled:
             model.compile_decode()
-        ema = EMA(model, settings["ema_decay"], saved["model"] if saved is not None else None)
         if saved is not None:
             restore_rng(local, device)
             del saved

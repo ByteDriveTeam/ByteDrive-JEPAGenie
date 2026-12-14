@@ -176,6 +176,50 @@ def test_shared_warmup_cosine_tracks_optimizer_steps():
     assert rates[-1] > 0 and optimizer.param_groups[0]["lr"] == 0
 
 
+def test_ema_warmup_and_deterministic_step_resume():
+    model = torch.nn.Linear(4, 2)
+    with torch.no_grad():
+        model.weight.fill_(1.0)
+        model.bias.fill_(0.0)
+
+    disabled = checkpoints.EMA(model, 0.0)
+    assert disabled.model is model
+    assert disabled.effective_decay() == 0.0
+    disabled.update(model)
+
+    decay = 0.999
+    ema = checkpoints.EMA(model, decay)
+    for step, expected in [(0, 1.0 / 10.0), (1, 2.0 / 11.0), (10, 11.0 / 20.0), (500, 501.0 / 510.0), (10000, decay)]:
+        assert ema.effective_decay(step) == pytest.approx(expected)
+
+    uninterrupted = checkpoints.EMA(model, decay)
+    partial = checkpoints.EMA(model, decay)
+    for step in range(6):
+        with torch.no_grad():
+            model.weight.add_(step + 1.0)
+            model.bias.sub_(0.5 * (step + 1.0))
+        uninterrupted.update(model)
+        if step < 2:
+            partial.update(model)
+    assert uninterrupted.step == 6
+    assert partial.step == 2
+
+    resumed = checkpoints.EMA(model, decay, state=partial.model.state_dict(), step=2)
+    with torch.no_grad():
+        model.weight.fill_(1.0)
+        model.bias.fill_(0.0)
+    # 重新按完全相同的 2..5 步序列更新，验证与连续 6 步比特级等价。
+    for step in range(6):
+        with torch.no_grad():
+            model.weight.add_(step + 1.0)
+            model.bias.sub_(0.5 * (step + 1.0))
+        if step >= 2:
+            resumed.update(model)
+    assert resumed.step == 6
+    for left, right in zip(uninterrupted.model.parameters(), resumed.model.parameters(), strict=True):
+        assert torch.equal(left, right)
+
+
 def test_best_recovered_after_publication_interruption(tmp_path, monkeypatch):
     latest = tmp_path / "last.pt"
     best = tmp_path / "best.pt"

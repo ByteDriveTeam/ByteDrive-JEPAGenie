@@ -14,7 +14,7 @@
 
 ## 缓存与四阶段训练
 
-预测器从第 1 阶段开始训练，可直接使用匹配的 v4 latent manifest，也可用原始回合与 v12 自编码器检查点运行 `prepare-3dws-world-model` 生成。第 1、2 阶段用教师强制，第 2 阶段加入输入噪声。第 3、4 阶段在块间继承高级记忆和最近八帧预测，连续自回归。
+预测器从第 1 阶段开始训练，可直接使用匹配的 v4 latent manifest，也可用原始回合与 v14 自编码器检查点运行 `prepare-3dws-world-model` 生成。第 1、2 阶段用教师强制，第 2 阶段在历史帧上注入逐帧独立采样强度与 AR(1) 时间相关漂移的噪声并重归一化回单位 RMS 流形。第 3、4 阶段在块间继承高级记忆和最近八帧预测，连续自回归。
 
 准备命令在 manifest 同级目录下构建连续缓存。已有 v4 manifest 在首次训练时自动打包。额外磁盘空间为未压缩的 FP32 数组和窗口索引大小。`world3d_world_model.latent_residency: auto` 先校验 CUDA 训练预算，再检查物理内存，最后使用只读映射。`host` 从 RAM 开始检查，`mmap` 直接使用映射。训练结果的 `latent_io` 记录实际驻留层级和数据大小。[缓存契约](../architecture/world3d-latents.md)
 

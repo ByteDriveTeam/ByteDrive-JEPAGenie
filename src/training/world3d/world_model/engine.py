@@ -26,6 +26,7 @@ from src.training.checkpoints import (EMA, output_lock as _lock_output, recover_
 from src.training.checks import require_cuda_bf16
 from src.training.compile import compile_callable, resolve_compile
 from src.training.distributed import DistributedRun, LocalBackward, distributed_run, synchronize_gradients
+from src.training.optimizer import adamw_param_groups
 from src.training.schedule import warmup_cosine
 from src.training.world3d.encoder_decoder import load_model as load_encoder, select_device
 
@@ -235,7 +236,7 @@ def _resume_contract(settings, stage, horizon, path, manifest, splits, run):
     # 精度和噪声复用原阶段的轮数及有效批量。
     runtime = ("seed", "epochs", "batch_size", "accumulation_steps", "learning_rate", "weight_decay",
                "clip_grad", "precision", "fp32_epochs", "adaptive_batch", "memory_fraction",
-               "noise_max", "noise_ramp_fraction", "tbptt_steps", "stream_chunks", "stream_non_overlapping",
+               "noise_max", "noise_ramp_fraction", "noise_ar_rho", "tbptt_steps", "stream_chunks", "stream_non_overlapping",
                "latent_cache_dtype", "activation_checkpointing", "warmup_fraction", "ema_decay",
                "stage_learning_rate_scales")
     return {"settings": {key: settings[key] for key in (*MODEL_SETTINGS, *runtime)}, "stage": stage, "horizon": horizon,
@@ -255,6 +256,8 @@ def _restore(checkpoint, resume, contract, model, optimizer, scheduler, run):
             raise ValueError(f"精确续训需要 v{VERSION} 检查点: {checkpoint}")
         if any(state.get(key) != value for key, value in contract.items()):
             raise ValueError("续训要求同一阶段、步数、设备类型、模型、训练日程、world size、缓存及划分")
+        if len(state["optimizer"]["param_groups"]) != len(optimizer.param_groups):
+            raise ValueError("续训检查点的优化器参数组与当前训练代码不兼容，请使用原训练代码续训或重新开始阶段")
         model.load_state_dict(state["online_model"])
         optimizer.load_state_dict(state["optimizer"])
         scheduler.load_state_dict(state["scheduler"])
@@ -343,8 +346,8 @@ def _train(settings, stage, resume, init_from, run):
     seed_torch(settings["seed"] + run.rank, device)
     model = _model(settings, encoder, activation_checkpointing=settings["activation_checkpointing"]).to(device)
     peak_rate = settings["learning_rate"] * settings["stage_learning_rate_scales"][stage - 1]
-    optimizer = torch.optim.AdamW(model.parameters(), lr=peak_rate,
-                                  weight_decay=settings["weight_decay"])
+    optimizer = torch.optim.AdamW(adamw_param_groups(model, settings["weight_decay"]),
+                                  lr=peak_rate)
     checkpoint = output / "last.pt" if resume == "latest" else None
     if checkpoint is None and (resume or init_from):
         checkpoint = project_path(resume or init_from)
@@ -369,7 +372,8 @@ def _train(settings, stage, resume, init_from, run):
         scheduler = warmup_cosine(optimizer, schedule.rounds * settings["epochs"], settings["warmup_fraction"])
         with run.check_local():
             progress, active, saved = _restore(checkpoint, resume, contract, model, optimizer, scheduler, run)
-        ema = EMA(model, settings["ema_decay"], saved[0] if saved is not None else None)
+        ema = EMA(model, settings["ema_decay"], saved[0] if saved is not None else None,
+                  step=progress["step"])
         if saved is not None:
             restore_rng(saved[1], device)
             del saved

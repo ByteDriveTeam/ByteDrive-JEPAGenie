@@ -40,7 +40,8 @@ def validate_world_model(settings):
     if type(settings["activation_checkpointing"]) is not bool:
         raise ValueError(f"{prefix}.activation_checkpointing: 必须为布尔值")
     for key in ("learning_rate", "weight_decay", "clip_grad",
-                "validation_fraction", "noise_max", "noise_ramp_fraction", "memory_fraction", "latent_ram_fraction"):
+                "validation_fraction", "noise_max", "noise_ramp_fraction", "noise_ar_rho",
+                "memory_fraction", "latent_ram_fraction"):
         value = settings[key]
         if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
             raise ValueError(f"{prefix}.{key}: 必须为有限非负数")
@@ -54,6 +55,8 @@ def validate_world_model(settings):
         raise ValueError(f"{prefix}.rope_base: 需要四个大于 1 的有限数，分别对应 T、X、Y、Z")
     if settings["noise_max"] > 0.25 or not 0 < settings["noise_ramp_fraction"] < 1:
         raise ValueError(f"{prefix}: 噪声上限须在 [0,0.25]，升幅比例须在 (0,1)")
+    if settings["noise_ar_rho"] >= 1:
+        raise ValueError(f"{prefix}.noise_ar_rho: 须在 [0, 1) 内")
     if not 0 < settings["memory_fraction"] < 1 or type(settings["adaptive_batch"]) is not bool:
         raise ValueError(f"{prefix}: 显存预算比例须在 (0,1)，自动批量开关须为布尔值")
     if not 0 < settings["latent_ram_fraction"] < 1 or settings["latent_residency"] not in ("auto", "host", "mmap"):

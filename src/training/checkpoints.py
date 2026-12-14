@@ -7,29 +7,43 @@
 """
 
 from contextlib import contextmanager
+import copy
 import os
 from shutil import copyfile
 
 import torch
-from torch.optim.swa_utils import AveragedModel, get_ema_multi_avg_fn
 
 
 class EMA:
-    """维持独立的 FP32 评估模型，供验证和检查点共用。"""
+    """维持独立的 FP32 评估模型，按标准预热曲线更新，供验证和检查点共用。"""
 
-    def __init__(self, model, decay, state=None):
+    def __init__(self, model, decay, state=None, step=0):
+        self.decay = float(decay)
+        self.step = int(step)
         self.average = None
         self.model = model
-        if decay:
-            self.average = AveragedModel(model, multi_avg_fn=get_ema_multi_avg_fn(decay))
-            self.average.update_parameters(model)
-            self.model = self.average.module.requires_grad_(False).eval()
+        if self.decay:
+            self.model = copy.deepcopy(model).requires_grad_(False).eval()
             if state is not None:
                 self.model.load_state_dict(state)
 
+    def effective_decay(self, step=None):
+        """返回给定更新步（0 起始）的预热衰减率：min(decay, (1 + step) / (10 + step))。"""
+        if not self.decay:
+            return 0.0
+        current = self.step if step is None else step
+        return min(self.decay, (1.0 + current) / (10.0 + current))
+
+    @torch.no_grad()
     def update(self, model):
-        if self.average is not None:
-            self.average.update_parameters(model)
+        if not self.decay:
+            return
+        decay = self.effective_decay(self.step)
+        self.step += 1
+        averaged = [param for param in self.model.parameters() if param.is_floating_point()]
+        current = [param.detach() for param in model.parameters() if param.is_floating_point()]
+        if averaged:
+            torch._foreach_lerp_(averaged, current, 1.0 - decay)
 
 
 def seed_torch(seed, device):

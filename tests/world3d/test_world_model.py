@@ -22,10 +22,11 @@ from data import ArrayArchiveReader, ArrayArchiveWriter
 from data.world3d.latent_windows import (LatentWindows, _timeline, _window_lengths, action_conditions,
                                         cache_episode, load_manifest, publish_manifest)
 from data.world3d.point_clouds import cloud_episodes
-from src.model.world3d.encoder_decoder import PointCloudAutoencoder
+from src.model.world3d.encoder_decoder import PointCloudAutoencoder, normalize_latent
 from src.model.world3d.world_model import WorldModel
 from src.model.world3d.world_model.model import (HIGH_MEMORY_TIMESCALE, LOW_MEMORY_TIMESCALE,
                                                _memory_gate_bias, _memory_scan, _phase)
+from src.training.optimizer import adamw_param_groups
 from src.training.precision import select_batch
 from src.training.world3d.world_model import load_model, prepare, train
 from src.training.world3d.world_model.engine import _evaluate_long, _lock_output
@@ -469,20 +470,76 @@ def test_action_condition_uses_world_relative_rotation():
 
 
 def test_noise_ramp_and_random_window_scales(monkeypatch):
-    settings = load_config()["world3d_world_model"]
+    base_settings = load_config()["world3d_world_model"]
     history = torch.zeros(2, 8, 2, 1, 1, 1)
     history[:, :7, 0] = torch.tensor([1., 2.])[:, None, None, None, None]
-    direction = torch.ones_like(history)
-    monkeypatch.setattr(torch, "randn_like", lambda _value: direction)
-    monkeypatch.setattr(torch, "rand", lambda _size, device: torch.tensor([0., .8], device=device)
-                        .reshape(2, 1, 1, 1, 1, 1))
-    assert noisy_history(history, 0, 12, settings) is history
-    for step, expected in [(1, [.125, .125]), (2, [.25, .25]), (3, [0, .2])]:
-        changed = noisy_history(history, step, 12, settings)
-        ratio = (changed[:, 0, 1] / history[:, 0, 0]).flatten() * 2 ** 0.5
-        torch.testing.assert_close(ratio, torch.tensor(expected, dtype=ratio.dtype))
-        torch.testing.assert_close(changed[:, :, 0], history[:, :, 0] + changed[:, :, 1])
+    # 确保非零体素输入本身位于单位 RMS 流形上（channel 0 = sqrt(2), channel 1 = 0）。
+    history[:, :7, 0] = history[:, :7, 0] * (2 ** 0.5) / torch.tensor([1., 2.])[:, None, None, None, None]
+    assert noisy_history(history, 0, 12, base_settings) is history
+    assert noisy_history(history, 3, 12, {**base_settings, "noise_max": 0.0}) is history
+
+    # 1) rho=0 时的线性升幅与逐帧独立均匀采样 + 重归一化精确闭式检查。
+    iid_settings = {**base_settings, "noise_ar_rho": 0.0}
+    frame_u = torch.linspace(0.1, 0.8, 16, dtype=torch.float32).reshape(2, 8, 1, 1, 1, 1)
+    unit_noise = torch.zeros_like(history)
+    unit_noise[:, :, 1] = 1.0
+    monkeypatch.setattr(torch, "rand", lambda size, device=None, dtype=None: (
+        assert_shape(size, (2, 8, 1, 1, 1, 1)), frame_u.to(device=device, dtype=dtype))[1])
+    monkeypatch.setattr(torch, "randn", lambda size, device=None, dtype=None: (
+        assert_shape(size, history.shape), unit_noise.to(device=device, dtype=dtype))[1])
+
+    def assert_shape(actual, expected):
+        assert tuple(actual) == tuple(expected)
+
+    for step, ceiling in [(1, 0.125), (2, 0.25), (3, 0.25)]:
+        changed = noisy_history(history, step, 12, iid_settings)
+        sigma = frame_u * ceiling
+        expected_raw = history.clone()
+        expected_raw[:, :7, 1] = sigma[:, :7, 0]
+        expected = normalize_latent(expected_raw.movedim(2, -1)).movedim(-1, 2)
+        torch.testing.assert_close(changed, expected, atol=1e-5, rtol=1e-5)
+        rms = changed[:, :7].square().mean(dim=2).sqrt()
+        torch.testing.assert_close(rms, torch.ones_like(rms), atol=1e-4, rtol=1e-4)
         assert not changed[:, -1].any()
+
+    # 2) rho>0 时 AR(1) 递推与流形重归一化 + BF16 dtype 保持。
+    rho = 0.7
+    ar_settings = {**base_settings, "noise_ar_rho": rho}
+    changed_ar = noisy_history(history.to(torch.bfloat16), 2, 12, ar_settings)
+    assert changed_ar.dtype == torch.bfloat16
+    assert not changed_ar[:, -1].any()
+    ar_rms = changed_ar[:, :7].float().square().mean(dim=2).sqrt()
+    torch.testing.assert_close(ar_rms, torch.ones_like(ar_rms), atol=2e-2, rtol=2e-2)
+
+    ar_noise = []
+    innovation = (1.0 - rho * rho) ** 0.5
+    for t in range(8):
+        ar_noise.append(unit_noise[:, 0] if t == 0 else rho * ar_noise[-1] + innovation * unit_noise[:, t])
+    expected_ar_raw = history.clone()
+    expected_ar_raw[:, :, 1] = torch.stack(ar_noise, dim=1)[:, :, 1] * (frame_u[:, :, 0] * 0.25) * (
+        history.square().mean(dim=2, keepdim=True).sqrt()[:, :, 0])
+    expected_ar = normalize_latent(expected_ar_raw.movedim(2, -1)).movedim(-1, 2).to(torch.bfloat16)
+    torch.testing.assert_close(changed_ar, expected_ar)
+
+
+def test_noisy_history_ar1_statistics(monkeypatch):
+    settings = load_config()["world3d_world_model"]
+    torch.manual_seed(0)
+    history = torch.zeros(2048, 8, 64, 1, 1, 1)
+    history[:, :, 0] = 8.0  # RMS = 1.0
+    # 固定 sigma=0.2 以直接观测各帧 AR(1) 噪声统计量（仅验证通道 1..63 的正交噪声分量）。
+    monkeypatch.setattr(torch, "rand", lambda size, device=None, dtype=None: torch.ones(size, device=device, dtype=dtype))
+    for rho in (0.7, 0.0):
+        out = noisy_history(history, 4, 12, {**settings, "noise_max": 0.2, "noise_ar_rho": rho})
+        rms = out.square().mean(dim=2).sqrt()
+        torch.testing.assert_close(rms, torch.ones_like(rms), atol=1e-4, rtol=1e-4)
+        # 在正交方向（channels 1..63）上反推加入的相对噪声幅度（~0.2 * ar_noise / sqrt(1 + 0.2^2)）。
+        eps = out[:, :, 1:, 0, 0, 0]
+        per_frame_var = eps.var(dim=0, unbiased=False).mean(dim=-1)
+        expected_var = (0.2 ** 2) / (1.0 + 0.2 ** 2)
+        torch.testing.assert_close(per_frame_var, torch.full_like(per_frame_var, expected_var), rtol=0.1, atol=1e-3)
+        lag1 = (eps[:, :-1] * eps[:, 1:]).mean(dim=(0, 2)) / eps[:, :-1].pow(2).mean(dim=(0, 2)).sqrt() / eps[:, 1:].pow(2).mean(dim=(0, 2)).sqrt()
+        torch.testing.assert_close(lag1, torch.full_like(lag1, rho), atol=0.05, rtol=0)
 
 
 @pytest.mark.parametrize("tbptt_steps", [4, 8, 16])
@@ -785,6 +842,22 @@ def test_prepare_cache_and_train_four_stages(tmp_path, monkeypatch):
     assert all(torch.equal(a["online_model"][key], b["online_model"][key]) for key in a["online_model"])
     assert a["scheduler"] == b["scheduler"]
     assert {int(value["step"]) for value in a["optimizer"]["state"].values()} == {3}
+
+    # 验证缺少 noise_ar_rho 或参数组数不匹配的旧 v15 检查点会被 --resume 拒绝，但可 load_model 和 --init-from。
+    legacy_contract = tmp_path / "legacy-v15-contract.pt"
+    legacy_state = torch.load(continued["checkpoint"], weights_only=True)
+    del legacy_state["settings"]["noise_ar_rho"]
+    torch.save(legacy_state, legacy_contract)
+    assert load_model(legacy_contract, "cpu") is not None
+    with pytest.raises(ValueError, match="续训要求"):
+        train({**second, "output": str(tmp_path / "resume-legacy-contract")}, 2, resume=legacy_contract)
+
+    legacy_single_group = tmp_path / "legacy-v15-single-group.pt"
+    single_state = torch.load(continued["checkpoint"], weights_only=True)
+    single_state["optimizer"]["param_groups"] = [single_state["optimizer"]["param_groups"][0]]
+    torch.save(single_state, legacy_single_group)
+    with pytest.raises(ValueError, match="优化器参数组"):
+        train({**second, "output": str(tmp_path / "resume-single-group")}, 2, resume=legacy_single_group)
     third_settings = {**settings, "output": str(tmp_path / "stage3")}
     partial = train(third_settings, 3, init_from=continued["checkpoint"])
     state = torch.load(partial["checkpoint"], weights_only=True)
@@ -983,7 +1056,65 @@ def test_4d_rope_per_axis_bases_balance_band_utilization():
     ("stream_non_overlapping", 1),
     ("validate_every", -1),
     ("compile", 1),
+    ("noise_ar_rho", -0.1),
+    ("noise_ar_rho", 1.0),
+    ("noise_ar_rho", True),
+    ("noise_ar_rho", float("nan")),
 ])
 def test_world_model_new_settings_validation(key, value):
     with pytest.raises(ValueError, match=key):
         load_config(overrides={"world3d_world_model": {key: value}})
+
+
+def test_world_model_adamw_param_groups_preserve_memory_gate_bias_and_query():
+    settings = {**load_config()["world3d_world_model"], "layers": 2, "dim": 48, "heads": 3, "no_rope_heads": 1}
+    model = WorldModel(settings, 8, (2, 2, 2))
+    groups = adamw_param_groups(model, settings["weight_decay"])
+    assert len(groups) == 2
+    assert groups[0]["weight_decay"] == settings["weight_decay"]
+    assert groups[1]["weight_decay"] == 0.0
+
+    decay_ids = {id(p) for p in groups[0]["params"]}
+    no_decay_ids = {id(p) for p in groups[1]["params"]}
+    all_params = list(model.parameters())
+    assert decay_ids.isdisjoint(no_decay_ids)
+    assert (decay_ids | no_decay_ids) == {id(p) for p in all_params}
+
+    memory = model.blocks[1].memory
+    for expected_no_decay in (
+        model.query,
+        memory.low_gate.bias,
+        memory.high_gate.bias,
+        memory.low_gate_norm.weight,
+        memory.low_gate_norm.bias,
+        memory.high_gate_norm.weight,
+        memory.high_gate_norm.bias,
+        model.blocks[0].attention.q_norm.weight,
+        model.blocks[0].attention.k_norm.weight,
+        model.blocks[0].attention_norm.weight,
+        model.blocks[0].attention_norm.bias,
+        model.norm.weight,
+        model.norm.bias,
+    ):
+        assert id(expected_no_decay) in no_decay_ids
+
+    for expected_decay in (
+        model.input.weight,
+        model.blocks[0].attention.qkv.weight,
+        memory.low_gate.weight,
+        memory.high_gate.weight,
+        model.head.up.weight,
+    ):
+        assert id(expected_decay) in decay_ids
+
+    initial_high_bias = memory.high_gate.bias.detach().clone()
+    initial_query = model.query.detach().clone()
+    initial_input_weight = model.input.weight.detach().clone()
+    optimizer = torch.optim.AdamW(adamw_param_groups(model, 0.5), lr=0.1)
+    optimizer.zero_grad(set_to_none=True)
+    for param in model.parameters():
+        param.grad = torch.zeros_like(param)
+    optimizer.step()
+    torch.testing.assert_close(memory.high_gate.bias, initial_high_bias, rtol=0, atol=0)
+    torch.testing.assert_close(model.query, initial_query, rtol=0, atol=0)
+    assert model.input.weight.abs().sum() < initial_input_weight.abs().sum()

@@ -1263,7 +1263,7 @@ def test_epoch_rotation_mid_epoch_resume_and_reload(tmp_path):
     left = torch.load(continued["checkpoint"], weights_only=True)
     right = torch.load(uninterrupted["checkpoint"], weights_only=True)
     assert left["version"] == right["version"] == 14
-    assert left["training_objective_version"] == right["training_objective_version"] == 7
+    assert left["training_objective_version"] == right["training_objective_version"] == 8
     assert left["settings"]["latent_channels"] == 16
     assert continued["step"] == uninterrupted["step"] == 12
     assert all(torch.equal(tensor, right["model"][name]) for name, tensor in left["model"].items())
@@ -1288,7 +1288,7 @@ def test_epoch_rotation_mid_epoch_resume_and_reload(tmp_path):
     assert (model.decode(torch.zeros(1, 16, 1, 1, 1), torch.tensor([bounds])).gaussians.opacity.shape
             == (1, 8, 8, 8, 2))
     previous_objective = tmp_path / "previous_objective.pt"
-    left["training_objective_version"] = 6
+    left["training_objective_version"] = 7
     del left["settings"]["occupancy_focal_gamma"]
     torch.save(left, previous_objective)
     assert load_model(previous_objective, "cpu").decoder_input.in_channels == 16
@@ -1748,3 +1748,54 @@ def test_reconstruction_terms_batched_matches_per_sample_values_and_gradients():
         torch.testing.assert_close(batched_metrics[key], per_metrics[key], atol=1e-6, rtol=1e-5)
     for actual_g, expected_g in zip(batched_grads, per_grads, strict=True):
         torch.testing.assert_close(actual_g, expected_g, atol=1e-6, rtol=1e-5)
+
+
+def test_encoder_decoder_adamw_param_groups_exempt_norms_and_biases():
+    from src.training.optimizer import adamw_param_groups
+
+    cfg = settings()
+    model = PointCloudAutoencoder(cfg)
+    groups = adamw_param_groups(model, cfg["weight_decay"])
+    assert len(groups) == 2
+    assert groups[0]["weight_decay"] == cfg["weight_decay"]
+    assert groups[1]["weight_decay"] == 0.0
+
+    decay_ids = {id(p) for p in groups[0]["params"]}
+    no_decay_ids = {id(p) for p in groups[1]["params"]}
+    all_params = list(model.parameters())
+    assert decay_ids.isdisjoint(no_decay_ids)
+    assert (decay_ids | no_decay_ids) == {id(p) for p in all_params}
+
+    for expected_decay in (
+        model.point_input.weight,
+        model.point_blocks[0].qkv.weight,
+        model.sparse[0][0].kernel,
+        model.down[0].projections,
+        model.latent.weight,
+        model.splat_head.weight,
+    ):
+        assert id(expected_decay) in decay_ids
+
+    for expected_no_decay in (
+        model.splat_head.bias,
+        model.pool_mean_norm.weight,
+        model.pool_max_norm.weight,
+        model.point_blocks[0].q_norm.weight,
+        model.point_blocks[0].k_norm.weight,
+        model.point_blocks[0].attn_norm.weight,
+        model.point_blocks[0].attn_norm.bias,
+        model.decoder_norm[0].weight,
+        model.decoder_norm[0].bias,
+        model.point_input.bias,
+    ):
+        assert id(expected_no_decay) in no_decay_ids
+
+    initial_opacity_bias = model.splat_head.bias.detach().clone()
+    initial_point_input_weight = model.point_input.weight.detach().clone()
+    optimizer = torch.optim.AdamW(adamw_param_groups(model, 0.5), lr=0.1)
+    optimizer.zero_grad(set_to_none=True)
+    for param in model.parameters():
+        param.grad = torch.zeros_like(param)
+    optimizer.step()
+    torch.testing.assert_close(model.splat_head.bias, initial_opacity_bias, rtol=0, atol=0)
+    assert model.point_input.weight.abs().sum() < initial_point_input_weight.abs().sum()

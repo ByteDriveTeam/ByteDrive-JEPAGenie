@@ -1,7 +1,7 @@
 """实现教师强制与自回归、分段反传及 FP32 显存探测。
 
 模块: src/training/world3d/world_model/rollout.py
-依赖: torch, config, src.training.precision
+依赖: torch, config, src.model.world3d.encoder_decoder, src.training.precision
 读取配置: world3d_world_model（经参数传入）
 对外接口: noisy_history, rollout, epoch_precision, calibrate_batch, can_cache_cuda
 """
@@ -13,21 +13,31 @@ from math import ceil, sqrt
 import torch
 
 from config.checks.world3d_world_model import HISTORY_FRAMES, TEACHER_FORCING_STAGES
+from src.model.world3d.encoder_decoder import normalize_latent
 from src.training.precision import fp32_math, select_batch
 
 
 def noisy_history(history, step, total, settings):
-    """首段共享线性幅度，其后每个窗口独立均匀采样。"""
+    """逐帧独立采样 Diffusion Forcing 噪声强度，叠加 AR(1) 帧间漂移并重做流形 RMS 归一化。"""
     ramp = max(2, ceil(total * settings["noise_ramp_fraction"]))
     maximum = settings["noise_max"]
     if step == 0 or maximum == 0:
         return history
-    if step < ramp:
-        sigma = maximum * step / (ramp - 1)
-    else:
-        sigma = torch.rand((len(history), 1, 1, 1, 1, 1), device=history.device) * maximum
-    voxel_rms = torch.linalg.vector_norm(history.float(), dim=2, keepdim=True) / sqrt(history.shape[2])
-    return history + torch.randn_like(history) * (sigma * voxel_rms)
+    ceiling = maximum * step / (ramp - 1) if step < ramp else maximum
+    batch, frames = history.shape[:2]
+    sigma = torch.rand((batch, frames, 1, 1, 1, 1), device=history.device, dtype=torch.float32) * ceiling
+    noise = torch.randn(history.shape, device=history.device, dtype=torch.float32)
+    rho = float(settings["noise_ar_rho"])
+    if rho > 0.0 and frames > 1:
+        innovation = sqrt(1.0 - rho * rho)
+        correlated = [noise[:, 0]]
+        for index in range(1, frames):
+            correlated.append(rho * correlated[-1] + innovation * noise[:, index])
+        noise = torch.stack(correlated, dim=1)
+    base = history.float()
+    voxel_rms = torch.linalg.vector_norm(base.detach(), dim=2, keepdim=True) / sqrt(history.shape[2])
+    noisy = base + noise * (sigma * voxel_rms)
+    return normalize_latent(noisy.movedim(2, -1)).movedim(-1, 2).to(history.dtype)
 
 
 def _distance(prediction, target):

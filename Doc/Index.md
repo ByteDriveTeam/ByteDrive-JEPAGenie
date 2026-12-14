@@ -115,7 +115,8 @@
 - `src/training/__init__.py` — 导出训练、验证、检查点和采样接口。
 - `src/training/meanflow/__init__.py` — 标识 MeanFlow 训练实现包。
 - `src/training/meanflow/engine.py` — 管理窗口训练、FP32退火、显存选批与累积、预测头冻结、DDP、精确续训及采样。
-- `src/training/checkpoints.py` — 维护训练 EMA、随机状态、输出锁和原子最优检查点。
+- `src/training/checkpoints.py` — 维护带预热曲线的训练 EMA、随机状态、输出锁和原子最优检查点。
+- `src/training/optimizer.py` — 按标准规则分离权重衰减与免衰减（偏置、Norm、查询嵌入等）AdamW 参数组。
 - `src/training/compile.py` — 检测 Triton/CUDA 编译可用性并提供保持权重键名的模型方法编译封装。
 - `src/training/checks/__init__.py` — 校验训练设备的 CUDA BF16 支持。
 - `src/training/distributed.py` — 管理训练进程组、DDP 包装、分片统计及优化器步边界的梯度归约。
@@ -159,7 +160,7 @@
 - `src/training/world3d/world_model/__init__.py` — 导出离线编码、训练和推理加载接口。
 - `src/training/world3d/world_model/engine.py` — 管理离线编码与共享缓存、分布式四阶段训练、流式续训及验证。
 - `src/training/world3d/world_model/latent_residency.py` — 估算可用内存并选择 CUDA、RAM 或内存映射驻留层级。
-- `src/training/world3d/world_model/rollout.py` — 实现教师强制、自回归、按体素 RMS 加噪、分段反传及显存探测。
+- `src/training/world3d/world_model/rollout.py` — 实现教师强制、自回归、逐帧独立 AR(1) 噪声与流形重归一化、分段反传及显存探测。
 - `src/training/world3d/world_model/stream.py` — 将连续轨迹切块，调度活跃流、微批和跨更新的模型状态。
 - `tests/world3d/test_world_model.py` — 验证预测器默认维度、QK-Norm 与分轴 RoPE、FlexAttention 分派与掩码等价、记忆、激活检查点、v4 缓存和 CPU 四阶段续训。
 - `tests/world3d/test_training_io.py` — 验证连续缓存发布、读值、容量回退和点云多进程预取。
