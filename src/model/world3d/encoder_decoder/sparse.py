@@ -17,8 +17,9 @@ from torch.nn import functional as F
 
 def voxel_coordinates(xyz, size):
     """相同的坐标映射供 Encoder 和监督使用，右边界属于最后一格。"""
-    shape = xyz.new_tensor(size)
-    return ((xyz + 1) * shape / 2).floor().long().clamp_min(0).minimum(shape.long() - 1)
+    coord_dtype = torch.promote_types(torch.float32, xyz.dtype)
+    shape = xyz.new_tensor(size, dtype=coord_dtype)
+    return ((xyz.to(coord_dtype) + 1) * (shape / 2)).floor().long().clamp_min(0).minimum(shape.long() - 1)
 
 
 def flat_index(coords, size):

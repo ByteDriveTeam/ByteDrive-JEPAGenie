@@ -1118,3 +1118,67 @@ def test_world_model_adamw_param_groups_preserve_memory_gate_bias_and_query():
     torch.testing.assert_close(memory.high_gate.bias, initial_high_bias, rtol=0, atol=0)
     torch.testing.assert_close(model.query, initial_query, rtol=0, atol=0)
     assert model.input.weight.abs().sum() < initial_input_weight.abs().sum()
+
+
+def test_spacetime_rotary_and_reshape_on_three_axis_asymmetric_grid(monkeypatch):
+    rope_base = [32.0, 20.0, 12.0, 4.0]
+    settings = load_config(overrides={"world3d_world_model": {
+        "dim": 48, "heads": 3, "no_rope_heads": 1, "layers": 2, "rope_base": rope_base,
+    }})["world3d_world_model"]
+    grid_size = (3, 2, 4)
+    model = WorldModel(settings, 8, grid_size)
+    assert model.voxel_count == 24
+    assert model.sequence_length == 9 * 24
+
+    attention = model.blocks[0].attention
+    with torch.no_grad():
+        attention.qkv.weight.copy_(torch.eye(48).repeat(3, 1))
+    tokens = torch.zeros(1, 9, 24, 48)
+    tokens.unflatten(-1, (3, 16))[..., ::2] = 1.0
+    recorded = []
+
+    def record(q, k, v, *, attn_mask):
+        recorded.append((q, k, v, attn_mask))
+        return v
+
+    with monkeypatch.context() as patch:
+        patch.setattr(torch.nn.functional, "scaled_dot_product_attention", record)
+        attention(tokens, (model.rotary_cos, model.rotary_sin), model.attention_mask)
+    (q, k, _, _), = recorded
+    raw = tokens.reshape(1, 216, 3, 16).transpose(1, 2)
+    normalized = attention.q_norm(raw)
+    rope_heads = 2
+    torch.testing.assert_close(q[:, rope_heads:], normalized[:, rope_heads:])
+    for axis, (token_index, base) in enumerate(zip((24, 8, 4, 1), rope_base, strict=True)):
+        expected_angle = torch.tensor([1.0, base ** -0.5])
+        scale = normalized[0, 0, token_index, 0]
+        expected = normalized[:, :rope_heads, token_index].clone()
+        expected[..., 4 * axis:4 * (axis + 1)] = (
+            scale * torch.stack((expected_angle.cos(), expected_angle.sin()), -1)
+        ).flatten()
+        torch.testing.assert_close(q[:, :rope_heads, token_index], expected)
+        torch.testing.assert_close(k[:, :rope_heads, token_index], expected)
+
+    torch.manual_seed(0)
+    history = torch.randn(2, 8, 8, *grid_size)
+    history = history / history.square().mean(dim=2, keepdim=True).sqrt()
+    actions = torch.randn(2, 2, 7) * 0.1
+    actions[..., -1] = torch.tensor([[0.0, 1.0], [1.0, 0.0]])
+    head_outputs = []
+    with model.head.register_forward_hook(lambda _m, _i, out: head_outputs.append(out.detach())):
+        step_out, memory = model.forward_step(history, actions)
+    assert step_out.shape == (2, 8, *grid_size)
+    assert all(state.shape == (2, 24, 48) for state in memory)
+    expected_step = (head_outputs[-1].float() / (head_outputs[-1].float().square().mean(dim=-1, keepdim=True) + 1e-5).sqrt())
+    torch.testing.assert_close(step_out.flatten(2).transpose(1, 2), expected_step)
+
+    windows = torch.stack((history, history), dim=1)
+    win_actions = actions[:, None].expand(2, 2, 2, 7)
+    with model.head.register_forward_hook(lambda _m, _i, out: head_outputs.append(out.detach())):
+        win_out, win_memory = model.forward_windows(windows, win_actions)
+    assert win_out.shape == (2, 2, 8, *grid_size)
+    assert all(state.shape == (2, 24, 48) for state in win_memory)
+    expected_win = (head_outputs[-1].float() / (head_outputs[-1].float().square().mean(dim=-1, keepdim=True) + 1e-5).sqrt())
+    torch.testing.assert_close(win_out.flatten(0, 1).flatten(2).transpose(1, 2), expected_win)
+    win_out.square().mean().backward()
+    assert all(p.grad is not None and p.grad.isfinite().all() for p in model.parameters())

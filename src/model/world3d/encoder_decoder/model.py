@@ -90,8 +90,9 @@ def icnr_init_3d(conv, scale=2):
 
 
 def voxel_centers(size, reference):
+    coord_dtype = torch.promote_types(torch.float32, reference.dtype)
     coordinates = grid_coordinates(torch.arange(math.prod(size), device=reference.device), size)
-    return (coordinates + 0.5) * (2 / reference.new_tensor(size)) - 1
+    return (coordinates.to(coord_dtype) + 0.5) * (2 / reference.new_tensor(size, dtype=coord_dtype)) - 1
 
 
 def shortest_voxel_edge(span, size):

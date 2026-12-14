@@ -29,10 +29,12 @@ from src.model.world3d.encoder_decoder import (PointCloudAutoencoder, camera_mat
 from src.model.world3d.encoder_decoder import losses, sparse
 from src.model.world3d.encoder_decoder.losses import (RenderTargets, augmented_view, consistency_loss,
                                                       perturb_latent, reconstruction_terms, scheduled_loss_weights)
-from src.model.world3d.encoder_decoder.model import FuseBlock, icnr_init_3d, normalize_xyz, pixel_shuffle_3d
+from src.model.world3d.encoder_decoder.model import (FuseBlock, icnr_init_3d, normalize_xyz, pixel_shuffle_3d,
+                                                     voxel_centers)
 from src.model.world3d.encoder_decoder.sparse import (LOCAL_GEOM_DIM, POINT_PATCH_SIZE, SerializedPointBlock,
-                                                     SparseBlock, SparseDownsample, flat_index, local_geometry_features,
-                                                     morton_code_3d, serialize_points, voxel_coordinates)
+                                                     SparseBlock, SparseDownsample, flat_index, grid_coordinates,
+                                                     local_geometry_features, morton_code_3d, serialize_points,
+                                                     voxel_coordinates)
 from src.training.world3d.encoder_decoder import load_model, train
 from src.training.distributed import DistributedRun
 from src.training.world3d.encoder_decoder.cloud_batches import cloud_loader
@@ -1830,3 +1832,122 @@ def test_encoder_decoder_adamw_param_groups_exempt_norms_and_biases():
     optimizer.step()
     torch.testing.assert_close(model.splat_head.bias, initial_opacity_bias, rtol=0, atol=0)
     assert model.point_input.weight.abs().sum() < initial_point_input_weight.abs().sum()
+
+
+def test_asymmetric_three_axis_grid_and_voxels_end_to_end():
+    shape = (24, 16, 8)
+    bounds = torch.tensor([[-0.1, 0.2, -0.5], [0.5, 1.0, 0.7]], dtype=torch.float32)
+    span = bounds[1] - bounds[0]
+    edges = span / torch.tensor(shape, dtype=torch.float32)
+    shortest_edge = edges.amin()
+    assert shortest_edge.item() == pytest.approx(0.025)
+
+    keys = torch.arange(math.prod(shape))
+    grid_coords = grid_coordinates(keys, shape)
+    assert torch.equal(flat_index(grid_coords, shape), keys)
+    centers_norm = voxel_centers(shape, bounds)
+    assert torch.equal(voxel_coordinates(centers_norm, shape), grid_coords)
+
+    # BF16 边界坐标映射到体素坐标时应与 FP32 local 计算保持一致，local 始终在 [-1, 1]。
+    axis_vals = [
+        torch.cat((
+            torch.tensor([-1.0, 0.0, 1.0], dtype=torch.bfloat16),
+            (-1.0 + 2.0 * torch.arange(1, dim, dtype=torch.float32) / dim).bfloat16(),
+            torch.linspace(-1.0, 1.0, 41, dtype=torch.bfloat16),
+        ))
+        for dim in shape
+    ]
+    n_pts = max(len(v) for v in axis_vals)
+    xyz_bf16 = torch.stack(
+        [v[torch.arange(n_pts) % len(v)] for v in axis_vals],
+        dim=-1,
+    )
+    coords_bf16 = voxel_coordinates(xyz_bf16, shape)
+    voxel_pos = (xyz_bf16.float() + 1.0) * (torch.tensor(shape, dtype=torch.float32) / 2.0)
+    local_bf16 = 2.0 * (voxel_pos - coords_bf16) - 1.0
+    assert local_bf16.abs().max().item() <= 1.0
+
+    # 验证非对称网格下 pixel_shuffle_3d 的子体素与三轴索引顺序严格对齐。
+    sub = torch.arange(2 * 8 * 3 * 2 * 1).reshape(1, 2, 2, 2, 2, 3, 2, 1)
+    shuffled = pixel_shuffle_3d(sub.reshape(1, 16, 3, 2, 1), 2)
+    assert shuffled.shape == (1, 2, 6, 4, 2)
+    for c in range(2):
+        for sx, sy, sz in ((0, 0, 0), (1, 0, 0), (0, 1, 0), (0, 0, 1), (1, 1, 1)):
+            for ix in range(3):
+                for iy in range(2):
+                    assert shuffled[0, c, 2 * ix + sx, 2 * iy + sy, sz].item() == sub[0, c, sx, sy, sz, ix, iy, 0].item()
+
+    cfg = {
+        **settings(),
+        "grid_size": list(shape),
+        "gaussians_per_voxel": 2,
+        "render_size": [16, 16],
+        "ssim_weight": 0.0,
+        "random_background": False,
+    }
+    model = PointCloudAutoencoder(cfg).eval()
+    assert model.sizes == [(24, 16, 8), (12, 8, 4), (6, 4, 2), (3, 2, 1)]
+
+    xyz = torch.tensor([
+        [-0.1, 0.2, -0.5],
+        [0.05, 0.45, -0.15],
+        [0.32, 0.78, 0.35],
+        [0.5, 1.0, 0.7],
+    ], dtype=torch.float32)
+    rgb = torch.full((4, 3), 180, dtype=torch.uint8)
+
+    captured_serialized = []
+    hook = model.point_blocks[0].register_forward_pre_hook(lambda _m, args: captured_serialized.append(args[1]))
+    with torch.no_grad():
+        latent = model.encode([xyz], [rgb], [bounds])
+    hook.remove()
+    assert latent.shape == (1, cfg["latent_channels"], 3, 2, 1)
+
+    ser = captured_serialized[0]
+    idx0 = ser.orders[0].gather[:ser.valid_mask[0].sum().item()]
+    expected_d2 = ((xyz[idx0, None] - xyz[idx0]) / shortest_edge).square().sum(-1)
+    torch.testing.assert_close(ser.orders[0].sq_distances[0, :len(idx0), :len(idx0)], expected_d2, atol=1e-4, rtol=1e-4)
+
+    views = _synthetic_views(bounds, size=(16, 16), num_cams=2)
+    target = RenderTargets(xyz, rgb, model.sizes, bounds, views=views)
+    assert [occ.shape for occ in target.occupied] == [(3, 2, 1), (6, 4, 2), (12, 8, 4), (24, 16, 8)]
+    fine_coords = voxel_coordinates(normalize_xyz(xyz, bounds), shape)
+    for level, occ in enumerate(reversed(target.occupied)):
+        expected_occ = torch.zeros_like(occ)
+        level_coords = fine_coords // (2 ** level)
+        expected_occ[level_coords[:, 0], level_coords[:, 1], level_coords[:, 2]] = True
+        assert torch.equal(occ, expected_occ)
+
+    with torch.no_grad():
+        model.splat_head.weight.zero_()
+        model.splat_head.bias.zero_()
+        zero_decoded = model.decode(torch.zeros_like(latent), bounds[None])
+        gs_zero = zero_decoded.gaussians
+        for ix, iy, iz in ((0, 0, 0), (5, 11, 6), (23, 15, 7)):
+            expected_center = bounds[0] + (torch.tensor([ix, iy, iz], dtype=torch.float32) + 0.5) * edges
+            torch.testing.assert_close(gs_zero.center[0, ix, iy, iz, 0], expected_center, atol=1e-6, rtol=1e-5)
+        expected_scale = (0.05 + 0.70 * 0.5) * shortest_edge
+        torch.testing.assert_close(gs_zero.scale, torch.full_like(gs_zero.scale, expected_scale.item()))
+
+        bias_view = model.splat_head.bias.view(cfg["gaussians_per_voxel"], model.gaussian_channels)
+        bias_view[0, :3] = -50.0
+        bias_view[1, :3] = 50.0
+        sat_decoded = model.decode(torch.zeros_like(latent), bounds[None])
+        sat_center = sat_decoded.gaussians.center[0]
+        assert (sat_center >= bounds[0] - 1e-6).all() and (sat_center <= bounds[1] + 1e-6).all()
+        torch.testing.assert_close(sat_center[0, 0, 0, 0], bounds[0], atol=1e-5, rtol=0)
+        torch.testing.assert_close(sat_center[23, 15, 7, 1], bounds[1], atol=1e-5, rtol=0)
+
+        owner_coords = grid_coords.view(*shape, 1, 3).expand(*shape, 2, 3)
+        mapped_coords = voxel_coordinates(normalize_xyz(sat_center, bounds), shape)
+        assert (mapped_coords - owner_coords).abs().max().item() <= 1
+
+    model.train()
+    latent_var = latent.detach().requires_grad_()
+    decoded = model.decode(latent_var, bounds[None])
+    terms, metrics = reconstruction_terms(decoded, [target], cfg, training=True, backend="torch")
+    loss = sum(cfg["loss_weights"][k] * v for k, v in terms.items())
+    assert torch.isfinite(loss) and all(torch.isfinite(v) for v in metrics.values())
+    loss.backward()
+    assert latent_var.grad.isfinite().all() and latent_var.grad.abs().sum() > 0
+
