@@ -1,4 +1,4 @@
-"""实现教师强制与自回归、分段反传及 FP32 显存探测。
+"""实现教师强制与自回归、帧差加权损失、分段反传及 FP32 显存探测。
 
 模块: src/training/world3d/world_model/rollout.py
 依赖: torch, config, src.model.world3d.encoder_decoder, src.training.precision
@@ -40,13 +40,26 @@ def noisy_history(history, step, total, settings):
     return normalize_latent(noisy.movedim(2, -1)).movedim(-1, 2).to(history.dtype)
 
 
-def _distance(prediction, target):
-    return (prediction.float() - target.float()).square().flatten(1).mean(dim=1) * 0.5
+@torch.no_grad()
+def _dynamic_weights(previous_target, target, alpha):
+    change = (target.float() - previous_target.float()).square().mean(dim=1).sqrt()
+    # 同比例缩放权重，防止很大的系数溢出 FP32。
+    scale = max(1.0, alpha)
+    return change * (alpha / scale) + max(1.0 / scale, torch.finfo(change.dtype).tiny)
 
 
-def rollout(model, history, targets, actions, precision, group_targets=None, *, tbptt_steps,
-            teacher_forcing=False, augment=None, memory=None, baseline=None, forward=None):
-    """按块预测并返回逐步损失和、末步高级状态及历史。"""
+def _distance(prediction, target, weights):
+    error = (prediction.float() - target.float()).square()
+    if weights is None:
+        return error.flatten(1).mean(dim=1) * 0.5
+    voxel_error = error.mean(dim=1)
+    spatial_axes = (1, 2, 3)
+    return (voxel_error * weights).sum(dim=spatial_axes) / weights.sum(dim=spatial_axes) * 0.5
+
+
+def rollout(model, history, targets, actions, precision, group_targets=None, *, tbptt_steps, dynamic_voxel_alpha,
+            teacher_forcing=False, augment=None, memory=None, baseline=None, previous_target=None, forward=None):
+    """按块预测并返回逐步加权损失和、末步高级状态及历史。"""
     if actions.shape[:2] != targets.shape[:2] or not targets.shape[1]:
         raise ValueError("动作序列的批大小和步数须与预测目标一致")
     if group_targets is None:
@@ -56,6 +69,8 @@ def rollout(model, history, targets, actions, precision, group_targets=None, *, 
     device = history.device
     horizon = targets.shape[1]
     last_observation = history[:, -1].detach() if baseline is None else baseline
+    if previous_target is None:
+        previous_target = history[:, -1].detach()
     frames = torch.cat((history, targets), dim=1) if teacher_forcing else None
     method = "forward_windows" if teacher_forcing else "forward_step"
     predict = getattr(model, method) if forward is None else partial(forward, method)
@@ -79,11 +94,14 @@ def rollout(model, history, targets, actions, precision, group_targets=None, *, 
             losses = []
             for index, prediction in enumerate(predictions, start):
                 target = targets[:, index]
-                loss = _distance(prediction, target).sum()
+                weights = (_dynamic_weights(previous_target, target, dynamic_voxel_alpha)
+                           if dynamic_voxel_alpha else None)
+                loss = _distance(prediction, target, weights).sum()
                 losses.append(loss)
                 prediction_totals.append(loss.detach())
-                observed = frames[:, index + HISTORY_FRAMES - 1] if teacher_forcing else last_observation
-                baseline_totals.append(_distance(observed, target).sum())
+                observed = previous_target if teacher_forcing else last_observation
+                baseline_totals.append(_distance(observed, target, weights).sum())
+                previous_target = target
             if group_targets is not None:
                 (sum(losses) / group_targets).backward()
                 memory = tuple(state.detach() for state in memory)
@@ -117,7 +135,7 @@ def _memory_probe(model, optimizer, sample, settings, stage, device, active_lane
     # 其他流的状态在微批前向期间仍驻留，另计入预算。
     state_elements = layers * model.query.numel()
     if not teacher_forcing:
-        state_elements += (HISTORY_FRAMES + 1) * sample[0][0].size
+        state_elements += (HISTORY_FRAMES + 2) * sample[0][0].size
     reserve += active_lanes * state_elements * model.query.element_size()
 
     def probe(size, precision, budget):
@@ -128,6 +146,7 @@ def _memory_probe(model, optimizer, sample, settings, stage, device, active_lane
             memory = tuple(model.query.new_zeros((size, *model.query.shape)) for _ in range(layers))
             totals, _, _ = rollout(model, frames[:, :HISTORY_FRAMES], frames[:, HISTORY_FRAMES:],
                                    actions, precision, size * actions.shape[1], tbptt_steps=settings["tbptt_steps"],
+                                   dynamic_voxel_alpha=settings["dynamic_voxel_alpha"],
                                    teacher_forcing=teacher_forcing, augment=augment, memory=memory)
             if not torch.isfinite(totals).all():
                 raise FloatingPointError("3DWS 显存探测损失出现非有限值")

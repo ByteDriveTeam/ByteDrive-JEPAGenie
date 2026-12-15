@@ -45,7 +45,7 @@ def validate_world_model(settings):
         raise ValueError(f"{prefix}.activation_checkpointing: 必须为布尔值")
     for key in ("learning_rate", "weight_decay", "clip_grad",
                 "validation_fraction", "noise_max", "noise_ramp_fraction", "noise_ar_rho",
-                "memory_fraction", "latent_ram_fraction"):
+                "memory_fraction", "latent_ram_fraction", "dynamic_voxel_alpha"):
         value = settings[key]
         if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
             raise ValueError(f"{prefix}.{key}: 必须为有限非负数")

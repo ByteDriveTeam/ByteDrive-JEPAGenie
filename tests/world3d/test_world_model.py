@@ -360,7 +360,7 @@ def test_activation_checkpoint_preserves_predictions_and_gradients(bf16):
 def test_load_rejects_prior_predictor_checkpoint(tmp_path, version):
     checkpoint = tmp_path / f"world-model-v{version}.pt"
     torch.save({"kind": "world3d_world_model", "version": version}, checkpoint)
-    with pytest.raises(ValueError, match="当前版本为 v15"):
+    with pytest.raises(ValueError, match="当前版本为 v16"):
         load_model(checkpoint, "cpu")
 
 
@@ -570,9 +570,9 @@ def test_rollout_supervises_every_step_and_detaches_at_tbptt_boundary(tbptt_step
     actions[0, :, 0, 0] = torch.arange(1, horizon + 1)
     with pytest.raises(ValueError, match="动作序列的批大小和步数"):
         rollout(model, history, targets, torch.zeros(1, 8 + horizon, 2, 7), "fp32", horizon,
-                tbptt_steps=tbptt_steps)
+                tbptt_steps=tbptt_steps, dynamic_voxel_alpha=4.0)
     result, memory, final_history = rollout(model, history, targets, actions, "fp32", horizon,
-                                            tbptt_steps=tbptt_steps)
+                                            tbptt_steps=tbptt_steps, dynamic_voxel_alpha=4.0)
     expected_grad = [index % tbptt_steps != 0 for index in range(horizon)]
     assert model.history_grad == expected_grad
     assert model.memory_grad == [None, *expected_grad[1:]]
@@ -606,7 +606,7 @@ def test_teacher_forcing_uses_clean_targets_and_truncates_only_memory():
     actions = torch.zeros(1, 4, 2, 7)
     actions[0, :, 0, 0] = torch.arange(1, 5)
     totals, _, _ = rollout(model, history, targets, actions, "fp32", 4, tbptt_steps=2,
-                           teacher_forcing=True, augment=lambda x: x + 10)
+                           dynamic_voxel_alpha=4.0, teacher_forcing=True, augment=lambda x: x + 10)
     frames = torch.cat((history, targets), dim=1)
     for index, actual in enumerate(model.inputs):
         torch.testing.assert_close(actual, frames[:, index:index + 8] + 10)
@@ -615,6 +615,30 @@ def test_teacher_forcing_uses_clean_targets_and_truncates_only_memory():
     torch.testing.assert_close(totals[0], .5 * residual.square())
     torch.testing.assert_close(totals[1], torch.tensor([18., 0., 0., 0.]))
     torch.testing.assert_close(model.weight.grad, (residual * torch.tensor([1., 3., 3., 7.])).mean())
+
+
+@pytest.mark.parametrize(("alpha", "moving", "weight"), [(0., True, 1.), (4., True, 5.), (4., False, 1.)])
+def test_dynamic_loss_weights_clean_voxel_changes_and_gradients(alpha, moving, weight):
+    class Predictor(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.prediction = torch.nn.Parameter(torch.tensor([0., .5, 0., .5]).reshape(1, 1, 2, 2, 1, 1))
+
+        def forward_windows(self, history, actions, memory):
+            assert (history == 10).all()
+            return self.prediction, ()
+
+    model = Predictor()
+    history = torch.zeros(1, 8, 2, 2, 1, 1)
+    targets = torch.zeros_like(history[:, :1])
+    targets[:, :, :, 0] = float(moving)
+    totals, _, _ = rollout(model, history, targets, torch.zeros(1, 1, 2, 7), "fp32", 1, tbptt_steps=1,
+                           dynamic_voxel_alpha=alpha, teacher_forcing=True, augment=lambda frames: frames + 10)
+    error = (weight * moving + .25) / (weight + 1) * .5
+    baseline = weight * moving / (weight + 1) * .5
+    torch.testing.assert_close(totals[:, 0], torch.tensor([error, baseline]))
+    gradient = torch.tensor([-weight * moving, .5, -weight * moving, .5]) / (2 * (weight + 1))
+    torch.testing.assert_close(model.prediction.grad.flatten(), gradient)
 
 
 class _SyntheticStream:
@@ -642,13 +666,18 @@ class _StreamPredictor(torch.nn.Module):
 
 
 def test_four_chunk_stream_matches_continuous_rollout_then_resets_at_tail_and_gaps():
-    dataset = _SyntheticStream([(0, 0, 65), (0, 90, 17)])
+    class TwoVoxelStream(_SyntheticStream):
+        def read_chunk(self, *args, **kwargs):
+            frames, actions = super().read_chunk(*args, **kwargs)
+            return np.concatenate((frames, np.zeros_like(frames)), axis=2), actions
+
+    dataset = TwoVoxelStream([(0, 0, 65), (0, 90, 17)])
     schedule = StreamSchedule(dataset.runs, dataset.horizon, 2, chunks_per_stream=4)
     model = _StreamPredictor()
     active, losses = {}, {}
     for group in schedule.groups(7):
         reports, active = stream_group(model, dataset, group, active, 1, torch.device("cpu"), "fp32", 8,
-                                       teacher_forcing=False)
+                                       teacher_forcing=False, dynamic_voxel_alpha=4.0)
         for (chunk,), totals in reports:
             losses[chunk.start] = totals
     assert active == {}
@@ -657,7 +686,8 @@ def test_four_chunk_stream_matches_continuous_rollout_then_resets_at_tail_and_ga
                                      (0, 106, 1, False)]
     for start, length, blocks in [(0, 64, (0, 16, 32, 48)), (64, 1, (64,)), (90, 17, (90, 106))]:
         frames, actions = (torch.from_numpy(value[None]) for value in dataset.read_chunk(0, start, length))
-        expected, _, _ = rollout(model, frames[:, :8], frames[:, 8:], actions, "fp32", tbptt_steps=8)
+        expected, _, _ = rollout(model, frames[:, :8], frames[:, 8:], actions, "fp32", tbptt_steps=8,
+                                 dynamic_voxel_alpha=4.0)
         torch.testing.assert_close(torch.cat([losses[block] for block in blocks], dim=1), expected)
 
 
@@ -731,7 +761,9 @@ def test_config_rejects_invalid_stage4_horizon(steps):
 
 
 @pytest.mark.parametrize(("key", "value"), [("tbptt_steps", 0), ("stream_chunks", True),
-                                            ("activation_checkpointing", 1)])
+                                            ("activation_checkpointing", 1), ("dynamic_voxel_alpha", -1),
+                                            ("dynamic_voxel_alpha", True), ("dynamic_voxel_alpha", float("inf")),
+                                            ("dynamic_voxel_alpha", float("nan"))])
 def test_config_rejects_invalid_stream_settings(key, value):
     with pytest.raises(ValueError, match=key):
         load_config(overrides={"world3d_world_model": {key: value}})
@@ -810,7 +842,7 @@ def test_prepare_cache_and_train_four_stages(tmp_path, monkeypatch):
     data.mkdir()
     for seed in range(3):
         _archive(data / f"{seed}.h5", config["storage"]["numeric_export"], seed, sparse=seed == 2)
-    autoencoder = {**config["world3d_encoder_decoder"], "grid_size": [8, 8, 8]}
+    autoencoder = {**config["world3d_encoder_decoder"], "grid_size": [16, 8, 8]}
     checkpoint = tmp_path / "encoder.pt"
     encoder = PointCloudAutoencoder(autoencoder)
     torch.save({"kind": "world3d_encoder_decoder", "version": ENCODER_VERSION, "settings": autoencoder,
@@ -820,9 +852,10 @@ def test_prepare_cache_and_train_four_stages(tmp_path, monkeypatch):
                 "batch_size": 2, "accumulation_steps": 1, "data": str(data),
                 "encoder_checkpoint": str(checkpoint), "cache": str(tmp_path / "cache")}
     root = Path(settings["cache"])
-    latent_shape = (autoencoder["latent_channels"], 1, 1, 1)
-    legacy_encoder = {"sha256": hashlib.sha256(checkpoint.read_bytes()).hexdigest(), "grid_size": [1, 1, 1],
-                      "latent_channels": latent_shape[0], "device": "cpu", "torch": str(torch.__version__)}
+    latent_shape = (autoencoder["latent_channels"], *encoder.sizes[-1])
+    legacy_encoder = {"sha256": hashlib.sha256(checkpoint.read_bytes()).hexdigest(), "grid_size": [2, 1, 1],
+                      "latent_channels": latent_shape[0], "device": "cpu", "torch": str(torch.__version__),
+                      "encoding_revision": 4}
     legacy_entry, _, _ = cache_episode(root, cloud_episodes(data / "0.h5")[0], legacy_encoder, 4,
                                        lambda clouds: np.ones((len(clouds), *latent_shape), dtype=np.float32))
     legacy_path = publish_manifest(root, legacy_encoder, [legacy_entry])
@@ -835,17 +868,17 @@ def test_prepare_cache_and_train_four_stages(tmp_path, monkeypatch):
     assert reused["windows_by_stage"] == [26, 26, 26, 8]
     path, manifest = load_manifest(prepared["manifest"])
     assert manifest["version"] == 4 and manifest["encoder"]["latent_channels"] == 96
-    assert manifest["encoder"]["encoding_revision"] == 4
+    assert manifest["encoder"]["encoding_revision"] == 5
     assert legacy_entry["shard"] not in {entry["shard"] for entry in manifest["episodes"]}
     _, legacy_manifest = load_manifest(legacy_path)
     with LatentWindows(root, legacy_manifest["episodes"], 1, latent_shape) as windows:
         assert (windows[0][0] == 1).all()
     assert all(Path(entry["file"]).parts[0] == "v4" for entry in manifest["episodes"])
-    with LatentWindows(path.parent, manifest["episodes"][:1], 4, (96, 1, 1, 1)) as windows:
+    with LatentWindows(path.parent, manifest["episodes"][:1], 4, latent_shape) as windows:
         bounds = [[0, 0, 0], [1, 1, 1]]
         np.testing.assert_allclose(windows[0][1][0], action_conditions(_command(6), _command(7), bounds))
         frames, conditions = windows[len(windows) - 1]
-        assert frames.shape == (24, 96, 1, 1, 1) and conditions.shape == (16, 2, 7)
+        assert frames.shape == (24, *latent_shape) and conditions.shape == (16, 2, 7)
         assert frames.dtype == np.float32
         np.testing.assert_allclose(np.mean(frames**2, axis=1), 1., atol=5e-3, rtol=0)
         np.testing.assert_allclose(conditions[0], action_conditions(_command(10), _command(11), bounds))
@@ -854,12 +887,14 @@ def test_prepare_cache_and_train_four_stages(tmp_path, monkeypatch):
         tail, tail_actions = windows.read_chunk(0, 16, 4, include_history=False)
         np.testing.assert_allclose(tail, frames[-4:])
         np.testing.assert_allclose(tail_actions, conditions[-4:])
-    with LatentWindows(path.parent, manifest["episodes"][:1], 4, (96, 1, 1, 1),
+    with LatentWindows(path.parent, manifest["episodes"][:1], 4, latent_shape,
                        settings={**settings, "stage4_rollout_steps": 17}) as windows:
         frames, actions = windows[len(windows) - 1]
         assert len(windows) == 4 and frames.shape[0] == 25 and actions.shape[0] == 17
         np.testing.assert_allclose(actions[-1], action_conditions(_command(25), _command(26), bounds))
     settings.update(manifest=prepared["manifest"], output=str(tmp_path / "stage1"), max_steps=1)
+    with pytest.raises(ValueError, match="encoding_revision: 5.*prepare-3dws-world-model"):
+        train({**settings, "manifest": str(legacy_path)}, 1)
     Path(prepared["packed_cache"]).rename(tmp_path / "packed-before-training")
     first = train(settings, 1)
     assert not first["latent_io"]["reused"]
@@ -871,7 +906,7 @@ def test_prepare_cache_and_train_four_stages(tmp_path, monkeypatch):
     interrupted = train({**second, "latent_residency": "mmap"}, 2, init_from=first["checkpoint"])
     assert interrupted["latent_io"]["residency"] == "mmap"
     state = torch.load(interrupted["checkpoint"], weights_only=True)
-    assert state["ranks"][0]["streams"] and state["ranks"][0]["streams"][0][1:] == (None, None)
+    assert state["ranks"][0]["streams"] and state["ranks"][0]["streams"][0][1:] == (None, None, None)
     with pytest.raises(ValueError, match="续训要求.*模型"):
         train({**second, "no_rope_heads": 1}, 2, resume="latest")
     continued = train({**second, "max_steps": 4}, 2, resume="latest")
@@ -879,7 +914,7 @@ def test_prepare_cache_and_train_four_stages(tmp_path, monkeypatch):
     baseline = train({**second, "output": str(tmp_path / "baseline"), "max_steps": 4},
                      2, init_from=first["checkpoint"])
     a, b = (torch.load(run["checkpoint"], weights_only=True) for run in (continued, baseline))
-    assert a["version"] == b["version"] == 15
+    assert a["version"] == b["version"] == 16
     assert {key: a["settings"][key] for key in architecture} == architecture
     assert a["progress"] == b["progress"]
     assert torch.equal(a["ranks"][0]["cpu_rng"], b["ranks"][0]["cpu_rng"])
@@ -888,16 +923,19 @@ def test_prepare_cache_and_train_four_stages(tmp_path, monkeypatch):
     assert a["scheduler"] == b["scheduler"]
     assert {int(value["step"]) for value in a["optimizer"]["state"].values()} == {3}
 
-    # 验证缺少 noise_ar_rho 或参数组数不匹配的旧 v15 检查点会被 --resume 拒绝，但可 load_model 和 --init-from。
-    legacy_contract = tmp_path / "legacy-v15-contract.pt"
-    legacy_state = torch.load(continued["checkpoint"], weights_only=True)
-    del legacy_state["settings"]["noise_ar_rho"]
-    torch.save(legacy_state, legacy_contract)
-    assert load_model(legacy_contract, "cpu") is not None
-    with pytest.raises(ValueError, match="续训要求"):
-        train({**second, "output": str(tmp_path / "resume-legacy-contract")}, 2, resume=legacy_contract)
+    legacy_checkpoint = tmp_path / "legacy-v15.pt"
+    legacy_state = torch.load(first["checkpoint"], weights_only=True)
+    legacy_state["version"] = 15
+    legacy_state["encoder"] = legacy_encoder
+    del legacy_state["settings"]["dynamic_voxel_alpha"]
+    torch.save(legacy_state, legacy_checkpoint)
+    assert load_model(legacy_checkpoint, "cpu").encoder_sha256 == legacy_encoder["sha256"]
+    with pytest.raises(ValueError, match="精确续训需要 v16"):
+        train(settings, 1, resume=legacy_checkpoint)
+    with pytest.raises(ValueError, match="阶段迁移需要 v16"):
+        train(second, 2, init_from=legacy_checkpoint)
 
-    legacy_single_group = tmp_path / "legacy-v15-single-group.pt"
+    legacy_single_group = tmp_path / "single-group.pt"
     single_state = torch.load(continued["checkpoint"], weights_only=True)
     single_state["optimizer"]["param_groups"] = [single_state["optimizer"]["param_groups"][0]]
     torch.save(single_state, legacy_single_group)
@@ -906,8 +944,10 @@ def test_prepare_cache_and_train_four_stages(tmp_path, monkeypatch):
     third_settings = {**settings, "output": str(tmp_path / "stage3")}
     partial = train(third_settings, 3, init_from=continued["checkpoint"])
     state = torch.load(partial["checkpoint"], weights_only=True)
-    assert state["ranks"][0]["streams"][0][1].shape == (8, 96, 1, 1, 1)
-    assert state["ranks"][0]["streams"][0][2].shape == (96, 1, 1, 1)
+    _, history, baseline, previous_target = state["ranks"][0]["streams"][0]
+    assert history.shape == (8, *latent_shape)
+    assert baseline.shape == previous_target.shape == latent_shape
+    assert not torch.equal(previous_target, baseline)
     assert state["optimizer"]["param_groups"][0]["initial_lr"] == pytest.approx(1.5e-4)
     third = train({**third_settings, "max_steps": 0}, 3, resume="latest")
     third_baseline = train({**third_settings, "output": str(tmp_path / "stage3-baseline"), "max_steps": 0},
@@ -931,7 +971,7 @@ def test_prepare_cache_and_train_four_stages(tmp_path, monkeypatch):
         patch.setattr(engine.EMA, "update", track_ema)
         interrupted = train({**fourth_settings, "max_steps": 3}, 4, init_from=third["checkpoint"])
         assert interrupted["epoch"] == 1 and caps == [1.0, 1.0, .2]
-        for override in ({"min_lr_ratio": 0.0}, {"fp32_ema_decay": .3}):
+        for override in ({"min_lr_ratio": 0.0}, {"fp32_ema_decay": .3}, {"dynamic_voxel_alpha": 0.0}):
             with pytest.raises(ValueError, match="续训要求.*训练日程"):
                 train({**fourth_settings, **override}, 4, resume="latest")
         fourth = train({**fourth_settings, "max_steps": 0}, 4, resume="latest")
@@ -964,10 +1004,10 @@ def test_prepare_cache_and_train_four_stages(tmp_path, monkeypatch):
         train({**long, "stage4_rollout_steps": 21}, 4, init_from=third["checkpoint"])
     model = load_model(fourth["checkpoint"], "cpu")
     assert model.encoder_sha256 == manifest["encoder"]["sha256"]
-    prediction, memory = model.forward_step(torch.zeros(1, 8, 96, 1, 1, 1), torch.zeros(1, 2, 7))
-    assert prediction.shape == (1, 96, 1, 1, 1)
+    prediction, memory = model.forward_step(torch.zeros(1, 8, *latent_shape), torch.zeros(1, 2, 7))
+    assert prediction.shape == (1, *latent_shape)
     assert prediction.isfinite().all()
-    assert memory[0].shape == (1, 1, architecture["dim"])
+    assert memory[0].shape == (1, 2, architecture["dim"])
     assert Path(fourth["checkpoint"]).with_name("metrics.jsonl").is_file()
 
     checkpoint = tmp_path / "different-encoder.pt"

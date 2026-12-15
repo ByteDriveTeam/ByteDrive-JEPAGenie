@@ -503,6 +503,7 @@ world3d_world_model:
   fp32_ema_decay: 0.99  # 配置的 FP32 尾部对 EMA 衰减率的上限，1 表示只用常规衰减
   weight_decay: 0.001
   clip_grad: 1.0
+  dynamic_voxel_alpha: 4.0  # 相邻真实 latent 的逐体素通道 RMS 差值系数，0 使用等权半 MSE
   noise_max: 0.25  # 阶段 2 的噪声标准差相对于体素通道 RMS 的比例上限
   noise_ramp_fraction: 0.25  # 线性升幅占计划优化步数的比例
   noise_ar_rho: 0.7  # 阶段 2 帧间 AR(1) 噪声自相关系数，0 退化为帧间独立白噪声，范围 [0, 1)

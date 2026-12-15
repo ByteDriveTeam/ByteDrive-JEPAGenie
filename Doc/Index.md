@@ -139,18 +139,18 @@
 - `src/model/world3d/encoder_decoder/__init__.py` — 导出点云自编码器、3DGS 渲染器及稠密解码结果。
 - `src/model/world3d/encoder_decoder/checks/__init__.py` — 校验点云、latent 与编解码工作区输入。
 - `src/model/world3d/encoder_decoder/sparse.py` — 实现双序 3D 莫顿序列化、10 维无特征分解局部几何特征、序列化局部注意力块、可复用稀疏规则表及体素池化和降采样。
-- `src/model/world3d/encoder_decoder/model.py` — 打包编码变长点云并共享同级稀疏规则表，生成逐体素 RMSNorm latent，经四级占用解码与逐体素 MLP 输出具 6D 旋转、STE 不透明度、SH 颜色与语义概率的 3DGS 场。
+- `src/model/world3d/encoder_decoder/model.py` — 打包编码变长点云、使用可学习空体素填充并生成逐体素 RMSNorm latent，经四级占用解码与逐体素 MLP 输出具 6D 旋转、STE 不透明度、SH 颜色与语义概率的 3DGS 场。
 - `src/model/world3d/encoder_decoder/renderer.py` — 将 3D Gaussian 场按需提升占用体素的训练渲染不透明度，并通过 gsplat 或纯 PyTorch EWA 渲染多视角 RGB、期望深度与语义概率。
 - `src/model/world3d/encoder_decoder/losses.py` — 计算 3DGS 逐类等权 RGB 与语义损失、辅助损失、前景 PSNR 与逐类 IoU 的统计，以及解码前潜空间去噪扰动。
 - `src/training/world3d/__init__.py` — 标识 3DWS 训练组件包。
 - `src/training/world3d/encoder_decoder/__init__.py` — 导出点云自编码器训练、设备选择和检查点加载接口。
 - `src/training/world3d/encoder_decoder/cloud_batches.py` — 管理点云与多视角帧的分块混洗、分布式采样、变长组批与并行预取。
-- `src/training/world3d/encoder_decoder/engine.py` — 管理 v15 分视图反传、相机抽样、混合精度、rank 0 诊断、跨批次与 rank 的评估汇总及训练目标 v11 的游标恢复。
-- `tests/world3d/test_encoder_decoder.py` — 验证 3DWS 编码、逐体素 GS MLP 和光栅化、逐类损失与前景评估、分视图反传、梯度诊断及 v15 确定性 CPU 续训。
+- `src/training/world3d/encoder_decoder/engine.py` — 管理 v16 分视图反传、相机抽样、混合精度、rank 0 诊断、跨批次与 rank 的评估汇总及训练目标 v11 的游标恢复。
+- `tests/world3d/test_encoder_decoder.py` — 验证 3DWS 编码、可学习空体素填充、逐体素 GS MLP 和光栅化、逐类损失与前景评估、分视图反传、梯度诊断及 v16 确定性 CPU 续训。
 
 ## 3DWS 动作条件预测器
 
-- `config/checks/world3d_world_model.py` — 定义阶段预测步数，校验预测器架构、流式训练及退火设置。
+- `config/checks/world3d_world_model.py` — 定义阶段预测步数，校验预测器架构、帧差权重、流式训练及退火设置。
 - `data/world3d/latent_windows.py` — 对齐命令和点云帧、发布逐回合 v4 缓存并构造连续窗口和批次。
 - `data/world3d/latent_pack.py` — 原子构建共享连续 latent 缓存，提供映射、常驻或页锁定组批。
 - `src/model/world3d/world_model/__init__.py` — 导出双臂动作条件预测器。
@@ -158,11 +158,11 @@
 - `src/model/world3d/world_model/model.py` — 实现全时空因果注意力（含 QK-Norm 与 FlexAttention 分派）、分轴 4D RoPE、Fourier 动作编码、两级记忆和 RMSNorm 预测头。
 - `src/training/precision.py` — 共享 FP32 算术作用域及保持有效批量的显存选批逻辑。
 - `src/training/world3d/world_model/__init__.py` — 导出离线编码、训练和推理加载接口。
-- `src/training/world3d/world_model/engine.py` — 管理离线编码与共享缓存、分布式四阶段训练、余弦下限、尾部 EMA、流式续训及选优。
+- `src/training/world3d/world_model/engine.py` — 管理离线编码与共享缓存、分布式四阶段训练、余弦下限、尾部 EMA、v16 流式续训及选优。
 - `src/training/world3d/world_model/latent_residency.py` — 估算可用内存并选择 CUDA、RAM 或内存映射驻留层级。
-- `src/training/world3d/world_model/rollout.py` — 实现教师强制、自回归、AR(1) 噪声与流形重归一化、分段反传、FP32 尾部判断及显存探测。
-- `src/training/world3d/world_model/stream.py` — 将连续轨迹切块，调度活跃流、微批和跨更新的模型状态。
-- `tests/world3d/test_world_model.py` — 验证预测器结构、FlexAttention 分派、v4 缓存、阶段 2 开环选优及含 FP32 尾部的 CPU 四阶段续训。
+- `src/training/world3d/world_model/rollout.py` — 实现教师强制、自回归、AR(1) 噪声与流形重归一化、帧差加权半 MSE、分段反传、FP32 尾部判断及显存探测。
+- `src/training/world3d/world_model/stream.py` — 将连续轨迹切块，调度活跃流、微批和跨更新的模型状态及上一真实 latent。
+- `tests/world3d/test_world_model.py` — 验证预测器结构、FlexAttention 分派、帧差加权、v4 缓存、阶段 2 开环选优及含 FP32 尾部的 CPU 四阶段续训。
 - `tests/world3d/test_training_io.py` — 验证连续缓存发布、读值、容量回退和点云多进程预取。
 - `tests/world3d/test_training_ddp.py` — 验证双进程分片、rank 0 梯度诊断、精确续训、EMA 检查点与衰减上限、阶段 2 开环汇总及余弦调度下限。
 
@@ -209,8 +209,8 @@
 
 - `Doc/models/meanflow-architecture.md` — 说明 MeanFlow v3 的骨干、局部编码、遮蔽、采样和训练损失。
 - `Doc/models/meanflow-training.md` — 说明训练窗口、离线标准化、精度退火、检查点与验证命令。
-- `Doc/models/3dws-autoencoder-reference.md` — 记录 v15 自编码器的 96 通道 latent 与 GS MLP 解码、训练目标 v11 和前景评估指标契约。
-- `Doc/models/3dws-predictor-reference.md` — 记录预测器的全时空注意力、架构配置、两级记忆和流式训练契约。
+- `Doc/models/3dws-autoencoder-reference.md` — 记录 v16 自编码器的空体素填充、96 通道 latent 与 GS MLP 解码、训练目标 v11 和前景评估指标契约。
+- `Doc/models/3dws-predictor-reference.md` — 记录预测器的全时空注意力、架构配置、两级记忆、帧差加权和流式训练契约。
 
 ## 性能报告技术文档
 

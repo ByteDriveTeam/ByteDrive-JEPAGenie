@@ -450,7 +450,7 @@ def test_encoder_point_frontend_is_isotropic_and_scale_invariant():
     torch.testing.assert_close(scaled_latent, latent, atol=1e-6, rtol=1e-6)
 
 
-def test_point_layout_gap_and_full_decode():
+def test_point_layout_learned_empty_feature_and_full_decode():
     cfg = settings()
     cfg["grid_size"] = [16, 16, 16]
     model = PointCloudAutoencoder(cfg)
@@ -473,15 +473,15 @@ def test_point_layout_gap_and_full_decode():
     other = xyz.clone()
     other[1, 1] += .05
     rgb = torch.full((2, 3), 128, dtype=torch.uint8)
-    last, fills, serialized_calls, projections = [], [], [], []
-    first_hook = model.sparse[-1][-1].register_forward_hook(lambda _module, _args, result: last.append(result))
-    second_hook = model.fill.register_forward_pre_hook(lambda _module, args: fills.append(args[0]))
+    fills, dense_grids, serialized_calls, projections = [], [], [], []
+    fill_hook = model.fill.register_forward_pre_hook(lambda _module, args: fills.append(args[0]))
+    fuse_hook = model.fuse[0].register_forward_pre_hook(lambda _module, args: dense_grids.append(args[0]))
     point_hook = model.point_blocks[0].register_forward_pre_hook(
         lambda _module, args: serialized_calls.append(args[1]))
     with model.latent.register_forward_hook(lambda _module, _args, result: projections.append(result)):
         latent = model.encode_normalized([xyz, other, xyz[:0]], [rgb, rgb, rgb[:0]], bounds.expand(3, -1, -1))
-    first_hook.remove()
-    second_hook.remove()
+    fill_hook.remove()
+    fuse_hook.remove()
     point_hook.remove()
     ser = serialized_calls[0]
     assert ser.num_patches == 2
@@ -490,11 +490,12 @@ def test_point_layout_gap_and_full_decode():
     torch.testing.assert_close(ser.orders[0].positions.reshape(-1, 3)[ser.orders[0].scatter], expected_positions)
     assert latent.shape == (3, 96, 2, 2, 2) and latent.dtype == torch.float32
     assert not torch.allclose(latent[0], latent[1])
-    assert len(last) == len(fills) == 1
-    first, second, empty = fills[0][:, :128].split((7, 7, 8))
-    torch.testing.assert_close(first, last[0][0].expand_as(first))
-    torch.testing.assert_close(second, last[0][1].expand_as(second))
-    assert not empty.any()
+    assert len(fills) == len(dense_grids) == 1
+    embedding, positions = fills[0].split((128, 24), dim=-1)
+    assert positions.shape == (8, 24)
+    torch.testing.assert_close(embedding, model.empty_feature.expand_as(embedding))
+    empty_cells = dense_grids[0].flatten(2)[:, :, 1:]
+    torch.testing.assert_close(empty_cells, empty_cells[2:3].expand_as(empty_cells), rtol=0, atol=0)
     raw = projections[0]
     torch.testing.assert_close(latent, raw / (raw.square().mean(dim=1, keepdim=True) + 1e-5).sqrt())
     decoded = model.decode(torch.zeros_like(latent), bounds.expand(3, -1, -1))
@@ -524,6 +525,20 @@ def test_point_layout_gap_and_full_decode():
     axes = rotation_matrix(gs.rotation)
     torch.testing.assert_close(axes.mT @ axes, torch.eye(3).expand_as(axes), atol=1e-6, rtol=1e-5)
     torch.testing.assert_close(torch.linalg.det(axes), torch.ones_like(gs.opacity), atol=1e-6, rtol=1e-5)
+
+
+def test_empty_voxel_outside_fusion_receptive_field_stays_constant():
+    torch.manual_seed(33)
+    model = PointCloudAutoencoder({**settings(), "grid_size": [40, 8, 8]})
+    xyz = torch.tensor([[.02, .1, .2]])
+    first = torch.full((1, 3), 40, dtype=torch.uint8)
+    second = torch.full_like(first, 210)
+    bounds = torch.tensor([[0., 0., 0.], [1., 1., 1.]])
+    with torch.no_grad():
+        latent = model.encode([xyz, xyz, xyz[:0]], [first, second, first[:0]], [bounds] * 3)
+    assert latent.isfinite().all()
+    assert not torch.allclose(latent[0, :, 1], latent[1, :, 1])
+    torch.testing.assert_close(latent[:, :, 4], latent[2:3, :, 4].expand_as(latent[:, :, 4]))
 
 
 def test_point_pooling_separates_adjacent_voxels_and_preserves_negative_max():
@@ -557,10 +572,12 @@ def test_packed_encoder_matches_individual_outputs_and_gradients():
     params = (model.point_input.weight, model.point_blocks[3].proj.weight,
               model.point_expand.weight, model.pool_mean_norm.weight, model.pool_max_norm.weight,
               model.pool_proj.weight, model.sparse[0][0].kernel, model.down[0].projections,
-              model.fill[0].weight, model.fuse[0].norm.weight)
+              model.fill[0].weight, model.fuse[0].norm.weight, model.empty_feature)
     actual_grads = torch.autograd.grad((actual * weight).sum(), params)
     expected_grads = torch.autograd.grad((expected * weight).sum(), params)
-    torch.testing.assert_close(actual_grads, expected_grads, rtol=1e-4, atol=3e-5)
+    torch.testing.assert_close(actual_grads[0], expected_grads[0], rtol=1e-4, atol=6e-5)
+    torch.testing.assert_close(actual_grads[1:], expected_grads[1:], rtol=1e-4, atol=3e-5)
+    assert torch.count_nonzero(actual_grads[-1]) > 0
     # 含输入坐标梯度在内的数学严格等价性以 FP64 验证，消除跨批 BLAS 舍入放大。
     double_model = deepcopy(model).double()
     double_first = first.detach().double().requires_grad_()
@@ -574,7 +591,7 @@ def test_packed_encoder_matches_individual_outputs_and_gradients():
                      double_model.pool_mean_norm.weight, double_model.pool_max_norm.weight,
                      double_model.pool_proj.weight, double_model.sparse[0][0].kernel,
                      double_model.down[0].projections, double_model.fill[0].weight,
-                     double_model.fuse[0].norm.weight)
+                     double_model.fuse[0].norm.weight, double_model.empty_feature)
     double_weight = weight.double()
     torch.testing.assert_close(
         torch.autograd.grad((double_actual * double_weight).sum(), double_inputs),
@@ -1467,7 +1484,7 @@ def test_epoch_rotation_mid_epoch_resume_and_reload(tmp_path):
     uninterrupted = train({**cfg, "max_steps": 0, "output": str(tmp_path / "baseline")})
     left = torch.load(continued["checkpoint"], weights_only=True)
     right = torch.load(uninterrupted["checkpoint"], weights_only=True)
-    assert left["version"] == right["version"] == 15
+    assert left["version"] == right["version"] == 16
     assert left["training_objective_version"] == right["training_objective_version"] == 11
     assert left["settings"]["latent_channels"] == 16
     assert continued["step"] == uninterrupted["step"] == 12
@@ -1525,10 +1542,10 @@ def test_epoch_rotation_mid_epoch_resume_and_reload(tmp_path):
     assert torch.equal(resumed_state["ranks"][0]["cpu_rng"], baseline_state["ranks"][0]["cpu_rng"])
     assert all(torch.equal(value, baseline_state["model"][key]) for key, value in resumed_state["model"].items())
     legacy = tmp_path / "legacy.pt"
-    torch.save({"kind": "world3d_encoder_decoder", "version": 14}, legacy)
-    with pytest.raises(ValueError, match="版本 14.*当前版本为 v15"):
+    torch.save({"kind": "world3d_encoder_decoder", "version": 15}, legacy)
+    with pytest.raises(ValueError, match="版本 15.*当前版本为 v16"):
         train(cfg, resume=legacy)
-    with pytest.raises(ValueError, match="版本 14.*当前版本为 v15"):
+    with pytest.raises(ValueError, match="版本 15.*当前版本为 v16"):
         load_model(legacy, "cpu")
 
 

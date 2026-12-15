@@ -173,7 +173,7 @@ class PointCloudAutoencoder(nn.Module):
     """仅用 RGB 点云学习逐体素 RMS 归一化的稠密 latent。"""
 
     # 离线缓存按推理编码实现区分分片。
-    encoding_revision = 4
+    encoding_revision = 5
 
     def __init__(self, settings):
         super().__init__()
@@ -200,6 +200,7 @@ class PointCloudAutoencoder(nn.Module):
         )
         self.down = nn.ModuleList(SparseDownsample(a, b) for a, b in zip(encoder_channels, encoder_channels[1:]))
         coarsest = encoder_channels[-1]
+        self.empty_feature = nn.Parameter(torch.zeros(coarsest))
         self.fill = nn.Sequential(nn.Linear(coarsest + position_dim, coarsest), nn.GELU(),
                                   nn.Linear(coarsest, coarsest))
         self.fuse = nn.ModuleList(FuseBlock(coarsest) for _ in range(3))
@@ -273,14 +274,9 @@ class PointCloudAutoencoder(nn.Module):
             features = xyz.new_empty((0, self.latent.in_channels))
         size = self.sizes[-1]
         count = math.prod(size)
-        gap = mean_by_index(features, keys // count, batch_size)
-        empty = torch.ones(batch_size * count, device=xyz.device, dtype=torch.bool)
-        empty[keys] = False
-        empty_keys = torch.where(empty)[0]
-        positions = self._position(voxel_centers(size, xyz)[empty_keys % count])
-        fill = self.fill(torch.cat((gap[empty_keys // count], positions), dim=-1))
-        dense = features.new_zeros((batch_size * count, features.shape[1])).index_copy(0, keys, features)
-        dense = dense.index_copy(0, empty_keys, fill.to(dense.dtype))
+        positions = self._position(voxel_centers(size, xyz))
+        fill = self.fill(torch.cat((self.empty_feature.expand(count, -1), positions), dim=-1))
+        dense = fill.to(features.dtype).repeat(batch_size, 1).index_copy_(0, keys, features)
         return dense.view(batch_size, *size, features.shape[1]).movedim(-1, 1)
 
     def encode_normalized(self, xyz, rgb, bounds, profile=None):

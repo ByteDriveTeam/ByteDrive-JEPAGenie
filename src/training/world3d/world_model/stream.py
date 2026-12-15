@@ -1,4 +1,4 @@
-"""安排同轨迹连续训练块，并在微批之间传递分离的高级状态。
+"""安排同轨迹连续训练块，并在微批间传递高级状态和相邻帧监督所需的真实 latent。
 
 模块: src/training/world3d/world_model/stream.py
 依赖: numpy, torch, config, data.world3d
@@ -67,7 +67,8 @@ class StreamSchedule:
 
 
 def stream_group(model, dataset, group, active, microbatch, device, precision, tbptt_steps, *,
-                 teacher_forcing, training=False, augment=None, group_by_age=False, group_targets=None, forward=None):
+                 teacher_forcing, dynamic_voxel_alpha, training=False, augment=None, group_by_age=False,
+                 group_targets=None, forward=None):
     """运行一轮流，按步长和状态是否就绪组合微批。"""
     buckets = defaultdict(list)
     for lane, chunk in group.items():
@@ -97,17 +98,22 @@ def stream_group(model, dataset, group, active, microbatch, device, precision, t
                 history, targets = frames[:, :HISTORY_FRAMES], frames[:, HISTORY_FRAMES:]
             else:
                 history, targets = torch.stack([state[1] for state in states]), frames
-            baseline = None
+            baseline = previous_target = None
             if not teacher_forcing:
                 baseline = torch.stack([state[2] for state in states]) if warm else history[:, -1]
+                if warm:
+                    previous_target = torch.stack([state[3] for state in states])
             totals, memory, history = rollout(model, history, targets, actions, precision, group_targets,
                                               teacher_forcing=teacher_forcing, augment=augment,
-                                              tbptt_steps=tbptt_steps, memory=memory, baseline=baseline, forward=forward)
+                                              tbptt_steps=tbptt_steps, dynamic_voxel_alpha=dynamic_voxel_alpha,
+                                              memory=memory, baseline=baseline, previous_target=previous_target,
+                                              forward=forward)
             reports.append((chunks, totals))
             for index, (lane, chunk) in enumerate(zip(batch, chunks, strict=True)):
                 if chunk.continues:
                     # 独立存储各位置，避免一个切片让整批状态继续驻留。
                     next_active[lane] = (tuple(value[index].clone() for value in memory),
                                          None if teacher_forcing else history[index].clone(),
-                                         None if baseline is None else baseline[index].clone())
+                                         None if baseline is None else baseline[index].clone(),
+                                         None if teacher_forcing else targets[index, -1].clone())
     return reports, next_active

@@ -20,6 +20,7 @@ from config.checks.world3d_world_model import HISTORY_FRAMES, STAGE_COUNT, TEACH
 from data.world3d.latent_pack import PackedLatents, ensure_pack
 from data.world3d.latent_windows import LatentWindows, cache_episode, load_manifest, publish_manifest
 from data.world3d.point_clouds import cloud_episodes, split_episode_groups
+from src.model.world3d.encoder_decoder import PointCloudAutoencoder
 from src.model.world3d.world_model import WorldModel
 from src.training.checkpoints import (EMA, output_lock as _lock_output, recover_best, restore_rng, rng_state,
                                       save_checkpoint, seed_torch, update_best)
@@ -35,8 +36,8 @@ from .rollout import calibrate_batch, epoch_precision, in_fp32_tail, noisy_histo
 from .stream import StreamSchedule, stream_group
 
 
-VERSION = 15
-INFERENCE_VERSIONS = (VERSION,)
+VERSION = 16
+INFERENCE_VERSIONS = (15, VERSION)
 KIND = "world3d_world_model"
 MODEL_SETTINGS = ("layers", "rope_base", "dim", "heads", "ffn_mult", "film_hidden", "no_rope_heads")
 STAGE2_VALIDATION_STEPS = 16
@@ -183,6 +184,7 @@ def _evaluate_schedule(model, validation, schedule, batch_size, device, precisio
         for group in schedule.groups(settings["seed"]):
             reports, active = stream_group(model, validation, _local_group(group, run), active, batch_size,
                                            device, precision, settings["tbptt_steps"],
+                                           dynamic_voxel_alpha=settings["dynamic_voxel_alpha"],
                                            teacher_forcing=teacher_forcing)
             _accumulate(reports, totals, counts)
     values, counts = _global_totals(totals, counts, run)
@@ -208,6 +210,7 @@ def _evaluate_long(model, validation, batch_size, device, precision, settings, r
         for group in schedule.groups(settings["seed"]):
             reports, active = stream_group(model, validation, _local_group(group, run), active, batch_size,
                                            device, precision, settings["tbptt_steps"],
+                                           dynamic_voxel_alpha=settings["dynamic_voxel_alpha"],
                                            teacher_forcing=False, group_by_age=True)
             for chunks, losses in reports:
                 age = chunks[0].age
@@ -226,8 +229,9 @@ def _evaluate_long(model, validation, batch_size, device, precision, settings, r
 def _move_streams(active, device):
     return {lane: (tuple(value.to(device) for value in memory),
                    None if history is None else history.to(device),
-                   None if baseline is None else baseline.to(device))
-            for lane, (memory, history, baseline) in active.items()}
+                   None if baseline is None else baseline.to(device),
+                   None if previous_target is None else previous_target.to(device))
+            for lane, (memory, history, baseline, previous_target) in active.items()}
 
 
 def _save(output, model, ema, optimizer, scheduler, contract, progress, active, run):
@@ -259,10 +263,11 @@ def _resume_contract(settings, stage, horizon, path, manifest, splits, run):
     # 精度和噪声复用原阶段的轮数及有效批量。
     runtime = ("seed", "epochs", "batch_size", "accumulation_steps", "learning_rate", "weight_decay",
                "clip_grad", "precision", "fp32_epochs", "adaptive_batch", "memory_fraction",
-               "noise_max", "noise_ramp_fraction", "noise_ar_rho", "tbptt_steps", "stream_chunks", "stream_non_overlapping",
+               "noise_max", "noise_ramp_fraction", "noise_ar_rho", "dynamic_voxel_alpha", "tbptt_steps",
+               "stream_chunks", "stream_non_overlapping",
                "latent_cache_dtype", "activation_checkpointing", "warmup_fraction", "ema_decay",
                "stage_learning_rate_scales")
-    # 零下限与未启用的尾部上限沿用原日程，兼容对应的旧 v15 续训契约。
+    # 只有生效的学习率下限和尾部 EMA 上限参与续训校验。
     if settings["min_lr_ratio"]:
         runtime += ("min_lr_ratio",)
     if settings["fp32_epochs"][stage - 1] and settings["fp32_ema_decay"] < settings["ema_decay"]:
@@ -282,9 +287,10 @@ def _restore(checkpoint, resume, contract, model, optimizer, scheduler, run):
     if checkpoint is None:
         return progress, {}, None
     state = _load(checkpoint)
+    if state["version"] != VERSION:
+        operation = "精确续训" if resume is not None else "阶段迁移"
+        raise ValueError(f"{operation}需要 v{VERSION} 检查点: {checkpoint}")
     if resume is not None:
-        if state["version"] != VERSION:
-            raise ValueError(f"精确续训需要 v{VERSION} 检查点: {checkpoint}")
         if any(state.get(key) != value for key, value in contract.items()):
             raise ValueError("续训要求同一阶段、步数、设备类型、模型、训练日程、选优规则、world size、缓存及划分")
         if len(state["optimizer"]["param_groups"]) != len(optimizer.param_groups):
@@ -332,6 +338,7 @@ def _train_epoch(model, forward, ema, optimizer, scheduler, training, schedule, 
         with run.check_local(), forward.no_sync():
             reports, active = stream_group(model, training, _local_group(group, run), active, microbatch,
                                            device, precision, settings["tbptt_steps"], teacher_forcing=teacher_forcing,
+                                           dynamic_voxel_alpha=settings["dynamic_voxel_alpha"],
                                            training=True, augment=augment, forward=forward,
                                            group_targets=sum(chunk.steps for chunk in group.values()))
         totals = torch.zeros(2, training.horizon, device=device, dtype=torch.float64)
@@ -368,12 +375,16 @@ def train(settings, stage, resume=None, init_from=None):
 
 def _train(settings, stage, resume, init_from, run):
     path, manifest = load_manifest(settings["manifest"])
+    encoder = manifest["encoder"]
+    revision = PointCloudAutoencoder.encoding_revision
+    if encoder.get("encoding_revision") != revision:
+        raise ValueError(f"训练需要 encoding_revision: {revision} 的 latent manifest，"
+                         f"请用当前编码器运行 prepare-3dws-world-model: {path}")
     splits = split_episode_groups(manifest["episodes"], settings["validation_fraction"], settings["seed"])
     output = project_path(settings["output"])
     device = run.device
     horizon = rollout_steps(settings)[stage - 1]
     contract = _resume_contract(settings, stage, horizon, path, manifest, splits, run)
-    encoder = manifest["encoder"]
     shape = (encoder["latent_channels"], *encoder["grid_size"])
     seed_torch(settings["seed"] + run.rank, device)
     model = _model(settings, encoder, activation_checkpointing=settings["activation_checkpointing"]).to(device)
