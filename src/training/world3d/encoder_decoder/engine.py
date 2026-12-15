@@ -1,4 +1,4 @@
-"""训练 3DWS 点云自编码器，以多视角 3DGS 可微渲染监督并支持精确续训。
+"""训练 3DWS 点云自编码器，汇总多视角评估指标并支持精确续训。
 
 模块: src/training/world3d/encoder_decoder/engine.py
 依赖: torch, config, data.world3d, src.model.world3d.encoder_decoder, src.training, .cloud_batches
@@ -18,7 +18,8 @@ from config import project_path
 from data.world3d import ViewCloudFrames, split_view_episodes
 from src.model.world3d.encoder_decoder import PointCloudAutoencoder
 from src.model.world3d.encoder_decoder.losses import (RenderTargets, augmented_view, consistency_loss,
-                                                      perturb_latent, reconstruction_terms, scheduled_loss_weights)
+                                                      perturb_latent, reconstruction_terms, scheduled_loss_weights,
+                                                      summarize_render_metrics)
 from src.training.checkpoints import (EMA, output_lock, recover_best, restore_rng, rng_state, save_checkpoint,
                                       seed_torch, update_best)
 from src.training.checks import require_cuda_bf16
@@ -33,7 +34,7 @@ from .cloud_batches import SAMPLING_KEYS, CloudOrder, cloud_loader
 
 VERSION = 14
 INFERENCE_VERSIONS = (VERSION,)
-TRAINING_OBJECTIVE_VERSION = 10
+TRAINING_OBJECTIVE_VERSION = 11
 
 
 def select_device(name):
@@ -236,14 +237,15 @@ def _evaluate(model, loader, settings, run):
     return _global_metrics(totals, len(loader.dataset), run)
 
 
-def _global_metrics(totals, count, run):
-    def average(parts):
-        combined = {}
-        for part in parts:
-            _accumulate(combined, part, 1)
-        return {name: value / count for name, value in combined.items()}
+def _summarize_metrics(parts, count):
+    combined = {}
+    for part in parts:
+        _accumulate(combined, part, 1)
+    return summarize_render_metrics({name: value / count for name, value in combined.items()})
 
-    return run.primary(average, run.gather(totals))
+
+def _global_metrics(totals, count, run):
+    return run.primary(_summarize_metrics, run.gather(totals), count)
 
 
 def _checkpoint(path, model, ema, optimizer, scheduler, settings, manifest, progress, sampling, run):
@@ -268,15 +270,12 @@ def _write_metrics(output, progress, ranks):
     temporary = path.with_suffix(".tmp")
     rows = list(progress["history"])
     if progress["cursor"] and (not rows or rows[-1].get("step") != progress["step"]):
-        totals = {}
-        for local in ranks:
-            _accumulate(totals, local["totals"], 1)
         rows.append({"epoch": progress["epoch"] + 1, "step": progress["step"], "partial": True,
                      "learning_rate": progress["learning_rate"], "precision": progress["precision"],
                      "loss_weights": progress.get("loss_weights"),
                      "grad_norms": progress.get("grad_norms"),
                      "opacity_diagnostics": progress.get("opacity_diagnostics"),
-                     "train": {name: value / progress["cursor"] for name, value in totals.items()},
+                     "train": _summarize_metrics((local["totals"] for local in ranks), progress["cursor"]),
                      "validation": progress["partial_validation"]})
     temporary.write_text("".join(json.dumps(row, allow_nan=False) + "\n" for row in rows), encoding="utf-8")
     temporary.replace(path)

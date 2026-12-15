@@ -310,3 +310,12 @@ Windows、Python 3.12、PyTorch 2.15 CPU 读取基准。使用 128 个独立 HDF
 - 覆盖不透明度课程的首步、中段和目标权重、日志中活跃计数与偏置分位数、诊断开关的优化器状态等价性、v10 精确续训及 v9 EMA 推理兼容性。
 
 CUDA `gsplat`、默认规模下的渲染开销及真实数据长程训练中的槽位存活率待验证。
+
+### 训练目标 v11 逐类监督与前景评估
+
+项目虚拟环境执行 `pytest -q -p no:cacheprovider tests/world3d tests/test_config_loading.py -k 'not gsplat_matches_torch_reference'`，CPU 路径 209 项通过，CUDA 对齐测试 1 项排除，耗时 156.40 秒。覆盖双进程 CPU/Gloo 回归、v11 精确续训与 v10 检查点的 v14 EMA 推理加载。
+
+- **CPU 合成回归。** 在背景和桌面合占 95% 的两相机样本上，检查 RGB L1、SSIM 和语义 NLL 的逐类归约及 RGB、语义梯度。只预测背景和桌面的合成输出达到 95% 整图准确率，物体和左右臂 IoU 均为 `0`。用不同像素数和不同帧数的分片验证前景 PSNR、逐类 IoU，以及空前景和空并集的 JSON `null`。
+- **实采归档 CPU 冒烟。** 读取 `output/3dws-encoder-decoder-cpu-final/episodes/cloth-godot.h5` 第 0 帧的 `front_left` 和 `front_right`，使用 `64×36` 渲染、`16×16×8` 网格和每体素 4 个 Gaussian。随机初始化模型的一次训练前反向得到有限的损失及 `point_input`、`decoder_input` 和 `splat_head` 非零梯度。随后验证的整图 PSNR 为 15.15 dB，物体和双臂前景 PSNR 为 10.72 dB。左右臂和物体 IoU 分别为 0.0969、0.0127 和 0.0442。
+
+CUDA 光栅化、默认网格规模下的吞吐和真实数据长程收敛待验证。

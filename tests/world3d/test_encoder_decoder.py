@@ -1,4 +1,4 @@
-"""验证 3DWS 打包编码、多视角 3DGS 渲染监督、分图反传和断点恢复。
+"""验证 3DWS 打包编码、逐类渲染监督与评估、分图反传和断点恢复。
 
 模块: tests/world3d/test_encoder_decoder.py
 依赖: pytest, numpy, torch, config, data, src.model, src.training
@@ -38,7 +38,7 @@ from src.model.world3d.encoder_decoder.sparse import (LOCAL_GEOM_DIM, POINT_PATC
 from src.training.world3d.encoder_decoder import load_model, train
 from src.training.distributed import DistributedRun
 from src.training.world3d.encoder_decoder.cloud_batches import cloud_loader
-from src.training.world3d.encoder_decoder.engine import _evaluate, _step
+from src.training.world3d.encoder_decoder.engine import _accumulate, _evaluate, _step, _summarize_metrics, _write_metrics
 from src.world3d.points import DepthCloud
 
 
@@ -1079,6 +1079,93 @@ def test_nonblack_background_seg_masking_consistency():
     assert terms["depth"].item() == pytest.approx(0.0, abs=1e-6)
     assert metrics["seg_acc"].item() == pytest.approx(1.0, abs=1e-6)
     assert metrics["rgb_psnr"].item() >= 79.0
+    summary = _summarize_metrics([{name: value.item() for name, value in metrics.items()}], 1)
+    assert summary["rgb_psnr_foreground"] is None
+    assert summary["seg_iou_background"] == 1.0
+    assert summary["seg_iou_object"] is None
+
+
+def test_rgb_and_seg_balance_classes_for_loss_and_gradients(monkeypatch):
+    cfg = {**settings(), "ssim_weight": 0.0}
+    model = PointCloudAutoencoder(cfg)
+    views = _synthetic_views(size=(50, 1), num_cams=2)
+    seg = views["seg"] = torch.tensor([0] * 60 + [1] * 35 + [2] * 2 + [3] * 2 + [4]).reshape(2, 1, 50)
+    gt_rgb = views["rgb"] * (seg > 0)[..., None]
+    errors = torch.tensor([0.05, 0.1, 0.2, 0.3, 0.4])
+    rgb = (gt_rgb + errors[seg][..., None]).requires_grad_()
+    logits = torch.zeros((*seg.shape, 5), requires_grad=True)
+    probs = logits.softmax(dim=-1)
+    rendered = RenderedViews(rgb, views["depth"], probs[..., 1:], 1.0 - probs[..., 0])
+    monkeypatch.setattr(losses, "render_gaussians", lambda *args, **kwargs: rendered)
+    target = RenderTargets(torch.empty(0, 3), torch.empty(0, 3, dtype=torch.uint8), model.sizes, UNIT_BOUNDS, views)
+    with torch.no_grad():
+        outputs = model.decode(torch.zeros(1, cfg["latent_channels"], 1, 1, 1), UNIT_BOUNDS[None])
+
+    terms, _ = reconstruction_terms(outputs, [target], cfg)
+    assert terms["rgb"].item() == pytest.approx(errors.mean().item())
+    assert terms["seg"].item() == pytest.approx(math.log(5.0))
+    rgb_grad, seg_grad = torch.autograd.grad(terms["rgb"] + terms["seg"], (rgb, logits))
+    true_logit_grad = seg_grad.gather(-1, seg[..., None]).squeeze(-1)
+    for class_id in range(5):
+        assert rgb_grad[seg == class_id].sum().item() == pytest.approx(1 / 5)
+        assert true_logit_grad[seg == class_id].sum().item() == pytest.approx(-0.8 / 5)
+
+    # 高度为 1 时 SSIM 窗口退化为单像素，便于独立验证归约权重。
+    terms, _ = reconstruction_terms(outputs, [target], {**cfg, "ssim_weight": 1.0})
+    tgt = torch.tensor([0.0, 0.5, 0.5, 0.5, 0.5])
+    pred = tgt + errors
+    ssim = (2 * pred * tgt + 0.01**2) / (pred.square() + tgt.square() + 0.01**2)
+    assert terms["rgb"].item() == pytest.approx((1.0 - ssim).mean().item())
+
+
+def test_render_metrics_pool_foreground_error_and_class_unions(monkeypatch, tmp_path):
+    cfg = settings()
+    model = PointCloudAutoencoder(cfg)
+    with torch.no_grad():
+        outputs = model.decode(torch.zeros(1, cfg["latent_channels"], 1, 1, 1), UNIT_BOUNDS[None])
+
+    def statistics(labels, predictions, object_error=0.0):
+        views = _synthetic_views(size=(len(labels), 1), num_cams=1)
+        seg = views["seg"] = torch.tensor(labels).reshape(1, 1, -1)
+        rgb = views["rgb"] * (seg > 0)[..., None] + object_error * (seg == 4)[..., None]
+        probs = F.one_hot(torch.tensor(predictions).reshape_as(seg), 5).float()
+        rendered = RenderedViews(rgb, views["depth"], probs[..., 1:], 1.0 - probs[..., 0])
+        monkeypatch.setattr(losses, "render_gaussians", lambda *args, **kwargs: rendered)
+        target = RenderTargets(torch.empty(0, 3), torch.empty(0, 3, dtype=torch.uint8), model.sizes, UNIT_BOUNDS, views)
+        _, metrics = reconstruction_terms(outputs, [target], cfg)
+        return {name: value.item() for name, value in metrics.items()}
+
+    first = statistics([0] * 60 + [1] * 35 + [2] * 2 + [3] * 2 + [4], [0] * 60 + [1] * 40, 0.2)
+    first_metrics = _summarize_metrics([first], 1)
+    assert first_metrics["seg_acc"] == pytest.approx(0.95)
+    assert first_metrics["rgb_psnr"] == pytest.approx(-10.0 * math.log10(0.2**2 / 100))
+    assert first_metrics["rgb_psnr_foreground"] == pytest.approx(-10.0 * math.log10(0.2**2 / 5))
+    assert first_metrics["seg_iou_background"] == 1.0
+    assert first_metrics["seg_iou_table"] == 35 / 40
+    assert all(first_metrics[f"seg_iou_{name}"] == 0.0 for name in ("left_arm", "right_arm", "object"))
+
+    second = statistics([4], [4], 0.4)
+    third = statistics([0, 0], [0, 4])
+    empty_foreground = _summarize_metrics([third], 1)
+    assert empty_foreground["rgb_psnr_foreground"] is None
+    assert empty_foreground["seg_iou_left_arm"] is None
+    assert empty_foreground["seg_iou_object"] == 0.0
+
+    # 验证不同像素数与 rank 帧数下，先汇总分子分母再计算指标。
+    second_rank = {}
+    for stats in (second, third):
+        _accumulate(second_rank, stats, 1)
+    from_ranks = _summarize_metrics([first, second_rank], 3)
+    assert from_ranks == pytest.approx(_summarize_metrics([first, second, third], 3))
+    assert from_ranks["rgb_psnr_foreground"] == pytest.approx(-10.0 * math.log10((0.2**2 + 0.4**2) / 6))
+    assert from_ranks["seg_iou_object"] == pytest.approx(1 / 3)
+    assert from_ranks["seg_iou_background"] == pytest.approx(61 / 62)
+
+    progress = {"history": [], "epoch": 0, "cursor": 1, "step": 1, "learning_rate": 0.01,
+                "precision": "fp32", "partial_validation": empty_foreground}
+    _write_metrics(tmp_path, progress, [{"totals": third}])
+    row = json.loads((tmp_path / "metrics.jsonl").read_text(encoding="utf-8"))
+    assert row["train"] == row["validation"] == empty_foreground
 
 
 def test_serialized_point_block_padding_invariance_rope_and_decay():
@@ -1366,7 +1453,7 @@ def test_epoch_rotation_mid_epoch_resume_and_reload(tmp_path):
     left = torch.load(continued["checkpoint"], weights_only=True)
     right = torch.load(uninterrupted["checkpoint"], weights_only=True)
     assert left["version"] == right["version"] == 14
-    assert left["training_objective_version"] == right["training_objective_version"] == 10
+    assert left["training_objective_version"] == right["training_objective_version"] == 11
     assert left["settings"]["latent_channels"] == 16
     assert continued["step"] == uninterrupted["step"] == 12
     assert all(torch.equal(tensor, right["model"][name]) for name, tensor in left["model"].items())
@@ -1379,6 +1466,7 @@ def test_epoch_rotation_mid_epoch_resume_and_reload(tmp_path):
     logs = [json.loads(line) for line in (resume_dir / "metrics.jsonl").read_text().splitlines()]
     assert [row["epoch"] for row in logs] == list(range(1, 7))
     assert all(row["validation"]["rgb"] >= 0 for row in logs)
+    assert all("rgb_psnr_foreground" in row["validation"] and "seg_iou_object" in row["train"] for row in logs)
     best = torch.load(continued["best_checkpoint"], weights_only=True)
     assert best["progress"]["history"][-1]["validation"]["total"] == min(row["validation"]["total"] for row in logs)
     with ViewCloudFrames(best["manifest"]["validation"], render_size=cfg["render_size"]) as validation:
@@ -1391,8 +1479,7 @@ def test_epoch_rotation_mid_epoch_resume_and_reload(tmp_path):
     assert (model.decode(torch.zeros(1, 16, 1, 1, 1), torch.tensor([bounds])).gaussians.opacity.shape
             == (1, 8, 8, 8, 2))
     previous_objective = tmp_path / "previous_objective.pt"
-    left["training_objective_version"] = 9
-    del left["settings"]["loss_curriculum"]["start_scales"]["opacity"]
+    left["training_objective_version"] = 10
     torch.save(left, previous_objective)
     assert load_model(previous_objective, "cpu").decoder_input.in_channels == 16
     with pytest.raises(ValueError, match="训练目标与当前版本不兼容"):

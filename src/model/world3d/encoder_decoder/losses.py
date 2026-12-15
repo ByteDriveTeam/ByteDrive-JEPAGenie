@@ -1,9 +1,10 @@
-"""以多视角 3DGS 可微渲染（RGB + 期望深度 + 语义单纯形）、四级辅助占用、不透明度稀疏与双视图一致性监督自编码器。
+"""计算 3DGS 逐类等权重建、辅助损失与多视角评估统计。
 
 模块: src/model/world3d/encoder_decoder/losses.py
-依赖: torch, .model, .renderer, .sparse
+依赖: torch, data.world3d, .model, .renderer, .sparse
 读取配置: world3d_encoder_decoder
-对外接口: RenderTargets, PointTargets, scheduled_loss_weights, ssim_loss, reconstruction_terms, consistency_loss, augmented_view, perturb_latent
+对外接口: RenderTargets, PointTargets, scheduled_loss_weights, ssim_loss, reconstruction_terms,
+         summarize_render_metrics, consistency_loss, augmented_view, perturb_latent
 """
 
 import math
@@ -11,9 +12,14 @@ import math
 import torch
 from torch.nn import functional as F
 
+from data.world3d import FOREGROUND_SEMANTIC_NAMES
+
 from .model import normalize_latent, normalize_xyz
 from .renderer import render_gaussians
 from .sparse import flat_index, voxel_coordinates
+
+
+_SEMANTIC_NAMES = ("background", *FOREGROUND_SEMANTIC_NAMES)
 
 
 class RenderTargets:
@@ -62,8 +68,8 @@ def _gaussian_window(window_size, channels, device, dtype):
     return kernel_2d.expand(channels, 1, window_size, window_size).contiguous()
 
 
-def ssim_loss(predicted, target, window_size=11):
-    """在 FP32 中计算 [N,H,W,3] 图像的 1 - SSIM 损失，自适应小尺寸测试图像。"""
+def ssim_loss(predicted, target, window_size=11, *, pixel_weights=None):
+    """计算 [N,H,W,3] 图像的 1 - SSIM，可按归一化的窗口中心权重求和。"""
     img1 = predicted.float().movedim(-1, 1)
     img2 = target.float().movedim(-1, 1)
     _, channels, height, width = img1.shape
@@ -85,6 +91,8 @@ def ssim_loss(predicted, target, window_size=11):
     numerator = (2.0 * mu1_mu2 + c1) * (2.0 * sigma12 + c2)
     denominator = (mu1_sq + mu2_sq + c1) * (sigma1_sq + sigma2_sq + c2)
     ssim_map = numerator / denominator.clamp_min(1e-12)
+    if pixel_weights is not None:
+        return ((1.0 - ssim_map).mean(dim=1) * pixel_weights).sum()
     return (1.0 - ssim_map).mean()
 
 
@@ -110,7 +118,7 @@ def _occupancy_loss(prediction, label, focal_gamma, dice_weight):
 
 def reconstruction_terms(decoded, targets, settings, profile=None, *, training=False, backend="auto",
                          camera_indices=None):
-    """计算多视角 3DGS 渲染损失（RGB/Depth/Seg）、四级辅助占用与稀疏不透明度损失。"""
+    """计算多视角损失及逐帧平均统计，带下划线的统计量用于跨批次汇总。"""
     del profile
     fields = decoded.gaussians
     gamma = settings["occupancy_focal_gamma"]
@@ -140,6 +148,9 @@ def reconstruction_terms(decoded, targets, settings, profile=None, *, training=F
 
     rgb_losses, depth_losses, seg_losses = [], [], []
     psnrs, depth_maes, seg_accs = [], [], []
+    foreground_errors, foreground_values = [], []
+    seg_intersections, seg_unions = [], []
+    class_ids = torch.arange(len(_SEMANTIC_NAMES), device=fields.opacity.device)
 
     for item, target in enumerate(targets):
         views = target.views
@@ -169,18 +180,26 @@ def reconstruction_terms(decoded, targets, settings, profile=None, *, training=F
             recovery_voxels=target.occupied[-1] if training else None,
         )
 
-        fg_mask = (cam_seg > 0)[..., None].float()
-        fg_rgb = cam_rgb * fg_mask
+        class_masks = cam_seg[..., None] == class_ids
+        class_counts = class_masks.sum(dim=(0, 1, 2))
+        present_classes = (class_counts > 0).sum()
+        class_weights = class_counts.clamp_min(1).float().reciprocal() / present_classes.clamp_min(1)
+        pixel_weights = class_weights[cam_seg]
+
+        scene_mask = (cam_seg > 0)[..., None].float()
+        scene_rgb = cam_rgb * scene_mask
         if training and settings["random_background"]:
             bg = torch.rand((num_cams, 1, 1, 3), device=cam_rgb.device, dtype=torch.float32)
             pred_rgb = rendered.rgb + (1.0 - rendered.alpha[..., None]) * bg
-            gt_rgb = fg_rgb + (1.0 - fg_mask) * bg
+            gt_rgb = scene_rgb + (1.0 - scene_mask) * bg
         else:
             pred_rgb = rendered.rgb
-            gt_rgb = fg_rgb
+            gt_rgb = scene_rgb
 
-        l1 = (pred_rgb - gt_rgb).abs().mean()
-        rgb_loss = (1.0 - ssim_w) * l1 + ssim_w * ssim_loss(pred_rgb, gt_rgb) if ssim_w > 0 else l1
+        rgb_loss = ((pred_rgb - gt_rgb).abs().mean(dim=-1) * pixel_weights).sum()
+        if ssim_w > 0:
+            ssim = ssim_loss(pred_rgb, gt_rgb, pixel_weights=pixel_weights)
+            rgb_loss = (1.0 - ssim_w) * rgb_loss + ssim_w * ssim
         rgb_losses.append(rgb_loss)
 
         depth_mask = cam_valid & (cam_seg > 0) & (rendered.alpha.detach() > 1e-4) & (rendered.depth.detach() > 0.0)
@@ -197,15 +216,24 @@ def reconstruction_terms(decoded, targets, settings, profile=None, *, training=F
         bg_prob = (1.0 - rendered.alpha).clamp(0.0, 1.0)[..., None]
         probs = torch.cat((bg_prob, rendered.semantic.clamp_min(0.0)), dim=-1)
         target_prob = probs.gather(-1, cam_seg[..., None]).squeeze(-1)
-        seg_losses.append(-target_prob.clamp_min(1e-6).log().mean())
+        seg_losses.append((-target_prob.clamp_min(1e-6).log() * pixel_weights).sum())
 
         with torch.no_grad():
-            psnrs.append(-10.0 * (rendered.rgb - fg_rgb).square().mean().clamp_min(1e-8).log10())
+            squared_error = (rendered.rgb - scene_rgb).square()
+            psnrs.append(-10.0 * squared_error.mean().clamp_min(1e-8).log10())
+            # 工作前景使用真值中的双臂与物体，桌面仍属于渲染场景。
+            foreground = cam_seg > 1
+            foreground_errors.append((squared_error.sum(dim=-1) * foreground).sum().double())
+            foreground_values.append(foreground.sum() * squared_error.shape[-1])
             if depth_mask.any():
                 depth_maes.append((rendered.depth[depth_mask] - cam_depth[depth_mask]).abs().mean() * 1000.0)
             else:
                 depth_maes.append(rendered.depth.new_zeros(()))
-            seg_accs.append((probs.argmax(-1) == cam_seg).float().mean())
+            predicted_seg = probs.argmax(-1)
+            seg_accs.append((predicted_seg == cam_seg).float().mean())
+            predicted_masks = predicted_seg[..., None] == class_ids
+            seg_intersections.append((predicted_masks & class_masks).sum(dim=(0, 1, 2)))
+            seg_unions.append((predicted_masks | class_masks).sum(dim=(0, 1, 2)))
 
     totals = {
         "rgb": torch.stack(rgb_losses).mean(),
@@ -219,7 +247,26 @@ def reconstruction_terms(decoded, targets, settings, profile=None, *, training=F
         metrics["rgb_psnr"] = sum(psnrs) / batch_size
         metrics["depth_mae_mm"] = sum(depth_maes) / batch_size
         metrics["seg_acc"] = sum(seg_accs) / batch_size
+        metrics["_foreground_squared_error"] = sum(foreground_errors) / batch_size
+        metrics["_foreground_rgb_values"] = sum(foreground_values).double() / batch_size
+        intersections = sum(seg_intersections).double() / batch_size
+        unions = sum(seg_unions).double() / batch_size
+        for name, intersection, union in zip(_SEMANTIC_NAMES, intersections, unions, strict=True):
+            metrics[f"_seg_intersection_{name}"] = intersection
+            metrics[f"_seg_union_{name}"] = union
     return totals, metrics
+
+
+def summarize_render_metrics(report):
+    """就地将已汇总的渲染统计转换为前景 PSNR 和逐类 IoU，零分母返回 None。"""
+    error = report.pop("_foreground_squared_error")
+    rgb_values = report.pop("_foreground_rgb_values")
+    report["rgb_psnr_foreground"] = -10.0 * math.log10(max(error / rgb_values, 1e-8)) if rgb_values else None
+    for name in _SEMANTIC_NAMES:
+        intersection = report.pop(f"_seg_intersection_{name}")
+        union = report.pop(f"_seg_union_{name}")
+        report[f"seg_iou_{name}"] = intersection / union if union else None
+    return report
 
 
 def consistency_loss(first, second, targets):
