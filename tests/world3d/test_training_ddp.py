@@ -146,13 +146,14 @@ def test_distributed_ema_and_exact_resume(tmp_path):
         predictor["previous"] = previous["checkpoint"]
         mp.spawn(_worker, args=(encoder, predictor, (tmp_path / "rendezvous").as_uri()), nprocs=2, join=True)
 
-        latest = "epoch_000002.pt"
+        latest = "last.pt"
         state = _checkpoint(Path(encoder["output"]) / latest)
         _assert_resumed(state, _checkpoint(Path(encoder["output"] + "-baseline") / latest))
         assert state["progress"]["step"] == 4
         assert state["progress"]["grad_norms"]["step"] == 4
-        assert min(row["validation"]["total"] for row in state["progress"]["history"]) == (
-            _checkpoint(Path(encoder["output"]) / "best.pt")["progress"]["best_score"])
+        best = _checkpoint(Path(encoder["output"]) / "best.pt")
+        assert best["progress"]["best_score"] == min(row["validation"]["total"] for row in state["progress"]["history"])
+        assert {"online_model", "optimizer", "scheduler", "ranks"}.isdisjoint(best)
         excluded = {**encoder, "validation_fraction": 0, "ema_decay": 0, "epochs": 1,
                     "output": str(tmp_path / "encoder-no-validation")}
         empty = train_encoder(excluded)
@@ -170,19 +171,19 @@ def test_distributed_ema_and_exact_resume(tmp_path):
             state = _checkpoint(root / "last.pt")
             baseline = _checkpoint(Path(output + "-baseline") / "last.pt")
             _assert_resumed(state, baseline)
-            assert state["progress"] == baseline["progress"]
-            assert state["progress"]["step"] == 6
             history = state["progress"]["history"]
+            assert history[0]["partial"] and history[0]["step"] == 1
+            assert [row for row in history if not row.get("partial")] == baseline["progress"]["history"]
+            assert state["progress"]["step"] == 6
             assert all(row["validation"]["per_step_counts"] == [2] * 8 for row in history)
 
             key = "validation_open_loop" if stage == 2 else "validation"
             best = _checkpoint(root / "best.pt")
             assert best["progress"]["best_score"] == min(row[key]["loss"] for row in history)
+            assert {"online_model", "optimizer", "scheduler", "ranks"}.isdisjoint(best)
             with LatentWindows(path.parent, splits["validation"], stage, (8, 1, 1, 1), settings=predictor) as validation:
-                for name in ("best.pt", "last.pt"):
-                    checkpoint = root / name
-                    row = _checkpoint(checkpoint)["progress"]["history"][-1]
-                    model = load_model(checkpoint, device)
+                for name, row in (("best.pt", best["metrics"]), ("last.pt", history[-1])):
+                    model = load_model(root / name, device)
                     if stage == 2:
                         run = DistributedRun(device)
                         schedule = _stage2_validation_schedule(validation, predictor, run)
@@ -307,27 +308,57 @@ def test_ema_warmup_and_deterministic_step_resume():
 def test_best_recovered_after_publication_interruption(tmp_path, monkeypatch):
     latest = tmp_path / "last.pt"
     best = tmp_path / "best.pt"
-    progress = {"step": 1, "cursor": 0}
-    checkpoints.update_best(progress, 1.0)
-    checkpoints.save_checkpoint(latest, {"progress": progress})
-    progress["step"] = 2
-    checkpoints.update_best(progress, 1.0)
-    assert progress["best_step"] == 1
-    checkpoints.update_best(progress, .9)
+    epoch = tmp_path / "epoch_000002.pt"
+    progress = {"step": 1, "epoch": 1, "history": []}
+    state = {"model": {"weight": torch.ones(1)}, "online_model": {}, "optimizer": {}, "ranks": [], "progress": progress}
+    assert checkpoints.update_best(progress, 1.0)
+    checkpoints.save_training_checkpoint(tmp_path, state, archive_epoch=1, best=True)
+    progress.update(step=2, epoch=2)
+    assert not checkpoints.update_best(progress, 1.0)
+    assert checkpoints.update_best(progress, .9)
     with monkeypatch.context() as broken:
-        def fail(*_args):
-            raise OSError("best publication interrupted")
+        atomic_save = checkpoints._atomic_save
 
-        broken.setattr(checkpoints, "copyfile", fail)
+        def fail(path, payload):
+            if path == epoch:
+                raise OSError("weight publication interrupted")
+            atomic_save(path, payload)
+
+        broken.setattr(checkpoints, "_atomic_save", fail)
         with pytest.raises(OSError, match="interrupted"):
-            checkpoints.save_checkpoint(latest, {"progress": progress})
+            checkpoints.save_training_checkpoint(tmp_path, state, archive_epoch=2, best=True)
     assert _checkpoint(best)["progress"]["best_step"] == 1
-    checkpoints.recover_best(latest, _checkpoint(latest)["progress"])
-    assert best.read_bytes() == latest.read_bytes()
+    assert not epoch.exists()
+    assert checkpoints.recover_weights(tmp_path, _checkpoint(latest)) == {"best_score": .9, "best_step": 2}
+    assert _checkpoint(best)["progress"]["best_step"] == _checkpoint(epoch)["progress"]["step"] == 2
+
+    progress.update(step=3)
+    assert checkpoints.update_best(progress, .8)
+    checkpoints.save_best(tmp_path, state)
+    published = best.read_bytes()
+    assert checkpoints.recover_weights(tmp_path, _checkpoint(latest)) == {"best_score": .8, "best_step": 3}
+    assert best.read_bytes() == published
+
+
+def test_epoch_weights_retain_ten_and_keep_full_state_in_last(tmp_path):
+    model = {"weight": torch.arange(4)}
+    for epoch in range(1, 13):
+        state = {"model": model, "online_model": model, "optimizer": {"buffer": torch.ones(1000)},
+                 "scheduler": {}, "ranks": [], "progress": {"step": epoch, "epoch": epoch, "history": []}}
+        checkpoints.save_training_checkpoint(tmp_path, state, archive_epoch=epoch, best=False)
+    assert sorted(path.name for path in tmp_path.glob("*.pt")) == [
+        *(f"epoch_{epoch:06d}.pt" for epoch in range(3, 13)), "last.pt"]
+    snapshot = _checkpoint(tmp_path / "epoch_000012.pt")
+    last = _checkpoint(tmp_path / "last.pt")
+    assert {"online_model", "optimizer", "scheduler", "ranks"}.isdisjoint(snapshot)
+    torch.testing.assert_close(snapshot["model"], last["model"], rtol=0, atol=0)
+    assert (tmp_path / "epoch_000012.pt").stat().st_size < (tmp_path / "last.pt").stat().st_size
 
 
 @pytest.mark.parametrize(("section", "key", "value"), [
     ("world3d_encoder_decoder", "accumulation_steps", 0),
+    ("world3d_encoder_decoder", "checkpoint_every_epochs", 0),
+    ("world3d_world_model", "checkpoint_every_epochs", True),
     ("world3d_encoder_decoder", "precision", "fp16"),
     ("world3d_encoder_decoder", "ema_decay", 1.0),
     ("world3d_world_model", "warmup_fraction", -.2),

@@ -1,4 +1,4 @@
-"""校验 3DWS 共用的预热比例、EMA 衰减和训练精度。"""
+"""校验 3DWS 共用的预热比例、EMA、训练精度及检查点和验证间隔。"""
 
 import math
 
@@ -13,6 +13,9 @@ def validate_training(settings, prefix):
     compile_mode = settings["compile"]
     if type(compile_mode) is not bool and compile_mode != "auto":
         raise ValueError(f"{prefix}.compile: 需要 auto、true 或 false")
+    checkpoint_every = settings["checkpoint_every_epochs"]
+    if type(checkpoint_every) is not int or checkpoint_every < 1:
+        raise ValueError(f"{prefix}.checkpoint_every_epochs: 必须为正整数")
     validate_every = settings["validate_every"]
     if type(validate_every) is not int or validate_every < 0:
         raise ValueError(f"{prefix}.validate_every: 必须为不小于 0 的整数")

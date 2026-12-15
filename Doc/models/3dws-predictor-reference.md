@@ -32,7 +32,7 @@
 
 每次优化器更新对每条活跃流最多处理一个块。流内目标帧依时间顺序读取，回合、数据断点、epoch 或连续块数到达 `stream_chunks` 时重置。默认四块，因此高级状态最多跨三次优化器更新；设置 `stream_non_overlapping: true`（如大规模 4 小时预设 [world3d-train-4h.yaml](../../config/world3d-train-4h.yaml)）时流间额外跳过 8 帧历史，使含历史的完整流窗口互不重叠。第 3、4 阶段也继承最近八帧预测，直到重置时重新读取真实历史。每块按 `tbptt_steps` 截断反传，默认 8 步。分离计算图后继续传递状态值和预测历史。默认逐层启用 `activation_checkpointing`，验证与推理直接前向。
 
-四个阶段的 `loss` 与 `copy_last` 均报告 FP32 加权半 MSE。每个体素先对通道求半 MSE，权重为 `1 + dynamic_voxel_alpha × RMS_channels(z[t+1] − z[t])`。`dynamic_voxel_alpha` 是有限非负数，默认 `4.0`，设为 `0.0` 时体素等权。帧差来自相邻真实 latent 并停止梯度。每个目标帧按该帧的权重和归一化，再按有效目标等权汇总。相邻帧完全相同时，各体素等权。教师强制基线每步复制最新真实观测，自回归基线在整条流中复制初始历史的最后一帧。自回归续块从活跃流状态取得上一块的最后一个真实目标，用于块首加权。常规验证遵循训练流长度。第 3、4 阶段完成时另在最多八个留出回合的连续段执行开环验证，`long_validation` 给出第 100、200、300 步的误差与有效样本数。缺少该长度的连续段时，样本数为零，误差为 `null`。
+四个阶段的 `loss` 与 `copy_last` 均报告 FP32 加权半 MSE。每个体素先对通道求半 MSE，权重为 `1 + dynamic_voxel_alpha × RMS_channels(z[t+1] − z[t])`。`dynamic_voxel_alpha` 是有限非负数，默认 `4.0`，设为 `0.0` 时体素等权。帧差来自相邻真实 latent 并停止梯度。每个目标帧按该帧的权重和归一化，再按有效目标等权汇总。相邻帧完全相同时，各体素等权。教师强制基线每步复制最新真实观测，自回归基线在整条流中复制初始历史的最后一帧。自回归续块从活跃流状态取得上一块的最后一个真实目标，用于块首加权。常规验证遵循训练流长度。第 3、4 阶段每个完整 epoch 结束时另在最多八个留出回合的连续段执行开环验证，`long_validation` 给出第 100、200、300 步的误差、复制初始末帧基线与有效样本数。缺少该长度的连续段时，样本数为零，误差为 `null`。
 
 `world3d_world_model` 控制训练默认值。`AdamW` 将 2D+ 线性权重与免衰减参数（`query` 嵌入、所有 `bias` 含 `low_gate.bias`/`high_gate.bias` 及全部 `LayerNorm`/`RMSNorm` 缩放）分离。`stage_learning_rate_scales` 将基础学习率缩放为各阶段峰值，每阶段按计划优化器步数独立预热并余弦衰减。`--max-steps` 只限制当前运行的停止点。阶段迁移加载上一阶段检查点的 `model` 并新建优化器、EMA（按 `min(decay, (1 + step) / (10 + step))` 从零步预热）和调度器。同阶段用 `--resume latest` 恢复在线权重、AdamW、调度器、随机状态、数据划分、游标、各 rank 的活跃流和显存选批结果，要求相同的 world size、优化器参数组与训练日程（包含 `noise_ar_rho` 和 `dynamic_voxel_alpha`）。
 
@@ -42,10 +42,12 @@
 
 CUDA 默认用 BF16 autocast，参数、优化器和损失为 FP32；`latent_cache_dtype: auto` 同步以 BF16 存储并驻留 latent 缓存，多卡 DDP 时每卡仅驻留本 rank 所属分片。默认第 4 阶段最后 4 个 epoch 切到完整 FP32 运算（4 小时预设为最后 2 个 epoch），关闭 TF32，仅在微批读取边界将当前微批转为 FP32。`compile: auto` 在具备 Triton 的 CUDA 设备上对 `forward_windows`/`forward_step` 启用动态形状 `torch.compile(..., dynamic=True)`，并在 `head_dim` 为 `[16, 256]` 范围内的 2 的幂次时启用 `flex_attention` 块稀疏因果掩码（`BlockMask` 在 CUDA 非外层编译路径下亦经独立动态编译调用）。CUDA 切换时使用继承状态和当前反传跨度探测微批量，DDP 采用各 rank 都能运行的批量。CPU 路径使用 FP32。DDP 按流分片和全局有效预测目标数汇总梯度。
 
-完整 epoch、轮内 `validate_every` 周期验证（若配置为正整数）和阶段末长程验证使用 FP32 评估 EMA，`ema_decay: 0` 时评估在线权重。`last.pt` 滚动保存，两种检查点的 `model` 均对应实际参与验证的权重。第 1、3、4 阶段按最低的 `validation.loss` 保存 `best.pt`，包含轮内周期验证。
+完整 epoch、`--max-steps` 提前停止及启用的 `validate_every` 周期验证使用 FP32 评估 EMA，`ema_decay: 0` 时评估在线权重。第 1、3、4 阶段按最低的 `validation.loss` 更新 `best.pt`。普通轮内验证触发的权重保存仅限更新 `best.pt`。
 
-第 2 阶段在每个完整 epoch 额外做 16 步开环验证。用 `seed` 从留出集各连续段的有效起点无放回抽取最多 32 个窗口，所有 epoch 及续训使用同一批窗口。每窗从八帧真实历史和空记忆开始，随后连续回填预测。`validation_open_loop` 在指标文件和训练结果中报告帧差加权半 MSE、逐步计数及复制初始末帧基线，DDP 汇总全局损失和计数。`best.pt` 只按完整 epoch 的 `validation_open_loop.loss` 更新，`validation` 继续报告干净教师强制结果。没有完整窗口时开环指标为 `null`，跳过选优。第 2 阶段精确续训要求检查点的 `best_metric` 为 `validation_open_loop.loss`。
+第 2 阶段在每个完整 epoch 或 `--max-steps` 提前停止时额外做 16 步开环验证。用 `seed` 从留出集各连续段的有效起点无放回抽取最多 32 个窗口，所有 epoch 及续训使用同一批窗口。每窗从八帧真实历史和空记忆开始，随后连续回填预测。`validation_open_loop` 在指标文件和训练结果中报告帧差加权半 MSE、逐步计数及复制初始末帧基线，DDP 汇总全局损失和计数。`best.pt` 只按有效的 `validation_open_loop.loss` 创新低时更新，`validation` 继续报告干净教师强制结果。没有完整窗口时开环指标为 `null`，跳过选优。第 2 阶段精确续训要求检查点的 `best_metric` 为 `validation_open_loop.loss`。
 
-`last.pt` 在优化器步边界原子更新，`metrics.jsonl` 保存完整 epoch 和当前部分 epoch 的指标。`src.training.world3d.world_model.load_model` 提供推理加载，返回模型的 `encoder_sha256` 对应其训练用 Encoder。逐帧对齐、动作布局及缓存身份见 [动作对齐与 latent 缓存契约](../architecture/world3d-latents.md)。
+`checkpoint_every_epochs` 默认是 `1`，按完整 epoch 原子更新 `last.pt` 与 `epoch_XXXXXX.pt`。最后一轮和 `--max-steps` 停止时也保存 `last.pt`，停止步恰好完成一轮时同时保存该轮权重。`last.pt` 保存在线权重、优化器、调度器、各 rank 随机状态和活跃流。最近十份 `epoch_XXXXXX.pt` 和 `best.pt` 保存参与验证的权重及推理和阶段迁移的元数据。旧 YAML 的步级 `checkpoint_every` 改为按轮设置的 `checkpoint_every_epochs`。
+
+`metrics.jsonl` 中的 `train` 在轮内验证或提前停止时记录当前优化器步的 loss、逐步分量、基线和计数，完整 epoch 则汇总这一轮的所有有效目标。`src.training.world3d.world_model.load_model` 提供推理加载，返回模型的 `encoder_sha256` 对应其训练用 Encoder。逐帧对齐、动作布局及缓存身份见 [动作对齐与 latent 缓存契约](../architecture/world3d-latents.md)。
 
 [当前预测器 CPU 验收](../validation/3dws-predictor.md#v16-真实帧差加权)

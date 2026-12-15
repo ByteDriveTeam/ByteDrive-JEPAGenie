@@ -7,7 +7,6 @@
 """
 
 from contextlib import ExitStack, nullcontext
-import json
 from itertools import islice
 from math import ceil
 from time import perf_counter
@@ -20,8 +19,8 @@ from src.model.world3d.encoder_decoder import PointCloudAutoencoder
 from src.model.world3d.encoder_decoder.losses import (RenderTargets, augmented_view, consistency_loss,
                                                       perturb_latent, reconstruction_terms, scheduled_loss_weights,
                                                       summarize_render_metrics)
-from src.training.checkpoints import (EMA, output_lock, recover_best, restore_rng, rng_state, save_checkpoint,
-                                      seed_torch, update_best)
+from src.training.checkpoints import (EMA, output_lock, recover_weights, restore_rng, rng_state, save_best,
+                                      save_training_checkpoint, seed_torch, update_best, write_metrics)
 from src.training.checks import require_cuda_bf16
 from src.training.compile import resolve_compile
 from src.training.distributed import LocalBackward, distributed_run, synchronize_gradients
@@ -236,50 +235,37 @@ def _global_metrics(totals, count, run):
     return run.primary(_summarize_metrics, run.gather(totals), count)
 
 
-def _checkpoint(path, model, ema, optimizer, scheduler, settings, manifest, progress, sampling, run):
-    local = {**rng_state(run.device), "totals": progress["totals"]}
+def _checkpoint(output, state, model, optimizer, scheduler, manifest, sampling, run, *, archive_epoch, best):
+    local = {**rng_state(run.device), "totals": state["progress"]["totals"]}
     ranks = run.gather(local)
 
     def publish():
-        state = {"version": VERSION, "kind": "world3d_encoder_decoder",
-                 "training_objective_version": TRAINING_OBJECTIVE_VERSION,
-                 "model": ema.model.state_dict(), "online_model": model.state_dict(),
-                 "optimizer": optimizer.state_dict(), "scheduler": scheduler.state_dict(),
-                 "settings": settings, "manifest": manifest, "progress": progress, "sampling": sampling,
-                 "device": run.device.type, "world_size": run.size, "ranks": ranks}
-        save_checkpoint(path, state)
-        _write_metrics(path.parent, progress, ranks)
+        state.update(online_model=model.state_dict(), optimizer=optimizer.state_dict(), scheduler=scheduler.state_dict(),
+                     manifest=manifest, sampling=sampling, device=run.device.type, world_size=run.size, ranks=ranks)
+        save_training_checkpoint(output, state, archive_epoch=archive_epoch, best=best)
 
     run.primary(publish)
 
 
-def _write_metrics(output, progress, ranks):
-    path = output / "metrics.jsonl"
-    temporary = path.with_suffix(".tmp")
-    rows = list(progress["history"])
-    if progress["cursor"] and (not rows or rows[-1].get("step") != progress["step"]):
-        rows.append({"epoch": progress["epoch"] + 1, "step": progress["step"], "partial": True,
-                     "learning_rate": progress["learning_rate"], "precision": progress["precision"],
-                     "loss_weights": progress.get("loss_weights"),
-                     "grad_norms": progress.get("grad_norms"),
-                     "opacity_diagnostics": progress.get("opacity_diagnostics"),
-                     "train": _summarize_metrics((local["totals"] for local in ranks), progress["cursor"]),
-                     "validation": progress["partial_validation"]})
-    temporary.write_text("".join(json.dumps(row, allow_nan=False) + "\n" for row in rows), encoding="utf-8")
-    temporary.replace(path)
-
-
 def _latest(output):
-    epochs = sorted(output.glob("epoch_[0-9]*.pt"))
     rolling = output / "last.pt"
-    paths = epochs[-1:] + ([rolling] if rolling.is_file() else [])
-    if not paths:
-        raise FileNotFoundError(f"未找到可恢复检查点: {output}")
-    return max(((_load(path)["progress"]["step"], path.name.startswith("epoch_"), path) for path in paths))[2]
+    rolling_step = -1
+    if rolling.is_file():
+        state = torch.load(rolling, weights_only=True, map_location="cpu", mmap=True)
+        if "archive_epoch" in state:
+            return rolling
+        rolling_step = state["progress"]["step"]
+    for path in sorted(output.glob("epoch_[0-9]*.pt"), reverse=True):
+        state = torch.load(path, weights_only=True, map_location="cpu", mmap=True)
+        if "online_model" in state:
+            return path if state["progress"]["step"] >= rolling_step else rolling
+    if rolling_step >= 0:
+        return rolling
+    raise FileNotFoundError(f"未找到可恢复检查点: {output}")
 
 
 def train(settings, resume=None):
-    """保存五个完整 epoch 和一个滚动恢复点，恢复到下一个未消费批次。"""
+    """保存最近十份 epoch 权重及滚动恢复点，恢复到下一个未消费批次。"""
     with distributed_run(settings["device"], select_device) as run:
         precision = settings["precision"] if run.device.type == "cuda" else "fp32"
         compute = fp32_math(run.device) if precision == "fp32" else nullcontext()
@@ -305,6 +291,8 @@ def _train(settings, resume, run, lock, *, precision):
             path = run.primary(_latest, output)
         with run.check_local():
             saved = _load(path)
+        if "online_model" not in saved:
+            raise ValueError(f"精确续训需要完整训练检查点，请使用 --resume latest 或 last.pt: {path}")
         if saved.get("training_objective_version") != TRAINING_OBJECTIVE_VERSION:
             raise ValueError("检查点训练目标与当前版本不兼容，请使用原训练代码续训")
         if saved["version"] != VERSION:
@@ -312,7 +300,7 @@ def _train(settings, resume, run, lock, *, precision):
         saved_channels = saved["settings"]["latent_channels"]
         if settings["latent_channels"] != saved_channels:
             raise ValueError(f"续训需设置 latent_channels: {saved_channels}，与检查点保持一致")
-        adjustable = {"output", "device", "max_steps", "checkpoint_every", "validate_every", "compile",
+        adjustable = {"output", "device", "max_steps", "checkpoint_every_epochs", "validate_every", "compile",
                       "num_workers", "prefetch_batches", "open_files_per_worker", "grad_norm_log_every",
                       *SAMPLING_KEYS}
         compat_defaults = {"frame_stride": 1, "latent_noise_max": 0.0, "latent_noise_prob": 1.0}
@@ -362,9 +350,7 @@ def _train(settings, resume, run, lock, *, precision):
             optimizer.load_state_dict(saved["optimizer"])
             scheduler.load_state_dict(saved["scheduler"])
             if same_output:
-                run.primary(recover_best, path, progress)
-                if not progress["cursor"]:
-                    run.primary(_rotate, output)
+                progress.update(run.primary(recover_weights, output, saved))
             else:
                 progress.pop("best_step", None)
                 progress.pop("best_score", None)
@@ -388,6 +374,7 @@ def _train(settings, resume, run, lock, *, precision):
         val_batches = cloud_loader(validation, settings, device, range(run.rank, len(validation), run.size),
                                    training=False)
         stream = None
+        start_step = progress["step"]
         try:
             while progress["epoch"] < settings["epochs"] and (not limit or progress["step"] < limit):
                 model.train()
@@ -406,6 +393,7 @@ def _train(settings, resume, run, lock, *, precision):
                     )
                     step_grad_norms = {} if should_probe else None
                     step_opacity = {} if should_probe else None
+                    step_totals = {}
                     optimizer.zero_grad(set_to_none=True)
                     with run.check_local(), forward.no_sync():
                         for micro_index, batch in enumerate(islice(stream, ceil(local_count / batch_size))):
@@ -419,8 +407,9 @@ def _train(settings, resume, run, lock, *, precision):
                                 grad_norms_out=step_grad_norms if probe_now else None,
                                 opacity_diagnostics_out=step_opacity if probe_now else None,
                             )
-                            _accumulate(progress["totals"], report, len(targets))
+                            _accumulate(step_totals, report, len(targets))
                             data_clock = perf_counter()
+                    _accumulate(progress["totals"], step_totals, 1)
                     synchronize_gradients(model, run)
                     torch.nn.utils.clip_grad_norm_(model.parameters(), settings["clip_grad"], error_if_nonfinite=True)
                     learning_rate = optimizer.param_groups[0]["lr"]
@@ -440,61 +429,48 @@ def _train(settings, resume, run, lock, *, precision):
                     stopped = bool(limit and progress["step"] >= limit)
                     validate_every = settings["validate_every"]
                     periodic_val = bool(not finished and validate_every and progress["step"] % validate_every == 0)
-                    progress["partial_validation"] = None
-                    if finished:
+                    if finished or stopped or periodic_val:
                         val = _evaluate(ema.model, val_batches, settings, run)
                         model.train()
-                        report = _global_metrics(progress["totals"], len(training), run)
-                        update_best(progress, val["total"] if val is not None else None)
-                        progress["epoch"] += 1
-                        progress["history"].append({"epoch": progress["epoch"], "step": progress["step"],
-                                                    "learning_rate": learning_rate, "precision": precision,
-                                                    "loss_weights": progress["loss_weights"],
-                                                    "grad_norms": progress["grad_norms"],
-                                                    "opacity_diagnostics": progress["opacity_diagnostics"],
-                                                    "train": report, "validation": val,
-                                                    "train_seconds": progress["elapsed"]})
-                        progress.update(cursor=0, totals={}, elapsed=0.0)
-                        checkpoint_path = output / f"epoch_{progress['epoch']:06d}.pt"
-                        _checkpoint(checkpoint_path, model, ema, optimizer, scheduler, settings, manifest,
-                                    progress, sampling, run)
-                        run.primary(_rotate, output)
-                    elif periodic_val:
-                        val = _evaluate(ema.model, val_batches, settings, run)
-                        model.train()
-                        report = _global_metrics(progress["totals"], progress["cursor"], run)
-                        update_best(progress, val["total"] if val is not None else None)
-                        progress["partial_validation"] = val
-                        progress["history"].append({"epoch": progress["epoch"] + 1, "step": progress["step"],
-                                                    "partial": True, "learning_rate": learning_rate,
-                                                    "precision": precision, "loss_weights": progress["loss_weights"],
-                                                    "grad_norms": progress["grad_norms"],
-                                                    "opacity_diagnostics": progress["opacity_diagnostics"],
-                                                    "train": report, "validation": val})
-                        checkpoint_path = output / "last.pt"
-                        _checkpoint(checkpoint_path, model, ema, optimizer, scheduler, settings, manifest,
-                                    progress, sampling, run)
-                    elif stopped or progress["step"] % settings["checkpoint_every"] == 0:
-                        if stopped:
-                            progress["partial_validation"] = _evaluate(ema.model, val_batches, settings, run)
-                            model.train()
-                        checkpoint_path = output / "last.pt"
-                        _checkpoint(checkpoint_path, model, ema, optimizer, scheduler, settings, manifest,
-                                    progress, sampling, run)
+                        totals, count = (progress["totals"], len(training)) if finished else (step_totals, group_count)
+                        row = {"epoch": progress["epoch"] + 1, "step": progress["step"],
+                               "learning_rate": learning_rate, "precision": precision, "loss_weights": step_weights,
+                               "grad_norms": progress["grad_norms"], "opacity_diagnostics": progress["opacity_diagnostics"],
+                               "train": _global_metrics(totals, count, run), "validation": val}
+                        archive_epoch = None
+                        if finished:
+                            epoch = row["epoch"]
+                            row["train_seconds"] = progress["elapsed"]
+                            progress.update(epoch=epoch, cursor=0, totals={}, elapsed=0.0, partial_validation=None)
+                            if stopped or epoch == settings["epochs"] or epoch % settings["checkpoint_every_epochs"] == 0:
+                                archive_epoch = epoch
+                        else:
+                            row["partial"] = True
+                            progress["partial_validation"] = val
+                        progress["history"].append(row)
+                        best = update_best(progress, val["total"] if val is not None else None)
+                        if best or stopped or archive_epoch is not None:
+                            state = {"version": VERSION, "kind": "world3d_encoder_decoder", "progress": progress,
+                                     "training_objective_version": TRAINING_OBJECTIVE_VERSION,
+                                     "settings": settings, "model": ema.model.state_dict()}
+                            if stopped or archive_epoch is not None:
+                                _checkpoint(output, state, model, optimizer, scheduler, manifest, sampling, run,
+                                            archive_epoch=archive_epoch, best=best)
+                                checkpoint_path = output / "last.pt"
+                            else:
+                                run.primary(save_best, output, state)
+                        run.primary(write_metrics, output, progress["history"])
                     if finished or stopped:
                         break
         finally:
             del stream, train_batches
-    if progress["cursor"]:
-        report = _global_metrics(progress["totals"], progress["cursor"], run)
-        val = progress["partial_validation"]
-    else:
-        row = progress["history"][-1]
-        report, val = row["train"], row["validation"]
-    ranks = run.gather({"totals": progress["totals"]})
-    run.primary(_write_metrics, output, progress, ranks)
+    history = progress["history"]
+    row = history[-1] if history and history[-1]["step"] == progress["step"] else {}
+    if row and progress["step"] == start_step:
+        run.primary(write_metrics, output, history)
+    report, val = row.get("train"), row.get("validation", progress["partial_validation"])
     result = {"checkpoint": str(checkpoint_path), "step": progress["step"], "epoch": progress["epoch"],
-              "best_checkpoint": str(output / "best.pt") if "best_step" in progress else None,
+              "best_checkpoint": str(output / "best.pt") if (output / "best.pt").is_file() else None,
               "device": str(device), "world_size": run.size, "train": report, "validation": val,
               "loss_weights": progress.get("loss_weights"), "grad_norms": progress.get("grad_norms"),
               "opacity_diagnostics": progress.get("opacity_diagnostics"),
@@ -503,9 +479,3 @@ def _train(settings, resume, run, lock, *, precision):
         result.update(peak_allocated_bytes=torch.cuda.max_memory_allocated(device),
                       peak_reserved_bytes=torch.cuda.max_memory_reserved(device))
     return result
-
-
-def _rotate(output):
-    for expired in sorted(output.glob("epoch_[0-9]*.pt"))[:-5]:
-        expired.unlink()
-    (output / "last.pt").unlink(missing_ok=True)

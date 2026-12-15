@@ -22,7 +22,7 @@ def validate_encoder_decoder(settings):
     if not isinstance(grid, list) or len(grid) != 3 or any(type(n) is not int or n < 8 or n % 8 for n in grid):
         raise ValueError(f"{prefix}.grid_size: 三个轴须为 8 的正整数倍")
     for key in ("latent_channels", "position_bands", "gaussians_per_voxel", "sh_degree", "semantic_classes",
-                "epochs", "batch_size", "accumulation_steps", "checkpoint_every", "cameras_per_step",
+                "epochs", "batch_size", "accumulation_steps", "cameras_per_step",
                 "seed", "max_steps", "num_workers", "prefetch_batches", "open_files_per_worker",
                 "frame_stride", "shuffle_block_frames", "shuffle_buffer_blocks", "grad_norm_log_every"):
         minimum = 0 if key in ("sh_degree", "cameras_per_step", "seed", "max_steps", "num_workers",

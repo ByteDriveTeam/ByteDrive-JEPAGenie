@@ -435,8 +435,8 @@ world3d_encoder_decoder:
   shuffle_block_frames: 64
   shuffle_buffer_blocks: 8
   max_steps: 0  # 0 表示由 epoch 数决定
-  checkpoint_every: 10
-  validate_every: 0  # 0 仅在完整 epoch 结束验证；正整数按优化器步周期验证
+  checkpoint_every_epochs: 1  # 完整训练检查点与常规权重的 epoch 间隔
+  validate_every: 0  # 0 关闭轮内周期验证；正整数按优化器步周期验证
   validation_fraction: 0.1
   learning_rate: 0.0003
   warmup_fraction: 0.05
@@ -492,8 +492,8 @@ world3d_world_model:
   batch_size: 2
   accumulation_steps: 4
   max_steps: 0
-  checkpoint_every: 10
-  validate_every: 0  # 0 仅在完整 epoch 结束验证；正整数按优化器步周期验证
+  checkpoint_every_epochs: 1  # 完整训练检查点与常规权重的 epoch 间隔
+  validate_every: 0  # 0 关闭轮内周期验证；正整数按优化器步周期验证
   validation_fraction: 0.1
   learning_rate: 0.0003
   stage_learning_rate_scales: [1.0, 1.0, 0.5, 0.25]

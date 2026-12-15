@@ -29,7 +29,7 @@ def validate_world_model(settings):
         if type(value) not in (int, float) or not 0 <= value <= 1:
             raise ValueError(f"{prefix}.{key}: 需要 [0, 1] 内的有限数值")
     for key in ("dim", "heads", "film_hidden", "no_rope_heads", "layers", "encoding_batch_size", "batch_size",
-                "accumulation_steps", "epochs", "checkpoint_every", "max_steps", "seed", "tbptt_steps", "stream_chunks"):
+                "accumulation_steps", "epochs", "max_steps", "seed", "tbptt_steps", "stream_chunks"):
         minimum = 0 if key in ("no_rope_heads", "max_steps", "seed") else 1
         if type(settings[key]) is not int or settings[key] < minimum:
             raise ValueError(f"{prefix}.{key}: 必须为不小于 {minimum} 的整数")

@@ -6,7 +6,6 @@ world3d_encoder_decoder:
   epochs: 20  # 单卡有效批量 32 时约 1.62 万步
   batch_size: 8
   accumulation_steps: 4
-  checkpoint_every: 250
   validate_every: 500
   grad_norm_log_every: 250
   compile: auto
@@ -18,7 +17,6 @@ world3d_world_model:
   epochs: 20
   batch_size: 4
   accumulation_steps: 4
-  checkpoint_every: 250
   validate_every: 500
   fp32_epochs: [0, 0, 0, 2]  # 第 4 阶段最后两轮使用 FP32 和尾部 EMA 上限，各阶段继承默认学习率下限
   compile: auto

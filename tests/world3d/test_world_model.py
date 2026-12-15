@@ -916,7 +916,8 @@ def test_prepare_cache_and_train_four_stages(tmp_path, monkeypatch):
     a, b = (torch.load(run["checkpoint"], weights_only=True) for run in (continued, baseline))
     assert a["version"] == b["version"] == 16
     assert {key: a["settings"][key] for key in architecture} == architecture
-    assert a["progress"] == b["progress"]
+    assert a["progress"]["history"][-1] == b["progress"]["history"][-1]
+    assert a["progress"]["totals"] == b["progress"]["totals"]
     assert torch.equal(a["ranks"][0]["cpu_rng"], b["ranks"][0]["cpu_rng"])
     assert all(torch.equal(a["model"][key], b["model"][key]) for key in a["model"])
     assert all(torch.equal(a["online_model"][key], b["online_model"][key]) for key in a["online_model"])
@@ -953,7 +954,8 @@ def test_prepare_cache_and_train_four_stages(tmp_path, monkeypatch):
     third_baseline = train({**third_settings, "output": str(tmp_path / "stage3-baseline"), "max_steps": 0},
                            3, init_from=continued["checkpoint"])
     a, b = (torch.load(run["checkpoint"], weights_only=True) for run in (third, third_baseline))
-    assert a["progress"] == b["progress"] and a["ranks"][0]["streams"] == b["ranks"][0]["streams"] == {}
+    assert a["progress"]["history"][-1] == b["progress"]["history"][-1]
+    assert a["ranks"][0]["streams"] == b["ranks"][0]["streams"] == {}
     assert torch.equal(a["ranks"][0]["cpu_rng"], b["ranks"][0]["cpu_rng"])
     assert all(torch.equal(a["model"][key], b["model"][key]) for key in a["model"])
     for key, expected in b["optimizer"]["state"].items():
@@ -983,7 +985,10 @@ def test_prepare_cache_and_train_four_stages(tmp_path, monkeypatch):
     baseline = torch.load(fourth_baseline["checkpoint"], weights_only=True)
     for key in ("online_model", "model", "optimizer", "scheduler", "ranks"):
         torch.testing.assert_close(state[key], baseline[key], rtol=0, atol=0)
-    assert state["progress"] == baseline["progress"]
+    completed_rows = [row for row in state["progress"]["history"] if not row.get("partial")]
+    assert completed_rows == baseline["progress"]["history"]
+    assert len(completed_rows) == 2
+    assert all(row["long_validation"].keys() == {"100", "200", "300"} for row in completed_rows)
     assert state["optimizer"]["param_groups"][0]["initial_lr"] == pytest.approx(7.5e-5)
     assert state["optimizer"]["param_groups"][0]["lr"] == pytest.approx(3.75e-6)
     assert state["settings"]["min_lr_ratio"] == .05 and state["settings"]["fp32_ema_decay"] == .2
@@ -1050,9 +1055,18 @@ def test_stream_non_overlapping_and_periodic_validation(tmp_path, monkeypatch):
     settings = {**config["world3d_world_model"], "dim": 48, "heads": 3, "ffn_mult": 1.5, "film_hidden": 24,
                 "no_rope_heads": 2, "device": "cpu", "layers": 2, "epochs": 1, "batch_size": 1,
                 "accumulation_steps": 1, "data": str(data), "encoder_checkpoint": str(checkpoint),
-                "cache": str(tmp_path / "cache"), "validate_every": 1, "checkpoint_every": 10,
+                "cache": str(tmp_path / "cache"), "validate_every": 1,
                 "ema_decay": 0, "output": str(tmp_path / "run")}
     settings["manifest"] = prepare(settings)["manifest"]
+    step_reports = []
+    train_epoch = engine._train_epoch
+
+    def track_step_reports(*args):
+        for state in train_epoch(*args):
+            step_reports.append(engine._report(*state[2:]))
+            yield state
+
+    monkeypatch.setattr(engine, "_train_epoch", track_step_reports)
     result = train(settings, 1)
     assert result["best_checkpoint"] is not None and Path(result["best_checkpoint"]).is_file()
     assert result["compiled"] is False and result["flex_attention"] is False
@@ -1061,11 +1075,16 @@ def test_stream_non_overlapping_and_periodic_validation(tmp_path, monkeypatch):
     steps = [row["step"] for row in rows]
     assert len(steps) == len(set(steps)) == result["step"]
     assert rows[-1].get("partial", False) is False
+    assert [row["train"] for row in rows[:-1]] == step_reports[:-1]
+    epoch_weights = Path(settings["output"]) / "epoch_000001.pt"
+    assert {"optimizer", "ranks", "online_model"}.isdisjoint(torch.load(epoch_weights, weights_only=True))
+    with pytest.raises(ValueError, match="完整训练检查点"):
+        train(settings, 1, resume=epoch_weights)
 
     # 教师强制偏好第一轮，开环偏好第二轮，轮内分数进一步低于两者。
     partial_scores = [0.0] * (result["step"] - 1)
     clean_scores = iter([*partial_scores, .1, *partial_scores, .2])
-    open_scores = iter([.6, .4])
+    open_scores = iter([.7, .6, .4])
     evaluate, evaluate_schedule = engine._evaluate, engine._evaluate_schedule
 
     def clean_report(*args, **kwargs):
@@ -1077,10 +1096,11 @@ def test_stream_non_overlapping_and_periodic_validation(tmp_path, monkeypatch):
 
     monkeypatch.setattr(engine, "_evaluate", clean_report)
     monkeypatch.setattr(engine, "_evaluate_schedule", open_report)
-    stage2 = {**settings, "output": str(tmp_path / "stage2"), "epochs": 2}
-    partial = train({**stage2, "max_steps": 1}, 2, init_from=result["checkpoint"])
-    assert partial["validation"]["loss"] == 0.0 and partial["validation_open_loop"] is None
-    assert partial["best_checkpoint"] is None and not (Path(stage2["output"]) / "best.pt").exists()
+    stage2 = {**settings, "output": str(tmp_path / "stage2"), "epochs": 2, "checkpoint_every_epochs": 3}
+    partial = train({**stage2, "max_steps": 1}, 2, init_from=epoch_weights)
+    assert partial["validation"]["loss"] == 0.0 and partial["validation_open_loop"]["loss"] == .7
+    best = torch.load(partial["best_checkpoint"], weights_only=True)
+    assert best["progress"]["best_score"] == .7 and best["metrics"]["partial"] is True
     completed = train(stage2, 2, resume="latest")
     best = torch.load(completed["best_checkpoint"], weights_only=True)
     assert best["progress"]["best_score"] == .4
@@ -1088,7 +1108,9 @@ def test_stream_non_overlapping_and_periodic_validation(tmp_path, monkeypatch):
     rows = [json.loads(line) for line in (Path(stage2["output"]) / "metrics.jsonl").read_text().splitlines()]
     assert [row["validation"]["loss"] for row in rows if not row.get("partial")] == [.1, .2]
     assert [row["validation_open_loop"]["loss"] for row in rows if not row.get("partial")] == [.6, .4]
-    assert all("validation_open_loop" not in row for row in rows if row.get("partial"))
+    assert [row["validation_open_loop"]["loss"] for row in rows if row.get("partial") and "validation_open_loop" in row] == [.7]
+    assert len({row["step"] for row in rows}) == len(rows)
+    assert [path.name for path in Path(stage2["output"]).glob("epoch_*.pt")] == ["epoch_000002.pt"]
 
 
 def test_compile_helper_local_backward_and_flex_attention_routing(monkeypatch):

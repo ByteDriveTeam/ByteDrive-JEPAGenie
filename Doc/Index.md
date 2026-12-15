@@ -102,7 +102,7 @@
 - `config/checks/__init__.py` — 导出模型与训练配置静态约束。
 - `config/checks/meanflow/__init__.py` — 标识 MeanFlow 专属配置校验包。
 - `config/checks/meanflow/model_checks.py` — 校验模型维度、RoPE、分块及训练参数。
-- `config/checks/training.py` — 校验 3DWS 共用的预热、EMA 及精度设置。
+- `config/checks/training.py` — 校验 3DWS 共用的预热、EMA、精度及检查点和验证间隔。
 - `data/meanflow/__init__.py` — 标识 MeanFlow 专属数据处理包。
 - `data/meanflow/learning_preprocessing.py` — 预计算桌面力投影并统一连续量统计与输入预处理。
 - `data/meanflow/learning.py` — 冻结episode划分、离线标准化统计、按源频率切重叠窗口及批次补齐。
@@ -115,7 +115,7 @@
 - `src/training/__init__.py` — 导出训练、验证、检查点和采样接口。
 - `src/training/meanflow/__init__.py` — 标识 MeanFlow 训练实现包。
 - `src/training/meanflow/engine.py` — 管理窗口训练、FP32退火、显存选批与累积、预测头冻结、DDP、精确续训及采样。
-- `src/training/checkpoints.py` — 维护带预热曲线及步级衰减上限的训练 EMA、随机状态、输出锁和原子最优检查点。
+- `src/training/checkpoints.py` — 维护训练 EMA、各 rank 随机状态、输出锁，以及完整续训点、轻量权重和指标的原子发布。
 - `src/training/optimizer.py` — 按标准规则分离权重衰减与免衰减（偏置、Norm、查询嵌入等）AdamW 参数组。
 - `src/training/compile.py` — 检测 Triton/CUDA 编译可用性并提供保持权重键名的模型方法编译封装。
 - `src/training/checks/__init__.py` — 校验训练设备的 CUDA BF16 支持。
@@ -145,7 +145,7 @@
 - `src/training/world3d/__init__.py` — 标识 3DWS 训练组件包。
 - `src/training/world3d/encoder_decoder/__init__.py` — 导出点云自编码器训练、设备选择和检查点加载接口。
 - `src/training/world3d/encoder_decoder/cloud_batches.py` — 管理点云分块混洗和分布式采样，为预取提供相机选择索引并按分辨率打包监督张量。
-- `src/training/world3d/encoder_decoder/engine.py` — 管理相机监督批量传输、v16 分视图反传、训练精度、rank 0 诊断、评估汇总及训练目标 v12 的游标恢复。
+- `src/training/world3d/encoder_decoder/engine.py` — 管理相机监督批量传输、v16 分视图反传、训练精度、rank 0 诊断、当前步与整轮评估指标，以及训练目标 v12 的游标恢复。
 - `tests/world3d/test_encoder_decoder.py` — 验证 3DWS 编解码、可见配对 SH、相机选择与批量传输、逐类监督、分视图反传、精度策略、梯度诊断及 v12 确定性 CPU 续训。
 
 ## 3DWS 动作条件预测器
@@ -158,13 +158,13 @@
 - `src/model/world3d/world_model/model.py` — 实现全时空因果注意力（含 QK-Norm 与 FlexAttention 分派）、分轴 4D RoPE、Fourier 动作编码、两级记忆和 RMSNorm 预测头。
 - `src/training/precision.py` — 共享 FP32 算术作用域及保持有效批量的显存选批逻辑。
 - `src/training/world3d/world_model/__init__.py` — 导出离线编码、训练和推理加载接口。
-- `src/training/world3d/world_model/engine.py` — 管理离线编码与共享缓存、分布式四阶段训练、余弦下限、尾部 EMA、v16 流式续训及选优。
+- `src/training/world3d/world_model/engine.py` — 管理离线编码与共享缓存、分布式四阶段训练、余弦下限、尾部 EMA、v16 流式续训、逐轮长程验证和权重选优。
 - `src/training/world3d/world_model/latent_residency.py` — 估算可用内存并选择 CUDA、RAM 或内存映射驻留层级。
 - `src/training/world3d/world_model/rollout.py` — 实现教师强制、自回归、AR(1) 噪声与流形重归一化、帧差加权半 MSE、分段反传、FP32 尾部判断及显存探测。
 - `src/training/world3d/world_model/stream.py` — 将连续轨迹切块，调度活跃流、微批和跨更新的模型状态及上一真实 latent。
 - `tests/world3d/test_world_model.py` — 验证预测器结构、FlexAttention 分派、帧差加权、v4 缓存、阶段 2 开环选优及含 FP32 尾部的 CPU 四阶段续训。
 - `tests/world3d/test_training_io.py` — 验证连续缓存发布、读值、容量回退和点云多进程预取。
-- `tests/world3d/test_training_ddp.py` — 验证双进程分片、相机子集训练的精确续训、rank 0 梯度诊断、EMA、阶段 2 开环汇总及余弦调度下限。
+- `tests/world3d/test_training_ddp.py` — 验证双进程分片、相机子集训练的精确续训、rank 0 梯度诊断、EMA、检查点发布恢复和轮换、阶段 2 开环汇总及余弦调度下限。
 
 ## README 主题文档
 

@@ -42,7 +42,7 @@ from src.model.world3d.encoder_decoder.sparse import (LOCAL_GEOM_DIM, POINT_PATC
 from src.training.world3d.encoder_decoder import load_model, train
 from src.training.distributed import DistributedRun
 from src.training.world3d.encoder_decoder.cloud_batches import CloudOrder, cloud_loader
-from src.training.world3d.encoder_decoder.engine import _accumulate, _batch, _evaluate, _step, _summarize_metrics, _write_metrics
+from src.training.world3d.encoder_decoder.engine import _accumulate, _batch, _evaluate, _step, _summarize_metrics
 from src.world3d.points import DepthCloud
 
 
@@ -1314,7 +1314,7 @@ def test_rgb_and_seg_balance_classes_for_loss_and_gradients(monkeypatch):
     assert terms["rgb"].item() == pytest.approx((1.0 - ssim).mean().item())
 
 
-def test_render_metrics_pool_foreground_error_and_class_unions(monkeypatch, tmp_path):
+def test_render_metrics_pool_foreground_error_and_class_unions(monkeypatch):
     cfg = settings()
     model = PointCloudAutoencoder(cfg)
     with torch.no_grad():
@@ -1356,12 +1356,6 @@ def test_render_metrics_pool_foreground_error_and_class_unions(monkeypatch, tmp_
     assert from_ranks["rgb_psnr_foreground"] == pytest.approx(-10.0 * math.log10((0.2**2 + 0.4**2) / 6))
     assert from_ranks["seg_iou_object"] == pytest.approx(1 / 3)
     assert from_ranks["seg_iou_background"] == pytest.approx(61 / 62)
-
-    progress = {"history": [], "epoch": 0, "cursor": 1, "step": 1, "learning_rate": 0.01,
-                "precision": "fp32", "partial_validation": empty_foreground}
-    _write_metrics(tmp_path, progress, [{"totals": third}])
-    row = json.loads((tmp_path / "metrics.jsonl").read_text(encoding="utf-8"))
-    assert row["train"] == row["validation"] == empty_foreground
 
 
 def test_serialized_point_block_padding_invariance_rope_and_decay():
@@ -1671,7 +1665,14 @@ def test_epoch_rotation_mid_epoch_resume_and_reload(tmp_path):
     first = train(cfg)
     assert first["step"] == 1 and first["epoch"] == 0
     assert Path(first["checkpoint"]).name == "last.pt"
-    assert first["best_checkpoint"] is None
+    best = torch.load(first["best_checkpoint"], weights_only=True)
+    assert best["metrics"]["partial"] is True
+    assert best["metrics"]["validation"] == first["validation"]
+    assert {"optimizer", "online_model", "ranks", "scheduler"}.isdisjoint(best)
+    torch.testing.assert_close(load_model(first["best_checkpoint"], "cpu").state_dict(),
+                               load_model(first["checkpoint"], "cpu").state_dict())
+    with pytest.raises(ValueError, match="完整训练检查点"):
+        train(cfg, resume=first["best_checkpoint"])
     assert load_model(first["checkpoint"], "cpu").decoder_input.in_channels == 16
     state = torch.load(first["checkpoint"], weights_only=True)
     device = torch.device("cpu")
@@ -1707,19 +1708,32 @@ def test_epoch_rotation_mid_epoch_resume_and_reload(tmp_path):
     assert left["scheduler"]["last_epoch"] == continued["step"]
     assert any(not torch.equal(tensor, left["online_model"][name]) for name, tensor in left["model"].items())
     resume_dir = Path(cfg["output"])
-    assert sorted(p.name for p in resume_dir.glob("*.pt")) == ["best.pt", *(f"epoch_{i:06d}.pt" for i in range(2, 7))]
+    assert sorted(p.name for p in resume_dir.glob("*.pt")) == [
+        "best.pt", *(f"epoch_{i:06d}.pt" for i in range(1, 7)), "last.pt"]
     logs = [json.loads(line) for line in (resume_dir / "metrics.jsonl").read_text().splitlines()]
-    assert [row["epoch"] for row in logs] == list(range(1, 7))
+    assert logs[0]["partial"] and logs[0]["train"] == first["train"]
+    assert [row["epoch"] for row in logs if not row.get("partial")] == list(range(1, 7))
     assert all(row["validation"]["rgb"] >= 0 for row in logs)
     assert all("rgb_psnr_foreground" in row["validation"] and "seg_iou_object" in row["train"] for row in logs)
     best = torch.load(continued["best_checkpoint"], weights_only=True)
-    assert best["progress"]["history"][-1]["validation"]["total"] == min(row["validation"]["total"] for row in logs)
-    with ViewCloudFrames(best["manifest"]["validation"], render_size=cfg["render_size"]) as validation:
-        for checkpoint in (continued["best_checkpoint"], continued["checkpoint"]):
-            state = torch.load(checkpoint, weights_only=True)
+    assert best["metrics"]["validation"]["total"] == min(row["validation"]["total"] for row in logs)
+    epoch = resume_dir / "epoch_000006.pt"
+    torch.testing.assert_close(load_model(epoch, device).state_dict(), left["model"], rtol=0, atol=0)
+    legacy_dir = tmp_path / "legacy-rotation"
+    legacy_dir.mkdir()
+    legacy_settings = {**left["settings"], "checkpoint_every": 10}
+    del legacy_settings["checkpoint_every_epochs"]
+    legacy = {**left, "settings": legacy_settings}
+    del legacy["archive_epoch"]
+    legacy_path = legacy_dir / "epoch_000006.pt"
+    torch.save(legacy, legacy_path)
+    assert train({**cfg, "output": str(legacy_dir), "max_steps": 0}, resume="latest")["checkpoint"] == str(legacy_path)
+    with ViewCloudFrames(left["manifest"]["validation"], render_size=cfg["render_size"]) as validation:
+        for checkpoint, metrics in ((continued["best_checkpoint"], best["metrics"]),
+                                    (continued["checkpoint"], left["progress"]["history"][-1])):
             report = _evaluate(load_model(checkpoint, device), cloud_loader(validation, cfg, device), cfg,
                                DistributedRun(device))
-            assert report == state["progress"]["history"][-1]["validation"]
+            assert report == metrics["validation"]
     model = load_model(continued["checkpoint"], "cpu")
     assert (model.decode(torch.zeros(1, 16, 1, 1, 1), torch.tensor([bounds])).gaussians.opacity.shape
             == (1, 8, 8, 8, 2))
@@ -1908,7 +1922,7 @@ def test_frame_stride_periodic_validation_and_compile_decode(tmp_path, monkeypat
 
     cfg = {**settings(), "data": str(data), "device": "cpu", "epochs": 1, "batch_size": 1,
            "accumulation_steps": 1, "frame_stride": 2, "validate_every": 1, "ema_decay": 0,
-           "checkpoint_every": 10, "output": str(tmp_path / "out")}
+           "output": str(tmp_path / "out")}
     modes = []
     orig_terms = losses.reconstruction_terms
 
@@ -1918,12 +1932,31 @@ def test_frame_stride_periodic_validation_and_compile_decode(tmp_path, monkeypat
 
     from src.training.world3d.encoder_decoder import engine
     monkeypatch.setattr(engine, "reconstruction_terms", spy_terms)
+    train_reports = []
+    original_step = engine._step
+
+    def record_step(*args, **kwargs):
+        report = original_step(*args, **kwargs)
+        if kwargs.get("sample_weight") is not None:
+            train_reports.append(report)
+        return report
+
+    def save_at_epoch(output, state, **kwargs):
+        assert state["progress"]["cursor"] == 0
+        return publish_training(output, state, **kwargs)
+
+    publish_training = engine.save_training_checkpoint
+    monkeypatch.setattr(engine, "_step", record_step)
+    monkeypatch.setattr(engine, "save_training_checkpoint", save_at_epoch)
     result = train(cfg)
     assert result["step"] == 3 and result["compiled"] is False
     assert result["best_checkpoint"] is not None and Path(result["best_checkpoint"]).is_file()
     rows = [json.loads(line) for line in (Path(cfg["output"]) / "metrics.jsonl").read_text().splitlines()]
     assert [row["step"] for row in rows] == [1, 2, 3]
     assert [row.get("partial", False) for row in rows] == [True, True, False]
+    assert [row["train"]["total"] for row in rows] == pytest.approx(
+        [train_reports[0]["total"], train_reports[1]["total"], sum(report["total"] for report in train_reports) / 3]
+    )
     # 每步训练之后即使触发 periodic validation（ema_decay=0），下一训练步依然处于可微与 train() 状态。
     assert modes[:3]
 

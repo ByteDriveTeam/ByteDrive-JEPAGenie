@@ -10,7 +10,6 @@ from contextlib import ExitStack
 from functools import partial
 import hashlib
 from itertools import islice
-import json
 
 import numpy as np
 import torch
@@ -22,8 +21,8 @@ from data.world3d.latent_windows import LatentWindows, cache_episode, load_manif
 from data.world3d.point_clouds import cloud_episodes, split_episode_groups
 from src.model.world3d.encoder_decoder import PointCloudAutoencoder
 from src.model.world3d.world_model import WorldModel
-from src.training.checkpoints import (EMA, output_lock as _lock_output, recover_best, restore_rng, rng_state,
-                                      save_checkpoint, seed_torch, update_best)
+from src.training.checkpoints import (EMA, output_lock as _lock_output, recover_weights, restore_rng, rng_state,
+                                      save_best, save_training_checkpoint, seed_torch, update_best, write_metrics)
 from src.training.checks import require_cuda_bf16
 from src.training.compile import compile_callable, resolve_compile
 from src.training.distributed import DistributedRun, LocalBackward, distributed_run, synchronize_gradients
@@ -234,29 +233,15 @@ def _move_streams(active, device):
             for lane, (memory, history, baseline, previous_target) in active.items()}
 
 
-def _save(output, model, ema, optimizer, scheduler, contract, progress, active, run):
+def _save(output, state, model, optimizer, scheduler, active, run, *, archive_epoch, best):
     ranks = run.gather({**rng_state(run.device), "streams": _move_streams(active, "cpu")})
 
     def publish():
-        state = {**contract, "kind": KIND, "version": VERSION, "model": ema.model.state_dict(),
-                 "online_model": model.state_dict(), "optimizer": optimizer.state_dict(),
-                 "scheduler": scheduler.state_dict(), "progress": progress, "ranks": ranks}
-        save_checkpoint(output / "last.pt", state)
-        _write_metrics(output, progress)
+        state.update(online_model=model.state_dict(), optimizer=optimizer.state_dict(),
+                     scheduler=scheduler.state_dict(), ranks=ranks)
+        save_training_checkpoint(output, state, archive_epoch=archive_epoch, best=best)
 
     run.primary(publish)
-
-
-def _write_metrics(output, progress):
-    rows = list(progress["history"])
-    if progress["cursor"] and (not rows or rows[-1].get("step") != progress["step"]):
-        rows.append({"epoch": progress["epoch"] + 1, "step": progress["step"], "partial": True,
-                     **progress["run"], "train": _report(progress["totals"], progress["counts"]),
-                     "validation": progress["partial_validation"]})
-    text = "".join(json.dumps(row, allow_nan=False) + "\n" for row in rows)
-    temporary = output / "metrics.tmp"
-    temporary.write_text(text, encoding="utf-8")
-    temporary.replace(output / "metrics.jsonl")
 
 
 def _resume_contract(settings, stage, horizon, path, manifest, splits, run):
@@ -291,6 +276,8 @@ def _restore(checkpoint, resume, contract, model, optimizer, scheduler, run):
         operation = "精确续训" if resume is not None else "阶段迁移"
         raise ValueError(f"{operation}需要 v{VERSION} 检查点: {checkpoint}")
     if resume is not None:
+        if "online_model" not in state:
+            raise ValueError(f"精确续训需要完整训练检查点，请使用 --resume latest 或 last.pt: {checkpoint}")
         if any(state.get(key) != value for key, value in contract.items()):
             raise ValueError("续训要求同一阶段、步数、设备类型、模型、训练日程、选优规则、world size、缓存及划分")
         if len(state["optimizer"]["param_groups"]) != len(optimizer.param_groups):
@@ -299,7 +286,7 @@ def _restore(checkpoint, resume, contract, model, optimizer, scheduler, run):
         optimizer.load_state_dict(state["optimizer"])
         scheduler.load_state_dict(state["scheduler"])
         local = state["ranks"][run.rank]
-        return state["progress"], _move_streams(local["streams"], run.device), (state["model"], local)
+        return state["progress"], _move_streams(local["streams"], run.device), state
     if (state["stage"] != contract["stage"] - 1
             or any(state["settings"][key] != contract["settings"][key] for key in MODEL_SETTINGS)
             or any(state[key] != contract[key] for key in ("encoder", "manifest", "split"))):
@@ -358,7 +345,7 @@ def _train_epoch(model, forward, ema, optimizer, scheduler, training, schedule, 
         progress["counts"] = [total + count for total, count in zip(progress["counts"], counts, strict=True)]
         progress["cursor"] += 1
         progress["step"] += 1
-        yield microbatch, active
+        yield microbatch, active, totals, counts
 
 
 def train(settings, stage, resume=None, init_from=None):
@@ -417,16 +404,16 @@ def _train(settings, stage, resume, init_from, run):
                                   min_lr_ratio=settings["min_lr_ratio"])
         with run.check_local():
             progress, active, saved = _restore(checkpoint, resume, contract, model, optimizer, scheduler, run)
-        ema = EMA(model, settings["ema_decay"], saved[0] if saved is not None else None,
+        ema = EMA(model, settings["ema_decay"], saved["model"] if saved is not None else None,
                   step=progress["step"])
         if saved is not None:
-            restore_rng(saved[1], device)
-            del saved
+            restore_rng(saved["ranks"][run.rank], device)
             if same_output:
-                run.primary(recover_best, checkpoint, progress)
+                progress.update(run.primary(recover_weights, output, saved))
             else:
                 progress.pop("best_step", None)
                 progress.pop("best_score", None)
+            del saved
         residency = {**settings, "latent_ram_fraction": settings["latent_ram_fraction"] / run.local_size}
         lanes = max(len(schedule.lanes[run.rank::run.size]), len(validation_schedule.lanes[run.rank::run.size]), 1)
         intervals = None
@@ -454,62 +441,69 @@ def _train(settings, stage, resume, init_from, run):
             run.primary(output.mkdir, parents=True)
             run.primary(lock.enter_context, _lock_output(output))
         validate_every = settings["validate_every"]
+        start_step = progress["step"]
         while progress["epoch"] < settings["epochs"] and (not limit or progress["step"] < limit):
-            for microbatch, active in _train_epoch(model, forward, ema, optimizer, scheduler,
-                                                   training, schedule, settings, stage, progress, active, run):
+            for microbatch, active, step_totals, step_counts in _train_epoch(
+                    model, forward, ema, optimizer, scheduler, training, schedule, settings, stage, progress, active, run):
                 finished = progress["cursor"] == schedule.rounds
                 stopped = bool(limit and progress["step"] >= limit)
                 periodic_val = bool(not finished and validate_every and progress["step"] % validate_every == 0)
-                validation_batch = min(microbatch, settings["batch_size"])
-                if finished:
+                if finished or stopped or periodic_val:
+                    validation_batch = min(microbatch, settings["batch_size"])
                     report = _evaluate(ema.model, validation, validation_batch, device, "fp32", stage, settings, run)
-                    progress["epoch"] += 1
-                    row = {"epoch": progress["epoch"], "step": progress["step"], **progress["run"],
-                           "validation": report, "train": _report(progress["totals"], progress["counts"])}
+                    totals, counts = (progress["totals"], progress["counts"]) if finished else (step_totals, step_counts)
+                    row = {"epoch": progress["epoch"] + 1, "step": progress["step"], **progress["run"],
+                           "validation": report, "train": _report(totals, counts)}
+                    selection = report
                     if open_loop_schedule is not None:
-                        report = _evaluate_schedule(ema.model, validation, open_loop_schedule, validation_batch,
-                                                    device, "fp32", settings, run, teacher_forcing=False)
-                        row["validation_open_loop"] = report
-                    if progress["epoch"] == settings["epochs"] and stage > TEACHER_FORCING_STAGES:
+                        selection = None
+                        if finished or stopped:
+                            selection = _evaluate_schedule(ema.model, validation, open_loop_schedule, validation_batch,
+                                                           device, "fp32", settings, run, teacher_forcing=False)
+                            row["validation_open_loop"] = selection
+                    if finished and stage > TEACHER_FORCING_STAGES:
                         row["long_validation"] = _evaluate_long(ema.model, validation, validation_batch, device,
                                                                 "fp32", settings, run)
                     model.train()
-                    update_best(progress, report["loss"] if report is not None else None)
+                    archive_epoch = None
+                    if finished:
+                        epoch = row["epoch"]
+                        progress.update(epoch=epoch, cursor=0, totals=np.zeros((2, training.horizon)).tolist(),
+                                        counts=[0] * training.horizon, partial_validation=None)
+                        active = {}
+                        if stopped or epoch == settings["epochs"] or epoch % settings["checkpoint_every_epochs"] == 0:
+                            archive_epoch = epoch
+                    else:
+                        row["partial"] = True
+                        progress["partial_validation"] = report
                     progress["history"].append(row)
-                    progress.update(cursor=0, totals=np.zeros((2, training.horizon)).tolist(),
-                                    counts=[0] * training.horizon, partial_validation=None)
-                    active = {}
-                elif periodic_val:
-                    report = _evaluate(ema.model, validation, validation_batch, device, "fp32", stage, settings, run)
-                    model.train()
-                    if stage != 2:
-                        update_best(progress, report["loss"] if report is not None else None)
-                    progress["partial_validation"] = report
-                    progress["history"].append({"epoch": progress["epoch"] + 1, "step": progress["step"],
-                                                "partial": True, **progress["run"], "validation": report,
-                                                "train": _report(progress["totals"], progress["counts"])})
-                elif stopped:
-                    progress["partial_validation"] = _evaluate(ema.model, validation, validation_batch, device,
-                                                                 "fp32", stage, settings, run)
-                    model.train()
-                else:
-                    progress["partial_validation"] = None
-                if finished or stopped or periodic_val or progress["step"] % settings["checkpoint_every"] == 0:
-                    _save(output, model, ema, optimizer, scheduler, contract, progress, active, run)
+                    best = update_best(progress, selection["loss"] if selection is not None else None)
+                    if best or stopped or archive_epoch is not None:
+                        state = {**contract, "kind": KIND, "version": VERSION, "model": ema.model.state_dict(),
+                                 "progress": progress}
+                        if stopped or archive_epoch is not None:
+                            _save(output, state, model, optimizer, scheduler, active, run,
+                                  archive_epoch=archive_epoch, best=best)
+                        else:
+                            run.primary(save_best, output, state)
+                    run.primary(write_metrics, output, progress["history"])
                 if finished or stopped:
                     break
-        if not run.primary((output / "last.pt").is_file):
-            _save(output, model, ema, optimizer, scheduler, contract, progress, active, run)
-        else:
-            run.primary(_write_metrics, output, progress)
-    partial = bool(progress["cursor"])
-    row = progress["history"][-1] if progress["history"] and not partial else {}
-    training_report = _report(progress["totals"], progress["counts"]) if partial else row.get("train")
+        if progress["step"] == start_step:
+            if not run.primary((output / "last.pt").is_file):
+                state = {**contract, "kind": KIND, "version": VERSION, "model": ema.model.state_dict(),
+                         "progress": progress}
+                _save(output, state, model, optimizer, scheduler, active, run, archive_epoch=None, best=False)
+            history = progress["history"]
+            if history and history[-1]["step"] == progress["step"]:
+                run.primary(write_metrics, output, history)
+    history = progress["history"]
+    row = history[-1] if history and history[-1]["step"] == progress["step"] else {}
     return {"checkpoint": str(output / "last.pt"), "stage": stage, "horizon": horizon, "step": progress["step"],
-            "best_checkpoint": str(output / "best.pt") if "best_step" in progress else None,
+            "best_checkpoint": str(output / "best.pt") if (output / "best.pt").is_file() else None,
             "epoch": progress["epoch"], "device": str(device), "world_size": run.size, "train_windows": schedule.windows,
-            "validation_windows": validation_schedule.windows, "train": training_report,
-            "validation": progress["partial_validation"] if partial else row.get("validation"),
+            "validation_windows": validation_schedule.windows, "train": row.get("train"),
+            "validation": row.get("validation", progress["partial_validation"]),
             "validation_open_loop": row.get("validation_open_loop"),
             "long_validation": row.get("long_validation"), "latent_io": latent_io,
             "compiled": compile_enabled, "flex_attention": flex_enabled}
