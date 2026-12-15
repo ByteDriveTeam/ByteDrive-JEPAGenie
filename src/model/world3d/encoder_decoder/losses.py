@@ -218,20 +218,22 @@ def reconstruction_terms(decoded, targets, settings, profile=None, *, training=F
             cam_valid & (cam_seg > 0) & (rendered.alpha.detach() > _DEPTH_ALPHA_THRESHOLD)
             & (rendered.depth.detach() > 0.0)
         )
-        if depth_mask.any():
-            depth_counts = (class_masks[..., 1:] & depth_mask[..., None]).sum(dim=(0, 1, 2))
-            depth_class_weights = F.pad(_class_weights(depth_counts), (1, 0))
-            # 乘以分离的 alpha 权重精确抵消 expected_depth = acc_depth / alpha 反传中的 1/alpha 放大。
-            depth_weights = depth_class_weights[cam_seg[depth_mask]] * rendered.alpha[depth_mask].detach().clamp(0.0, 1.0)
-            depth_errors = F.smooth_l1_loss(
-                rendered.depth[depth_mask].clamp(near, far).log(),
-                cam_depth[depth_mask].clamp(near, far).log(),
-                beta=depth_beta,
-                reduction="none",
-            )
-            depth_loss = (depth_errors * depth_weights).sum()
-        else:
-            depth_loss = rendered.depth.sum() * 0.0
+        depth_counts = (class_masks[..., 1:] & depth_mask[..., None]).sum(dim=(0, 1, 2))
+        depth_class_weights = F.pad(_class_weights(depth_counts), (1, 0))
+        depth_mask_f = depth_mask.to(rendered.depth.dtype)
+        # 乘以分离的 alpha 权重精确抵消 expected_depth = acc_depth / alpha 反传中的 1/alpha 放大；
+        # 全程使用稠密掩码算子避免 CUDA depth_mask.any() 与布尔索引触发 GPU-CPU 同步。
+        depth_weights = depth_class_weights[cam_seg] * rendered.alpha.detach().clamp(0.0, 1.0) * depth_mask_f
+        near_fill = rendered.depth.new_full((), near)
+        pred_depth_safe = torch.where(depth_mask, rendered.depth, near_fill).clamp(near, far)
+        gt_depth_safe = torch.where(depth_mask, cam_depth, near_fill).clamp(near, far)
+        depth_errors = F.smooth_l1_loss(
+            pred_depth_safe.log(),
+            gt_depth_safe.log(),
+            beta=depth_beta,
+            reduction="none",
+        )
+        depth_loss = (depth_errors * depth_weights).sum()
         depth_losses.append(depth_loss)
 
         # 仅限制上界，保留 alpha -> 1 时 1 - alpha <= 0 处回传到 alpha 的梯度；
@@ -248,10 +250,8 @@ def reconstruction_terms(decoded, targets, settings, profile=None, *, training=F
             foreground = cam_seg > 1
             foreground_errors.append((squared_error.sum(dim=-1) * foreground).sum().double())
             foreground_values.append(foreground.sum() * squared_error.shape[-1])
-            if depth_mask.any():
-                depth_maes.append((rendered.depth[depth_mask] - cam_depth[depth_mask]).abs().mean() * 1000.0)
-            else:
-                depth_maes.append(rendered.depth.new_zeros(()))
+            depth_diff = torch.where(depth_mask, (rendered.depth - cam_depth).abs(), rendered.depth.new_zeros(()))
+            depth_maes.append(depth_diff.sum() / depth_mask.sum().clamp_min(1) * 1000.0)
             predicted_seg = probs.argmax(-1)
             seg_accs.append((predicted_seg == cam_seg).float().mean())
             predicted_masks = predicted_seg[..., None] == class_ids

@@ -325,11 +325,11 @@ class PointCloudAutoencoder(nn.Module):
             boxes.append(box)
         return self.encode_normalized(normalized, rgb, torch.stack(boxes))
 
-    def compile_decode(self):
-        """编译静态形状解码内核，不修改模块权重键名或外部接口。"""
+    def compile_decode(self, *, dynamic=True):
+        """编译动态批量解码内核，不修改模块权重键名或外部接口。"""
         from src.training.compile import compile_callable
 
-        self._decode_impl = compile_callable(self._decode_tensors)
+        self._decode_impl = compile_callable(self._decode_tensors, dynamic=dynamic)
 
     def _decode_tensors(self, latent, bounds):
         features = F.gelu(self.decoder_input(latent))

@@ -8,7 +8,7 @@
 
 from contextlib import ExitStack, nullcontext
 from itertools import islice
-from math import ceil
+from math import ceil, isfinite
 from time import perf_counter
 
 import torch
@@ -16,6 +16,7 @@ import torch
 from config import project_path
 from data.world3d import ViewCloudFrames, split_view_episodes
 from src.model.world3d.encoder_decoder import PointCloudAutoencoder
+from src.model.world3d.encoder_decoder.checks import skip_bounds_value_check
 from src.model.world3d.encoder_decoder.losses import (RenderTargets, augmented_view, consistency_loss,
                                                       perturb_latent, reconstruction_terms, scheduled_loss_weights,
                                                       summarize_render_metrics)
@@ -163,8 +164,6 @@ def _step(model, targets, settings, profile=None, *, sample_weight=None, precisi
         terms, metrics = reconstruction_terms(outputs, targets, settings, profile=profile, training=training)
         loss = sum(weights[name] * value for name, value in terms.items())
         _elapsed(device, start, "supervision", profile)
-        if not torch.isfinite(loss):
-            raise RuntimeError("3DWS 重建损失出现非有限值")
         start = perf_counter()
         if training:
             if probe_grad_norms and view_index == 0 and grad_norms_out is not None:
@@ -179,15 +178,13 @@ def _step(model, targets, settings, profile=None, *, sample_weight=None, precisi
             latent_grads.append(base_latent.grad)
         _elapsed(device, start, "backward", profile)
         summary = {**terms, **metrics, "total": loss}
-        numbers = torch.stack([value.detach() for value in summary.values()]).tolist()
-        for name, value in zip(summary, numbers):
-            reports[name] = reports.get(name, 0.0) + value / view_count
+        for name, value in summary.items():
+            detached = value.detach().double() / view_count
+            reports[name] = detached if name not in reports else reports[name] + detached
         del base_latent, decoder_latent, outputs, terms, metrics, loss, summary
     if training:
         start = perf_counter()
         consistency = consistency_loss(*views, targets)
-        if not torch.isfinite(consistency):
-            raise FloatingPointError("3DWS 一致性损失出现非有限值")
         if probe_grad_norms and grad_norms_out is not None:
             weighted_cons = weights["consistency"] * consistency
             if weights["consistency"] > 0 and weighted_cons.requires_grad:
@@ -201,14 +198,34 @@ def _step(model, targets, settings, profile=None, *, sample_weight=None, precisi
         torch.autograd.backward((*views, (sample_weight * weights["consistency"]) * consistency),
                                 (*latent_grads, None))
         _elapsed(device, start, "backward", profile)
-        reports["consistency"] = consistency.item()
-        reports["total"] += weights["consistency"] * reports["consistency"]
+        consistency_value = consistency.detach().double()
+        reports["consistency"] = consistency_value
+        reports["total"] = reports["total"] + weights["consistency"] * consistency_value
     return reports
 
 
 def _accumulate(totals, report, count):
     for name, value in report.items():
-        totals[name] = totals.get(name, 0.0) + value * count
+        scaled = value * count
+        totals[name] = scaled if name not in totals else totals[name] + scaled
+
+
+def _materialize_metrics(totals, *, error_message="3DWS 重建损失出现非有限值"):
+    """在步边界或评估末尾一次性将设备端标量统计同步回 CPU 并校验有限性。"""
+    if not totals:
+        return {}
+    keys = tuple(totals)
+    values = list(totals.values())
+    if isinstance(values[0], torch.Tensor):
+        numbers = torch.stack([value.detach().double() for value in values]).tolist()
+    else:
+        numbers = [float(value) for value in values]
+    result = dict(zip(keys, numbers, strict=True))
+    if not all(isfinite(value) for value in numbers):
+        if "consistency" in result and not isfinite(result["consistency"]):
+            raise FloatingPointError("3DWS 一致性损失出现非有限值")
+        raise RuntimeError(error_message)
+    return result
 
 
 @torch.no_grad()
@@ -217,10 +234,11 @@ def _evaluate(model, loader, settings, run):
         return None
     model.eval()
     totals = {}
-    with run.check_local():
+    with run.check_local(), skip_bounds_value_check():
         for batch in loader:
             targets = _batch(batch, run.device, model.sizes)
             _accumulate(totals, _step(model, targets, settings), len(targets))
+        totals = _materialize_metrics(totals, error_message="3DWS 验证损失出现非有限值")
     return _global_metrics(totals, len(loader.dataset), run)
 
 
@@ -337,7 +355,8 @@ def _train(settings, resume, run, lock, *, precision):
     effective = batch_size * accumulation * run.size
     with (ViewCloudFrames(manifest["train"], open_files=settings["open_files_per_worker"],
                           render_size=settings["render_size"]) as training,
-          ViewCloudFrames(manifest["validation"], render_size=settings["render_size"]) as validation):
+          ViewCloudFrames(manifest["validation"], open_files=min(4, settings["open_files_per_worker"]),
+                          render_size=settings["render_size"]) as validation):
         if not len(training):
             raise ValueError("3DWS 自编码器训练划分没有有效点云帧")
         total_steps = ceil(len(training) / effective) * settings["epochs"]
@@ -360,6 +379,8 @@ def _train(settings, resume, run, lock, *, precision):
         compile_enabled = resolve_compile(settings["compile"], device)
         if compile_enabled:
             model.compile_decode()
+            if ema.model is not model:
+                ema.model.compile_decode()
         if saved is not None:
             restore_rng(local, device)
             del saved
@@ -373,6 +394,7 @@ def _train(settings, resume, run, lock, *, precision):
         train_batches = cloud_loader(training, settings, device, order)
         val_batches = cloud_loader(validation, settings, device, range(run.rank, len(validation), run.size),
                                    training=False)
+        step_profile = None if device.type == "cuda" else profile
         stream = None
         start_step = progress["step"]
         try:
@@ -395,13 +417,13 @@ def _train(settings, resume, run, lock, *, precision):
                     step_opacity = {} if should_probe else None
                     step_totals = {}
                     optimizer.zero_grad(set_to_none=True)
-                    with run.check_local(), forward.no_sync():
+                    with run.check_local(), forward.no_sync(), skip_bounds_value_check():
                         for micro_index, batch in enumerate(islice(stream, ceil(local_count / batch_size))):
                             profile["data_wait"] = profile.get("data_wait", 0.0) + perf_counter() - data_clock
                             targets = _batch(batch, device, model.sizes)
                             probe_now = should_probe and micro_index == 0
                             report = _step(
-                                model, targets, settings, profile,
+                                model, targets, settings, step_profile,
                                 sample_weight=len(targets) / group_count, precision=precision, forward=forward,
                                 loss_weights=step_weights, probe_grad_norms=probe_now,
                                 grad_norms_out=step_grad_norms if probe_now else None,
@@ -409,6 +431,7 @@ def _train(settings, resume, run, lock, *, precision):
                             )
                             _accumulate(step_totals, report, len(targets))
                             data_clock = perf_counter()
+                        step_totals = _materialize_metrics(step_totals)
                     _accumulate(progress["totals"], step_totals, 1)
                     synchronize_gradients(model, run)
                     torch.nn.utils.clip_grad_norm_(model.parameters(), settings["clip_grad"], error_if_nonfinite=True)
@@ -463,7 +486,7 @@ def _train(settings, resume, run, lock, *, precision):
                     if finished or stopped:
                         break
         finally:
-            del stream, train_batches
+            del stream, train_batches, val_batches
     history = progress["history"]
     row = history[-1] if history and history[-1]["step"] == progress["step"] else {}
     if row and progress["step"] == start_step:

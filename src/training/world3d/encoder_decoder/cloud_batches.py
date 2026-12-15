@@ -1,12 +1,13 @@
 """按可续训顺序预取变长点云，并按分辨率打包所选相机帧。
 
 模块: src/training/world3d/encoder_decoder/cloud_batches.py
-依赖: numpy, torch, src.model.world3d.encoder_decoder.checks
+依赖: numpy, torch, 标准库, src.model.world3d.encoder_decoder.checks
 读取配置: world3d_encoder_decoder（经参数传入）
 对外接口: SAMPLING_KEYS, CloudOrder, cloud_loader
 """
 
 from itertools import pairwise
+from math import ceil
 
 import numpy as np
 import torch
@@ -102,7 +103,12 @@ def _collate(clouds):
 
 def cloud_loader(dataset, settings, device, sampler=None, *, training=True):
     """返回支持 Windows spawn、页锁定和独立随机流的点云/多视角加载器。"""
-    workers = settings["num_workers"] if sampler is not None and training else 0
+    workers = 0
+    if sampler is not None and settings["num_workers"] > 0 and len(dataset):
+        sample_count = len(sampler) if hasattr(sampler, "__len__") else len(dataset)
+        if sample_count > 0:
+            limit = settings["num_workers"] if training else min(2, settings["num_workers"])
+            workers = min(limit, max(1, ceil(sample_count / settings["batch_size"]))) if not training else limit
     options = {"multiprocessing_context": "spawn", "prefetch_factor": settings["prefetch_batches"],
                "persistent_workers": True} if workers else {}
     generator = torch.Generator().manual_seed(settings["seed"])

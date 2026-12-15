@@ -57,24 +57,35 @@ def _fourier(values, bands):
     return torch.cat((phase.sin(), phase.cos()), dim=-1).flatten(-2)
 
 
-def _memory_scan(logits, values, initial=None):
-    if initial is None:
-        first = values[:, :1].float()
-        if values.shape[1] == 1:
-            return first
-        tail = _memory_scan(logits[:, 1:], values[:, 1:], first[:, 0])
-        return torch.cat((first, tail), dim=1)
+def _memory_scan(logits, values, initial=None, *, max_steps=None):
+    values_f = values.float()
     write = logits.float().sigmoid()
-    forget = 1 - write
-    added = write * values.float()
-    offset = 1
-    while offset < values.shape[1]:
-        later = forget[:, offset:]
-        # 后缀仿射变换作用于前缀状态，时间顺序由组合方向决定。
-        added = torch.cat((added[:, :offset], later * added[:, :-offset] + added[:, offset:]), dim=1)
-        forget = torch.cat((forget[:, :offset], later * forget[:, :-offset]), dim=1)
-        offset *= 2
-    return added + forget * initial[:, None]
+    steps = values_f.shape[1]
+    idx = torch.arange(steps, device=values_f.device)
+    view_shape = (1, -1) + (1,) * (values_f.ndim - 2)
+    if initial is None:
+        is_first = (idx == 0).view(view_shape)
+        write = torch.where(is_first, torch.ones_like(write), write)
+    forget = 1.0 - write
+    added = write * values_f
+    if torch.compiler.is_compiling() and max_steps is not None and max_steps > 1 and steps <= max_steps:
+        # 固定轮数无分支并行扫描，避免 while offset < S 与负索引切片触发 SymInt 重编译。
+        rounds = (max_steps - 1).bit_length()
+        for shift in range(rounds):
+            offset = 1 << shift
+            prev_idx = (idx - offset).clamp_min(0)
+            valid = (idx >= offset).view(view_shape)
+            added = torch.where(valid, forget * added.index_select(1, prev_idx) + added, added)
+            forget = torch.where(valid, forget * forget.index_select(1, prev_idx), forget)
+    else:
+        offset = 1
+        while offset < steps:
+            later = forget[:, offset:]
+            # 后缀仿射变换作用于前缀状态，时间顺序由组合方向决定。
+            added = torch.cat((added[:, :offset], later * added[:, :-offset] + added[:, offset:]), dim=1)
+            forget = torch.cat((forget[:, :offset], later * forget[:, :-offset]), dim=1)
+            offset *= 2
+    return added if initial is None else added + forget * initial[:, None]
 
 
 def _memory_gate_bias(dim, timescale):
@@ -115,8 +126,9 @@ class MemoryFiLM(nn.Module):
 class TemporalMemory(nn.Module):
     """扫描窗口内的历史，再跨预测步扫描各窗口的末态。"""
 
-    def __init__(self, dim):
+    def __init__(self, dim, *, high_max_steps=HISTORY_FRAMES):
         super().__init__()
+        self._high_max_steps = int(high_max_steps)
         self.low_gate_norm = nn.LayerNorm(dim)
         self.low_gate = nn.Linear(dim, dim)
         self.high_gate_norm = nn.LayerNorm(dim)
@@ -129,9 +141,16 @@ class TemporalMemory(nn.Module):
 
     def forward(self, tokens, batch_steps, initial):
         history = tokens[:, :-1]
-        low = _memory_scan(self.low_gate(self.low_gate_norm(history)), history).unflatten(0, batch_steps)
+        low = _memory_scan(
+            self.low_gate(self.low_gate_norm(history)), history, max_steps=HISTORY_FRAMES
+        ).unflatten(0, batch_steps)
         summaries = low[:, :, -1]
-        high = _memory_scan(self.high_gate(self.high_gate_norm(summaries.to(tokens.dtype))), summaries, initial)
+        high = _memory_scan(
+            self.high_gate(self.high_gate_norm(summaries.to(tokens.dtype))),
+            summaries,
+            initial,
+            max_steps=self._high_max_steps,
+        )
         # 首帧建立低级状态并绕过调制；低级与高级记忆并联生成缩放和平移，直接作用于后续历史与查询。
         low = low[:, :, 1:].to(tokens.dtype)
         targets = tokens[:, 1:]
@@ -191,7 +210,7 @@ class SpaceTimeAttention(nn.Module):
 class Block(nn.Module):
     """执行全时空注意力，偶数层在 FFN 前调制记忆。"""
 
-    def __init__(self, settings, ffn_hidden, inject_action):
+    def __init__(self, settings, ffn_hidden, inject_action, *, high_max_steps=HISTORY_FRAMES):
         super().__init__()
         dim = settings["dim"]
         film_hidden = settings["film_hidden"]
@@ -199,7 +218,7 @@ class Block(nn.Module):
         self.attention = SpaceTimeAttention(dim, settings["heads"], settings["no_rope_heads"])
         self.ffn_norm = nn.LayerNorm(dim)
         self.ffn = FeedForward(dim, hidden_dim=ffn_hidden)
-        self.memory = None if inject_action else TemporalMemory(dim)
+        self.memory = None if inject_action else TemporalMemory(dim, high_max_steps=high_max_steps)
         self.film = (nn.Sequential(nn.Linear(CONDITION_FEATURE_DIM, film_hidden), nn.SiLU(),
                                    nn.Linear(film_hidden, 2 * dim))
                      if inject_action else None)
@@ -232,8 +251,11 @@ class WorldModel(nn.Module):
         self.dim = settings["dim"]
         ffn_hidden = int(self.dim * settings["ffn_mult"])
         self.input = nn.Linear(latent_channels, self.dim)
-        self.blocks = nn.ModuleList(Block(settings, ffn_hidden, index % 2 == 0)
-                                    for index in range(settings["layers"]))
+        high_max_steps = max(HISTORY_FRAMES, int(settings.get("tbptt_steps", HISTORY_FRAMES)))
+        self.blocks = nn.ModuleList(
+            Block(settings, ffn_hidden, index % 2 == 0, high_max_steps=high_max_steps)
+            for index in range(settings["layers"])
+        )
         self.norm = nn.LayerNorm(self.dim)
         self.head = FeedForward(self.dim, latent_channels, hidden_dim=ffn_hidden)
         time = torch.arange(HISTORY_FRAMES + 1)

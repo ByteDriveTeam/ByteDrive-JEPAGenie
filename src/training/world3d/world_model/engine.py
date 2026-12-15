@@ -148,12 +148,12 @@ def _global_totals(totals, counts, run):
     return values, [int(count) for count in counts]
 
 
-def _evaluate(model, validation, batch_size, device, precision, stage, settings, run=None):
+def _evaluate(model, validation, batch_size, device, precision, stage, settings, run=None, *, forward=None):
     run = run or DistributedRun(device)
     schedule = StreamSchedule(validation.runs, validation.horizon, settings["batch_size"] * run.size,
                               settings["stream_chunks"], non_overlapping=settings["stream_non_overlapping"])
     return _evaluate_schedule(model, validation, schedule, batch_size, device, precision, settings, run,
-                              teacher_forcing=stage <= TEACHER_FORCING_STAGES)
+                              teacher_forcing=stage <= TEACHER_FORCING_STAGES, forward=forward)
 
 
 def _stage2_validation_schedule(validation, settings, run):
@@ -172,7 +172,8 @@ def _stage2_validation_schedule(validation, settings, run):
     return StreamSchedule(windows, steps, settings["batch_size"] * run.size)
 
 
-def _evaluate_schedule(model, validation, schedule, batch_size, device, precision, settings, run, *, teacher_forcing):
+def _evaluate_schedule(model, validation, schedule, batch_size, device, precision, settings, run, *,
+                       teacher_forcing, forward=None):
     if not schedule.rounds:
         return None
     model.eval()
@@ -184,7 +185,7 @@ def _evaluate_schedule(model, validation, schedule, batch_size, device, precisio
             reports, active = stream_group(model, validation, _local_group(group, run), active, batch_size,
                                            device, precision, settings["tbptt_steps"],
                                            dynamic_voxel_alpha=settings["dynamic_voxel_alpha"],
-                                           teacher_forcing=teacher_forcing)
+                                           teacher_forcing=teacher_forcing, forward=forward)
             _accumulate(reports, totals, counts)
     values, counts = _global_totals(totals, counts, run)
     if not np.isfinite(values).all():
@@ -192,7 +193,7 @@ def _evaluate_schedule(model, validation, schedule, batch_size, device, precisio
     return _report(values, counts)
 
 
-def _evaluate_long(model, validation, batch_size, device, precision, settings, run=None):
+def _evaluate_long(model, validation, batch_size, device, precision, settings, run=None, *, forward=None):
     model.eval()
     # 每个留出回合最多取一个连续段，优先选能覆盖更多报告步数的回合。
     runs = {}
@@ -210,7 +211,7 @@ def _evaluate_long(model, validation, batch_size, device, precision, settings, r
             reports, active = stream_group(model, validation, _local_group(group, run), active, batch_size,
                                            device, precision, settings["tbptt_steps"],
                                            dynamic_voxel_alpha=settings["dynamic_voxel_alpha"],
-                                           teacher_forcing=False, group_by_age=True)
+                                           teacher_forcing=False, group_by_age=True, forward=forward)
             for chunks, losses in reports:
                 age = chunks[0].age
                 for index, step in enumerate(LONG_VALIDATION_STEPS):
@@ -419,13 +420,21 @@ def _train(settings, stage, resume, init_from, run):
         with run.check_local():
             compile_enabled = resolve_compile(settings["compile"], device)
             flex_enabled = model.prepare_flex_attention(device) if compile_enabled else False
+            if flex_enabled and ema.model is not model:
+                ema.model.prepare_flex_attention(device)
             latent_io = place_latents(packed, model, optimizer, lambda: training[0], residency, stage, device,
                                       progress, lanes, intervals=intervals, compiled=compile_enabled)
         latent_io.update(path=str(cache_directory), reused=cache_reused)
+        eval_forward = None
         if compile_enabled:
             compiled_methods = {"forward_windows": compile_callable(model.forward_windows, dynamic=True),
                                 "forward_step": compile_callable(model.forward_step, dynamic=True)}
             forward = LocalBackward(model, run, methods=compiled_methods)
+            eval_methods = {"forward_windows": compile_callable(ema.model.forward_windows, dynamic=True),
+                            "forward_step": compile_callable(ema.model.forward_step, dynamic=True)}
+
+            def eval_forward(method, *args, **kwargs):
+                return eval_methods[method](*args, **kwargs)
         else:
             forward = LocalBackward(model, run)
         if not same_output:
@@ -441,7 +450,8 @@ def _train(settings, stage, resume, init_from, run):
                 periodic_val = bool(not finished and validate_every and progress["step"] % validate_every == 0)
                 if finished or stopped or periodic_val:
                     validation_batch = min(microbatch, settings["batch_size"])
-                    report = _evaluate(ema.model, validation, validation_batch, device, "fp32", stage, settings, run)
+                    report = _evaluate(ema.model, validation, validation_batch, device, "fp32", stage, settings, run,
+                                       forward=eval_forward)
                     totals, counts = (progress["totals"], progress["counts"]) if finished else (step_totals, step_counts)
                     row = {"epoch": progress["epoch"] + 1, "step": progress["step"], **progress["run"],
                            "validation": report, "train": _report(totals, counts)}
@@ -450,11 +460,12 @@ def _train(settings, stage, resume, init_from, run):
                         selection = None
                         if finished or stopped:
                             selection = _evaluate_schedule(ema.model, validation, open_loop_schedule, validation_batch,
-                                                           device, "fp32", settings, run, teacher_forcing=False)
+                                                           device, "fp32", settings, run, teacher_forcing=False,
+                                                           forward=eval_forward)
                             row["validation_open_loop"] = selection
                     if finished and stage > TEACHER_FORCING_STAGES:
                         row["long_validation"] = _evaluate_long(ema.model, validation, validation_batch, device,
-                                                                "fp32", settings, run)
+                                                                "fp32", settings, run, forward=eval_forward)
                     model.train()
                     archive_epoch = None
                     if finished:

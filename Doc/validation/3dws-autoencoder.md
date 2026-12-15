@@ -369,3 +369,10 @@ CUDA 内核、吞吐及 BF16 跨修复版本续训的数值轨迹待在目标 GP
   - `seg_loss` 在背景区 $\alpha \in \{1 - 10^{-7}, 1.0, 1 + 10^{-7}\}$ 与前景极低概率（`1e-8`、`0.0`）处均保持非零有限梯度，且 `_safe_nll` 在 $10^{-6}$ 处 $C^1$ 连续；
   - `gsplat` CPU 替身与 `_expected_depth` / `_rasterize_torch` 统一按 `alpha > 1e-6` 掩码期望深度，低 `alpha` 边缘噪点输出 `0.0` 且零梯度；同时验证 `training_objective_version == 13` 精确续训与 v12 检查点推理兼容/续训拒绝。
 - **未验证项与已知限制。** 本机无 CUDA GPU 与真实 `gsplat` 运行时，CUDA `gsplat` 真实内核（`test_gsplat_matches_torch_reference`）、默认 `48×48×24` 规模真实多视角数据长程收敛及各类真实梯度范数分布待目标 GPU 环境实测。
+
+### 自编码器训练与验证同步消除、动态编译与多进程验证预取
+
+- **已实施优化与新增单元测试（CPU/模拟 CUDA）。**
+  - `losses.py` 中深度损失与深度 MAE 改用纯稠密掩码张量算子（`torch.where` + `depth_mask.to(dtype)`），消除每微批 `depth_mask.any()` 与布尔索引；`engine.py` 将 `_step` 指标与有限性校验延后至优化器步边界与 `_evaluate` 末尾单次 `_materialize_metrics`（CUDA 训练关闭每微批 `torch.cuda.synchronize` 分段计时），并在训练/验证作用域通过 `skip_bounds_value_check()` 跳过重复 GPU 边界数值同步（外部公开入口校验保持不变）。新增单元测试验证替身 `render_gaussians` 下 `_step` 训练与评估同步计数（`any`/`item`/`tolist`/`isfinite`/布尔索引）均为 `0`，步边界单次 `.tolist()` 正常触发 `RuntimeError` / `FloatingPointError`。
+  - `PointCloudAutoencoder.compile_decode(dynamic=True)` 启用动态批量编译，训练期对 `ema.model` 同步启用 `compile_decode()`；`cloud_loader(..., training=False)` 在非空验证集允许 `min(2, num_workers)` 轻量多进程预取并在结束时释放持久化 worker。新增单元测试验证 `compile_decode(dynamic=True)`、`ema.model` 同步编译、验证多进程与空验证集回退，以及全量 3DWS/配置回归。
+- **未验证项与已知限制。** 本机无 NVIDIA CUDA / Triton / `gsplat` 环境（`torch 2.15.0+xpu`），真实 CUDA 流水线 `cudaStreamSynchronize` 降低幅度、Inductor 核融合与 4 小时真实多视角数据集端到端训练/验证耗时待在目标 CUDA 训练机实测。

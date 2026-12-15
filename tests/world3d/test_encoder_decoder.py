@@ -1530,8 +1530,8 @@ def test_viewwise_backward_matches_joint_gradients_and_releases_decoder(monkeypa
     optimizer.step()
     assert len(decoded) == 2 and len(encoder_backward) == 1
     assert saved and all(item() is None for item in saved)
-    assert report["total"] == pytest.approx(combined.item())
-    assert report["consistency"] == pytest.approx(consistency.item())
+    assert float(report["total"]) == pytest.approx(combined.item())
+    assert float(report["consistency"]) == pytest.approx(consistency.item())
     assert norms["decoder_input"] == pytest.approx(expected_decoder)
     assert norms["latent"] == pytest.approx(expected_latent)
     for observed, expected in zip(model.parameters(), reference.parameters(), strict=True):
@@ -1955,7 +1955,8 @@ def test_frame_stride_periodic_validation_and_compile_decode(tmp_path, monkeypat
     assert [row["step"] for row in rows] == [1, 2, 3]
     assert [row.get("partial", False) for row in rows] == [True, True, False]
     assert [row["train"]["total"] for row in rows] == pytest.approx(
-        [train_reports[0]["total"], train_reports[1]["total"], sum(report["total"] for report in train_reports) / 3]
+        [float(train_reports[0]["total"]), float(train_reports[1]["total"]),
+         sum(float(report["total"]) for report in train_reports) / 3]
     )
     # 每步训练之后即使触发 periodic validation（ema_decay=0），下一训练步依然处于可微与 train() 状态。
     assert modes[:3]
@@ -1963,15 +1964,18 @@ def test_frame_stride_periodic_validation_and_compile_decode(tmp_path, monkeypat
     with pytest.raises(ValueError, match="不兼容"):
         train({**cfg, "frame_stride": 1}, resume="latest")
 
-    # compile_decode 应保留模型 state_dict 键名并与未编译输出完全一致。
+    # compile_decode 应默认传入 dynamic=True、保留模型 state_dict 键名并与未编译输出完全一致。
     from src.training import compile as compile_mod
 
     model = PointCloudAutoencoder(settings()).eval()
     before_keys = list(model.state_dict().keys())
     latent = torch.zeros(1, settings()["latent_channels"], 1, 1, 1)
     expected = model.decode(latent, UNIT_BOUNDS[None])
-    monkeypatch.setattr(compile_mod, "compile_callable", lambda fn, dynamic=None: fn)
+    compile_calls = []
+    monkeypatch.setattr(compile_mod, "compile_callable",
+                        lambda fn, dynamic=None: (compile_calls.append(dynamic), fn)[1])
     model.compile_decode()
+    assert compile_calls == [True]
     assert list(model.state_dict().keys()) == before_keys
     actual = model.decode(latent, UNIT_BOUNDS[None])
     torch.testing.assert_close(actual.gaussians.center, expected.gaussians.center)
@@ -2642,4 +2646,137 @@ def test_renderer_expected_depth_masks_low_alpha_on_both_backends(monkeypatch):
     hi_means_grad, hi_opacity_grad = torch.autograd.grad(gs_out.depth[0, 0, 0], (means, opacity))
     assert hi_means_grad[0, 2].item() == pytest.approx(1.0)
     assert hi_means_grad[1].abs().sum().item() == 0.0 and hi_opacity_grad.abs().sum().item() == 0.0
+
+
+def test_step_and_depth_loss_avoid_per_microbatch_syncs_and_check_finite_at_boundary(monkeypatch):
+    from src.model.world3d.encoder_decoder.checks import skip_bounds_value_check, validate_bounds
+    from src.training.world3d.encoder_decoder.engine import _materialize_metrics
+
+    cfg = {**settings(), "random_background": False, "latent_noise_max": 0.0}
+    model = PointCloudAutoencoder(cfg)
+    xyz = torch.tensor([[0.1, 0.2, 0.3], [-0.2, 0.1, -0.1]])
+    rgb = torch.full((2, 3), 120, dtype=torch.uint8)
+    valid_views = _synthetic_views(UNIT_BOUNDS, size=(16, 16), num_cams=2)
+    empty_depth_views = _synthetic_views(UNIT_BOUNDS, size=(16, 16), num_cams=2, fill_seg=0)
+    empty_depth_views["depth_valid"].zero_()
+    targets = [
+        RenderTargets(xyz, rgb, model.sizes, UNIT_BOUNDS, views=valid_views),
+        RenderTargets(xyz[:0], rgb[:0], model.sizes, UNIT_BOUNDS, views=empty_depth_views),
+    ]
+
+    # skip_bounds_value_check 在作用域内跳过值同步但仍保留形状/dtype 校验，退出后自动恢复。
+    bad_value_bounds = torch.tensor([[[1.0, 1.0, 1.0], [-1.0, -1.0, -1.0]]])
+    with pytest.raises(ValueError, match="上界必须大于下界"):
+        validate_bounds(bad_value_bounds, 1)
+    with pytest.raises(RuntimeError, match="exit check"), skip_bounds_value_check():
+        validate_bounds(bad_value_bounds, 1)
+        with pytest.raises(ValueError, match="浮点"):
+            validate_bounds(torch.zeros((1, 2, 2)), 1)
+        raise RuntimeError("exit check")
+    with pytest.raises(ValueError, match="上界必须大于下界"):
+        validate_bounds(bad_value_bounds, 1)
+
+    syncs = {"any": 0, "item": 0, "tolist": 0, "isfinite": 0, "bool_index": 0}
+    orig_any = torch.Tensor.any
+    orig_item = torch.Tensor.item
+    orig_tolist = torch.Tensor.tolist
+    orig_isfinite = torch.isfinite
+    orig_getitem = torch.Tensor.__getitem__
+
+    def count_any(self, *args, **kwargs):
+        syncs["any"] += 1
+        return orig_any(self, *args, **kwargs)
+
+    def count_item(self, *args, **kwargs):
+        syncs["item"] += 1
+        return orig_item(self, *args, **kwargs)
+
+    def count_tolist(self, *args, **kwargs):
+        syncs["tolist"] += 1
+        return orig_tolist(self, *args, **kwargs)
+
+    def count_isfinite(tensor, *args, **kwargs):
+        syncs["isfinite"] += 1
+        return orig_isfinite(tensor, *args, **kwargs)
+
+    def count_getitem(self, key):
+        if isinstance(key, torch.Tensor) and key.dtype == torch.bool:
+            syncs["bool_index"] += 1
+        return orig_getitem(self, key)
+
+    with monkeypatch.context() as patch, skip_bounds_value_check():
+        patch.setattr(torch.Tensor, "any", count_any)
+        patch.setattr(torch.Tensor, "item", count_item)
+        patch.setattr(torch.Tensor, "tolist", count_tolist)
+        patch.setattr(torch, "isfinite", count_isfinite)
+        patch.setattr(torch.Tensor, "__getitem__", count_getitem)
+        # 替身 render_gaussians 模拟 CUDA gsplat 无同步前向；_rasterize_torch 的 CPU 排序上限统计不在 CUDA 路径中。
+        patch.setattr(
+            losses, "render_gaussians",
+            lambda center, scale, rotation, opacity, color, semantic, viewmats, ks, w, h, **_kw: RenderedViews(
+                torch.full((len(viewmats), h, w, 3), 0.4, device=center.device) + center.sum() * 0.0,
+                torch.full((len(viewmats), h, w), 1.5, device=center.device) + scale.sum() * 0.0,
+                torch.full((len(viewmats), h, w, semantic.shape[-1]), 0.25, device=center.device) + semantic.sum() * 0.0,
+                torch.full((len(viewmats), h, w), 0.8, device=center.device) + opacity.sum() * 0.0,
+            ),
+        )
+        train_report = _step(model, targets, cfg, sample_weight=1.0)
+        eval_report = _step(model, targets, cfg)
+
+    assert syncs == {"any": 0, "item": 0, "tolist": 0, "isfinite": 0, "bool_index": 0}
+    assert all(isinstance(value, torch.Tensor) and value.ndim == 0 and not value.requires_grad
+               for value in (*train_report.values(), *eval_report.values()))
+
+    totals = {}
+    _accumulate(totals, train_report, 2)
+    syncs["tolist"] = 0
+    with monkeypatch.context() as patch:
+        patch.setattr(torch.Tensor, "tolist", count_tolist)
+        materialized = _materialize_metrics(totals)
+    assert syncs["tolist"] == 1
+    assert math.isfinite(materialized["total"]) and math.isfinite(materialized["consistency"])
+
+    with pytest.raises(RuntimeError, match="非有限值"):
+        _materialize_metrics({"total": torch.tensor(float("nan")), "consistency": torch.tensor(0.0)})
+    with pytest.raises(FloatingPointError, match="一致性损失出现非有限值"):
+        _materialize_metrics({"total": torch.tensor(float("inf")), "consistency": torch.tensor(float("nan"))})
+
+
+def test_encoder_decoder_compile_decode_dynamic_and_ema_compilation(tmp_path, monkeypatch):
+    from src.training import compile as compile_mod
+    from src.training.world3d.encoder_decoder import engine
+
+    data = tmp_path / "episodes"
+    data.mkdir()
+    archive = load_config()["storage"]["numeric_export"]
+    bounds = [[0., 0., 0.], [1., 1., 1.]]
+    for episode in range(2):
+        _write_multiview_archive(data / f"{episode}.h5", archive, bounds, frames=2, size=(16, 16))
+
+    compile_records = []
+    seen_profiles = []
+    orig_step = engine._step
+
+    def spy_compile(fn, *, dynamic=None):
+        compile_records.append((getattr(getattr(fn, "__self__", None), "training", None), dynamic))
+        return fn
+
+    def spy_step(*args, **kwargs):
+        if kwargs.get("sample_weight") is not None:
+            seen_profiles.append(args[3] if len(args) > 3 else kwargs.get("profile"))
+        return orig_step(*args, **kwargs)
+
+    monkeypatch.setattr(compile_mod, "compile_callable", spy_compile)
+    monkeypatch.setattr(engine, "resolve_compile", lambda *_args: True)
+    monkeypatch.setattr(engine, "_step", spy_step)
+
+    cfg = {**settings(), "data": str(data), "device": "cpu", "epochs": 1, "max_steps": 1,
+           "ema_decay": 0.9, "num_workers": 0, "output": str(tmp_path / "compiled-ema")}
+    result = train(cfg)
+    assert result["compiled"] is True
+    assert compile_records == [(True, True), (False, True)]
+    assert seen_profiles and all(item is not None for item in seen_profiles)
+    # CUDA 训练路径向 _step 传入 profile=None 以消除每微批 torch.cuda.synchronize，CPU 路径仍保留计时。
+    source = Path(engine.__file__).read_text(encoding="utf-8")
+    assert 'step_profile = None if device.type == "cuda" else profile' in source
 

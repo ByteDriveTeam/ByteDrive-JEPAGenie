@@ -16,7 +16,7 @@
 
 ## 两级时序记忆与推理接口
 
-第 2、4、6…层在注意力后、SwiGLU FFN 前加入两级记忆。每层、每体素各有独立的 `dim` 维状态。低级记忆用窗口首帧建立状态并跳过该帧的记忆调制，第 2–8 帧读包含本帧的低级状态，查询读第 8 帧写入后的低级状态。高级记忆用每个窗口的低级末态更新，调制时读取上一窗口的高级状态；每条流的首窗跳过高级调制，直接用该窗低级末态建立高级状态。两级各用独立的 `LayerNorm(dim) → Linear(dim, dim)`，在 FP32 中计算 `write = sigmoid(logit)` 和 `forget = 1 - write`，用关联前缀扫描更新状态。低级与高级门控偏置按对数均匀时间尺度初始化（`low_gate` 覆盖 1.5–8 帧，`high_gate` 覆盖 8–300 步），使各通道初始遗忘因子满足 `exp(-1 / tau)`。
+第 2、4、6…层在注意力后、SwiGLU FFN 前加入两级记忆。每层、每体素各有独立的 `dim` 维状态。低级记忆用窗口首帧建立状态并跳过该帧的记忆调制，第 2–8 帧读包含本帧的低级状态，查询读第 8 帧写入后的低级状态。高级记忆用每个窗口的低级末态更新，调制时读取上一窗口的高级状态；每条流的首窗跳过高级调制，直接用该窗低级末态建立高级状态。两级各用独立的 `LayerNorm(dim) → Linear(dim, dim)`，在 FP32 中计算 `write = sigmoid(logit)` 和 `forget = 1 - write`，用关联前缀扫描更新状态（在 `torch.compile(..., dynamic=True)` 路径下对常规与 `tbptt_steps` 范围内步长采用固定轮数无分支索引扫描，避免变步长导致重编译）。低级与高级门控偏置按对数均匀时间尺度初始化（`low_gate` 覆盖 1.5–8 帧，`high_gate` 覆盖 8–300 步），使各通道初始遗忘因子满足 `exp(-1 / tau)`。
 
 低级和高级状态通过严格对称的并联加性 FiLM 直接调制第 2–8 个历史位置和查询。每个记忆 FiLM 分别对源和目标使用独立的 `LayerNorm(dim)` 和 `dim` 维投影，求和后经过 SiLU 和 `2 * dim` 维输出投影（权重按 `0.1 * dim ** -0.5` 初始化）生成各自的缩放与平移增量，最终以 `(1 + scale_low + scale_high) * target + (shift_low + shift_high)` 调制原始目标（首窗仅应用低级增量）。两路投影求和等价于将归一化结果拼接后做一次线性投影。高级状态每窗投影一次，末个低级状态的源投影供最后一帧和查询共用。
 
@@ -40,7 +40,7 @@
 
 `min_lr_ratio` 和 `fp32_ema_decay` 均支持有限的 `[0, 1]` 数值。生效的学习率下限和 EMA 上限参与精确续训校验。`min_lr_ratio: 0.0` 将余弦衰减终点设为零，`fp32_ema_decay: 1.0` 使用常规 EMA 上限。采用新日程时，第 1 阶段直接启动训练，后续阶段从上一阶段的 v16 检查点用 `--init-from` 开始。
 
-CUDA 默认用 BF16 autocast，参数、优化器和损失为 FP32；`latent_cache_dtype: auto` 同步以 BF16 存储并驻留 latent 缓存，多卡 DDP 时每卡仅驻留本 rank 所属分片。默认第 4 阶段最后 4 个 epoch 切到完整 FP32 运算（4 小时预设为最后 2 个 epoch），关闭 TF32，仅在微批读取边界将当前微批转为 FP32，并按 `stage_microbatch` 直接将微批减半为常规 `batch_size` 的一半（至少为 1 且整除单卡有效批量，显式全 FP32 与 CPU 路径保持原微批）。`compile: auto` 在具备 Triton 的 CUDA 设备上对 `forward_windows`/`forward_step` 启用动态形状 `torch.compile(..., dynamic=True)`，并在 `head_dim` 为 `[16, 256]` 范围内的 2 的幂次时启用 `flex_attention` 块稀疏因果掩码（`BlockMask` 在驻留探测之前构建并在 CUDA 非外层编译路径下经独立动态编译调用）；启用编译时 CUDA 驻留探测额外预留可用显存的 5%（上限 1 GiB）作为编译安全余量，并按各阶段剩余精度的对应微批评估驻留预算。DDP 按流分片和全局有效预测目标数汇总梯度。
+CUDA 默认用 BF16 autocast，参数、优化器和损失为 FP32；`latent_cache_dtype: auto` 同步以 BF16 存储并驻留 latent 缓存，多卡 DDP 时每卡仅驻留本 rank 所属分片。默认第 4 阶段最后 4 个 epoch 切到完整 FP32 运算（4 小时预设为最后 2 个 epoch），关闭 TF32，仅在微批读取边界将当前微批转为 FP32，并按 `stage_microbatch` 直接将微批减半为常规 `batch_size` 的一半（至少为 1 且整除单卡有效批量，显式全 FP32 与 CPU 路径保持原微批）。`compile: auto` 在具备 Triton 的 CUDA 设备上对在线模型与 EMA 模型的 `forward_windows`/`forward_step` 启用动态形状 `torch.compile(..., dynamic=True)`，并在 `head_dim` 为 `[16, 256]` 范围内的 2 的幂次时为双方同步启用 `flex_attention` 块稀疏因果掩码（`BlockMask` 在驻留探测之前构建并在 CUDA 非外层编译路径下经独立动态编译调用；常规、第 2 阶段开环与第 3/4 阶段长程验证均走编译与 `flex_attention` 路径）；启用编译时 CUDA 驻留探测额外预留可用显存的 5%（上限 1 GiB）作为编译安全余量，并按各阶段剩余精度的对应微批评估驻留预算。DDP 按流分片和全局有效预测目标数汇总梯度。
 
 完整 epoch、`--max-steps` 提前停止及启用的 `validate_every` 周期验证使用 FP32 评估 EMA，`ema_decay: 0` 时评估在线权重。第 1、3、4 阶段按最低的 `validation.loss` 更新 `best.pt`。普通轮内验证触发的权重保存仅限更新 `best.pt`。
 

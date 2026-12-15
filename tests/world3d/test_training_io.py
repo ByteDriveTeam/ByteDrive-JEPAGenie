@@ -363,3 +363,53 @@ def test_cloud_frames_include_previous_and_prefetch_six_tuple(tmp_path):
         workers = list(loader._iterator._workers)
         del loader
         assert all(not worker.is_alive() for worker in workers)
+
+
+def test_validation_cloud_loader_uses_lightweight_workers_and_handles_empty(tmp_path):
+    config = load_config()
+    archive = config["storage"]["numeric_export"]
+    settings = {**config["world3d_encoder_decoder"], "batch_size": 2, "num_workers": 4}
+    bounds = [[0, 0, 0], [1, 1, 1]]
+    with ArrayArchiveWriter(tmp_path / "val.h5", archive, {"task": {"workspace": bounds}},
+                            {"pipeline": "world3d", "bundle_id": f"{1:064x}"}) as writer:
+        for frame in range(5):
+            xyz = np.full((frame + 1, 3), 0.1 * (frame + 1), dtype=np.float32)
+            rgb = np.full(xyz.shape, frame * 30, dtype=np.uint8)
+            writer.write(frame, {"point_cloud/xyz": xyz, "point_cloud/color": rgb}, {}, {})
+
+    episodes = cloud_episodes(tmp_path)
+    with CloudFrames(episodes, open_files=2) as dataset:
+        indices = list(range(len(dataset)))
+        rng = torch.get_rng_state()
+
+        sync_loader = cloud_loader(dataset, {**settings, "num_workers": 0}, torch.device("cpu"), indices,
+                                   training=False)
+        assert sync_loader.num_workers == 0
+        expected = list(sync_loader)
+
+        val_loader = cloud_loader(dataset, settings, torch.device("cpu"), indices, training=False)
+        assert val_loader.num_workers == 2
+        assert val_loader.persistent_workers is True
+        actual = list(val_loader)
+        assert len(actual) == len(expected) == 3
+        for got_batch, ref_batch in zip(actual, expected, strict=True):
+            for got_field, ref_field in zip(got_batch, ref_batch, strict=True):
+                if isinstance(got_field, torch.Tensor):
+                    torch.testing.assert_close(got_field, ref_field, rtol=0, atol=0)
+                else:
+                    assert got_field == ref_field
+        workers = list(val_loader._iterator._workers)
+        del val_loader
+        assert all(not worker.is_alive() for worker in workers)
+
+        # 验证集极小或为空时不启动多余 worker。
+        tiny_loader = cloud_loader(dataset, settings, torch.device("cpu"), [0], training=False)
+        assert tiny_loader.num_workers == 1
+        list(tiny_loader)
+        tiny_workers = list(tiny_loader._iterator._workers)
+        del tiny_loader
+        assert all(not worker.is_alive() for worker in tiny_workers)
+
+        empty_loader = cloud_loader(dataset, settings, torch.device("cpu"), [], training=False)
+        assert empty_loader.num_workers == 0
+        assert torch.equal(rng, torch.get_rng_state())

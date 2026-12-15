@@ -1413,3 +1413,130 @@ def test_prepare_flex_attention_runs_before_place_latents(tmp_path, monkeypatch)
     uncompiled_run = train({**base_settings, "output": str(tmp_path / "uncompiled")}, 1)
     assert uncompiled_run["compiled"] is False
     assert events == [("place_latents", False)]
+
+
+def test_memory_scan_dynamic_compile_avoids_step_recompiles_and_falls_back():
+    settings = {**load_config()["world3d_world_model"], "layers": 2, "dim": 48, "heads": 3, "no_rope_heads": 1}
+    model = WorldModel(settings, 8, (1, 1, 1))
+    compiled_windows = torch.compile(model.forward_windows, backend="eager", dynamic=True)
+    counters = torch._dynamo.utils.counters
+
+    # 1) 独立验证 _memory_scan 编译分支（S <= 16）与超长回退分支（S=32 > max_steps）前反向等价。
+    for has_init in (False, True):
+        for steps in (1, 2, 3, 5, 8, 16, 32):
+            logits = torch.randn(2, steps, 2, 16, requires_grad=True)
+            values = torch.randn(2, steps, 2, 16, requires_grad=True)
+            initial = torch.randn(2, 2, 16, requires_grad=True) if has_init else None
+            eager_out = _memory_scan(logits, values, initial)
+            compiled_scan = torch.compile(lambda l, v, i: _memory_scan(l, v, i, max_steps=16),
+                                          backend="eager", dynamic=True)
+            got_out = compiled_scan(logits, values, initial)
+            torch.testing.assert_close(got_out, eager_out, atol=1e-6, rtol=1e-6)
+            vars_ = (logits, values, initial) if has_init else (logits, values)
+            for g_got, g_ref in zip(
+                torch.autograd.grad(got_out.square().mean(), vars_, allow_unused=True),
+                torch.autograd.grad(eager_out.square().mean(), vars_, allow_unused=True),
+                strict=True,
+            ):
+                if g_ref is None:
+                    assert g_got is None or not g_got.any()
+                else:
+                    torch.testing.assert_close(g_got, g_ref, atol=1e-6, rtol=1e-6)
+
+    # 2) 验证 WorldModel.forward_windows 在变步长 S=(8,6,5,3,2) 冷/热路径零图打断，且 S=(6,5,3) 不重编译。
+    counters.clear()
+    for batch_size, steps in ((4, 8), (4, 6), (2, 5), (3, 3), (2, 2)):
+        history = torch.randn(batch_size, steps, 8, 8, 1, 1, 1)
+        actions = torch.randn(batch_size, steps, 2, 7) * 0.1
+        with torch.no_grad():
+            eager_cold, eager_mem = model.forward_windows(history, actions)
+            got_cold, got_mem = compiled_windows(history, actions)
+            torch.testing.assert_close(got_cold, eager_cold, atol=1e-5, rtol=1e-5)
+            for actual_state, expected_state in zip(got_mem, eager_mem, strict=True):
+                torch.testing.assert_close(actual_state, expected_state, atol=1e-5, rtol=1e-5)
+
+            eager_warm, _ = model.forward_windows(history, actions, eager_mem)
+            got_warm, _ = compiled_windows(history, actions, got_mem)
+            torch.testing.assert_close(got_warm, eager_warm, atol=1e-5, rtol=1e-5)
+        if (batch_size, steps) == (4, 6):
+            baseline_frames = counters["frames"]["total"]
+        if (batch_size, steps) == (3, 3):
+            assert counters["frames"]["total"] == baseline_frames
+    assert counters["graph_break"] == {}
+    assert counters["frames"]["total"] <= baseline_frames + 1
+
+
+def test_world_model_ema_enables_flex_attention_and_compiled_eval(tmp_path, monkeypatch):
+    from src.training.world3d.world_model import latent_residency
+
+    monkeypatch.setattr(latent_residency, "_available_ram", lambda: 10**8)
+    config = load_config()
+    data = tmp_path / "data"
+    data.mkdir()
+    for seed in range(3):
+        _archive(data / f"{seed}.h5", config["storage"]["numeric_export"], seed, sparse=False)
+    autoencoder = {**config["world3d_encoder_decoder"], "grid_size": [8, 8, 8]}
+    checkpoint = tmp_path / "encoder.pt"
+    torch.save({"kind": "world3d_encoder_decoder", "version": ENCODER_VERSION, "settings": autoencoder,
+                "model": PointCloudAutoencoder(autoencoder).state_dict()}, checkpoint)
+    base_settings = {
+        **config["world3d_world_model"], "dim": 48, "heads": 3, "ffn_mult": 1.5, "film_hidden": 24,
+        "no_rope_heads": 1, "device": "cpu", "layers": 2, "epochs": 1, "max_steps": 1,
+        "batch_size": 1, "accumulation_steps": 1, "data": str(data), "encoder_checkpoint": str(checkpoint),
+        "cache": str(tmp_path / "cache"), "ema_decay": 0.9, "output": str(tmp_path / "run"),
+    }
+    base_settings["manifest"] = prepare(base_settings)["manifest"]
+
+    events = []
+    compiled_eval_calls = []
+
+    def fake_prepare_flex(self, device=None):
+        events.append(("prepare_flex_attention", id(self), self.training))
+        return True
+
+    def fake_place_latents(*args, **kwargs):
+        events.append(("place_latents", kwargs.get("compiled")))
+        return {"residency": "ram", "sharded": False, "bytes": 0, "total_bytes": 0, "dtype": "fp32", "fallback": []}
+
+    def fake_compile(fn, *, dynamic=None):
+        owner = getattr(fn, "__self__", None)
+        method_name = getattr(fn, "__name__", "")
+        events.append(("compile", method_name, getattr(owner, "training", None), dynamic))
+
+        def wrapped(*a, **kw):
+            if owner is not None and not owner.training:
+                compiled_eval_calls.append(method_name)
+            return fn(*a, **kw)
+
+        return wrapped
+
+    stage1 = train({**base_settings, "output": str(tmp_path / "s1")}, 1)["checkpoint"]
+    stage2 = train({**base_settings, "output": str(tmp_path / "s2-prep")}, 2, init_from=stage1)["checkpoint"]
+
+    monkeypatch.setattr(WorldModel, "prepare_flex_attention", fake_prepare_flex)
+    monkeypatch.setattr(engine, "place_latents", fake_place_latents)
+    monkeypatch.setattr(engine, "compile_callable", fake_compile)
+    monkeypatch.setattr(engine, "resolve_compile", lambda *_args: True)
+
+    result2 = train({**base_settings, "output": str(tmp_path / "s2")}, 2, init_from=stage1)
+    assert result2["compiled"] is True and result2["flex_attention"] is True
+    flex_events = [item for item in events if item[0] == "prepare_flex_attention"]
+    place_idx = next(idx for idx, item in enumerate(events) if item[0] == "place_latents")
+    assert len(flex_events) == 2 and flex_events[0][1] != flex_events[1][1]
+    assert {item[2] for item in flex_events} == {True, False}
+    assert all(idx < place_idx for idx, item in enumerate(events) if item[0] == "prepare_flex_attention")
+    assert events[place_idx] == ("place_latents", True)
+    assert [item for item in events if item[0] == "compile"] == [
+        ("compile", "forward_windows", True, True),
+        ("compile", "forward_step", True, True),
+        ("compile", "forward_windows", False, True),
+        ("compile", "forward_step", False, True),
+    ]
+    assert "forward_windows" in compiled_eval_calls and "forward_step" in compiled_eval_calls
+
+    compiled_eval_calls.clear()
+    events.clear()
+    # 验证 stage 3 完整 epoch（触发 _evaluate 与 _evaluate_long）同样走编译 EMA 路径。
+    result3 = train({**base_settings, "output": str(tmp_path / "s3"), "max_steps": 0}, 3, init_from=stage2)
+    assert result3["compiled"] is True
+    assert "forward_step" in compiled_eval_calls

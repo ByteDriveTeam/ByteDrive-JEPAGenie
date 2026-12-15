@@ -130,6 +130,13 @@ MeanFlow 改用共享调度和进程组管理后通过 78 项 CPU 回归。文�
 - **CPU 回归。** 项目虚拟环境执行 `python -B -m pytest -q -p no:cacheprovider tests/world3d tests/test_config_loading.py`，233 项通过，1 项 CUDA 对齐测试跳过。四阶段合成训练覆盖 v16 轻量权重阶段迁移、第 2 阶段提前停止时的开环选优、各轮长程指标及周期验证的当前步损失。双进程 CPU/Gloo 核对中断续训与连续训练的在线权重、EMA、优化器、调度器及各 rank 活跃流和随机状态逐值一致。
 - 100、200、300 步指标的可用跨度与计数由合成连续段测试覆盖。真实数据的长程预测质量、逐轮验证耗时和目标 CUDA 吞吐待实测。
 
+### EMA 编译与 FlexAttention 及 `_memory_scan` 动态步长无重编译
+
+- **CPU 与 TorchDynamo（eager 后端）验证。**
+  - `WorldModel._memory_scan` 统一冷启动与热续步路径，在 `torch.compile(..., dynamic=True)` 路径下对常规及 `tbptt_steps` 范围内步长改用固定轮数无分支 `index_select + where` 并行扫描。在 PyTorch 2.15.0 上验证 `S ∈ {1, 2, 3, 5, 8, 16, 32}` 前反向数值与梯度等价（误差 `<= 1e-6`），`WorldModel.forward_windows` 在变步长 `S ∈ (8, 6, 5, 3, 2)` 冷/热路径下零图打断，且 `S ∈ (6, 5, 3)` 共享动态图无额外重编译（`S=2` 冷分支因 `S-1=1` 触发 1 次广播特化）。
+  - `world_model/engine.py` 在 `compile_enabled` 时为 `ema.model` 同步调用 `prepare_flex_attention`（位于 `place_latents` 之前）并经动态编译 `eval_forward` 执行常规、阶段 2 开环与阶段 3/4 长程验证。新增单元测试验证上述事件顺序、参数键名不变性与全量 3DWS/配置回归。
+- **未验证项与已知限制。** 本机无 NVIDIA CUDA / Triton 环境，真实 CUDA 上 EMA `flex_attention` 与编译扫描内核吞吐提升仍待目标 GPU 实测。
+
 ### CUDA 驻留固定半批探测与编译前置
 
 - **CPU 与模拟 CUDA 回归。** 项目虚拟环境分别执行 `tests/world3d tests/test_config_loading.py`（238 项通过，1 项 CUDA gsplat 对齐测试跳过）与 `tests/meanflow/test_training_phases.py`（22 项通过），覆盖 `stage_microbatch` 固定半批及其有效批量整除约束、移除 `world3d_world_model.adaptive_batch` 后的未知字段拒绝、`can_cache_cuda` 对双精度/单精度与 `compiled=True` 编译安全余量（5% 上限 1 GiB）的预算校验、`_memory_probe` OOM 清理，以及 `prepare_flex_attention` 先于 `place_latents` 的调用次序；`tools/check_index.py`（203 个文件）与 `git diff --check` 通过。
