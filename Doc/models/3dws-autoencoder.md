@@ -26,6 +26,8 @@ Train from original point-cloud and multi-view archives with `train-3dws-encoder
 
 CUDA defaults to BF16 autocast with FP32 geometry, 6D rotation orthonormalization, and losses. CPU uses FP32. The LR warms up over 5% of planned optimizer updates and then follows cosine decay. Set the per-rank `accumulation_steps` in the YAML to increase the effective batch. Training shuffles episode blocks of 64 frames and mixes frames across each group of eight blocks. Four persistent workers per rank prefetch two batches each. Set `num_workers: 0` for synchronous loading and `shuffle_mode: global` for a global permutation in a new run. [Training dependencies](../usage/setup.md#training-dependencies) · [Default settings](../../config/default.yaml)
 
+Validation uses FP32. During CUDA BF16 runs, FP32 operations in training and validation follow the process's TF32 settings. CUDA runs configured with `precision: fp32` disable TF32 for both training and validation.
+
 ```powershell
 .\.venv\Scripts\python.exe -B -m src.cli train-3dws-encoder-decoder --data output/3dworldsimulator --output output/training/3dws-encoder-decoder --device cpu
 ```

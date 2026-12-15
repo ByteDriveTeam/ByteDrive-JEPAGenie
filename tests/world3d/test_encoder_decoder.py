@@ -1,4 +1,4 @@
-"""验证 3DWS 打包编码、逐类渲染监督与评估、分图反传、梯度诊断和断点恢复。
+"""验证 3DWS 打包编码、逐类渲染监督与评估、分图反传、精度策略、梯度诊断和断点恢复。
 
 模块: tests/world3d/test_encoder_decoder.py
 依赖: pytest, numpy, torch, config, data, src.model, src.training
@@ -6,6 +6,7 @@
 对外接口: —
 """
 
+from contextlib import nullcontext
 from copy import deepcopy
 from dataclasses import replace
 import json
@@ -1364,6 +1365,39 @@ def test_viewwise_backward_matches_joint_gradients_and_releases_decoder(monkeypa
     for observed, expected in zip(model.parameters(), reference.parameters(), strict=True):
         torch.testing.assert_close(observed.grad, expected.grad, atol=1e-7, rtol=1e-4)
         torch.testing.assert_close(observed, expected, atol=3e-6, rtol=1e-4)
+
+
+@pytest.mark.parametrize(("device", "configured", "initial_flags", "active_flags", "fails"), [
+    ("cuda", "bf16", (True, True), (True, True), False),
+    ("cuda", "bf16", (False, True), (False, True), False),
+    ("cuda", "fp32", (True, True), (False, False), False),
+    ("cuda", "fp32", (True, True), (False, False), True),
+    ("cpu", "bf16", (True, True), (True, True), False),
+])
+def test_training_tf32_scope(device, configured, initial_flags, active_flags, fails, monkeypatch):
+    from src.training.world3d.encoder_decoder import engine
+
+    matmul = torch.backends.cuda.matmul
+    cudnn = torch.backends.cudnn
+    run = DistributedRun(torch.device(device), 0, 1, 1)
+    monkeypatch.setattr(engine, "distributed_run", lambda *_args: nullcontext(run))
+
+    def train_local(*_args, **kwargs):
+        assert (matmul.allow_tf32, cudnn.allow_tf32) == active_flags
+        assert kwargs["precision"] == (configured if device == "cuda" else "fp32")
+        if fails:
+            raise RuntimeError("test training failure")
+
+    monkeypatch.setattr(engine, "_train", train_local)
+    outcome = pytest.raises(RuntimeError, match="test training failure") if fails else nullcontext()
+    original_flags = matmul.allow_tf32, cudnn.allow_tf32
+    try:
+        matmul.allow_tf32, cudnn.allow_tf32 = initial_flags
+        with outcome:
+            train({"device": device, "precision": configured})
+        assert (matmul.allow_tf32, cudnn.allow_tf32) == initial_flags
+    finally:
+        matmul.allow_tf32, cudnn.allow_tf32 = original_flags
 
 
 @pytest.mark.parametrize("empty", [False, True])

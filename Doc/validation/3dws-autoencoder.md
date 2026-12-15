@@ -343,3 +343,10 @@ CUDA 光栅化、默认网格规模下的吞吐和真实数据长程收敛待验
 - **默认网格合成检查。** PyTorch 2.15.0 CPU，随机种子 19。仅改变角落体素内一个点的 RGB，对比两帧 `[96,6,6,3]` latent。按体素最大通道绝对差 `> 1e-6` 判定变化，距离该角落最多三格的 48 个体素发生变化，另外 60 个体素在阈值内一致。
 
 真实叠布点云的空体素漂移和目标 CUDA 吞吐待验证。
+
+### CUDA BF16 训练的 TF32 作用域
+
+- **模拟 CUDA。** 修复前，两个 BF16 用例均复现训练期间 TF32 开关被关闭。修复后，五个入口用例通过，覆盖 BF16 保留两项 TF32 设置、FP32 正常退出及异常退出均恢复开关，以及 CPU 将 BF16 配置解析为 FP32。共享 `fp32_math()` 的异常恢复测试也通过。
+- **CPU 回归。** 项目虚拟环境执行 `pytest -q -p no:cacheprovider tests/world3d tests/test_config_loading.py -k 'not gsplat_matches_torch_reference'`，222 项通过，其中包含五个训练入口用例。CUDA 渲染对齐测试排除 1 项。语法检查、文件索引和 `git diff --check` 通过。
+
+CUDA 内核、吞吐及 BF16 跨修复版本续训的数值轨迹待在目标 GPU 验证。

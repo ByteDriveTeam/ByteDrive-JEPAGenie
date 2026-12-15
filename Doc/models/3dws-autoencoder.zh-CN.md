@@ -26,6 +26,8 @@ Encoder 将每个视图的点云打包，通过样本前缀偏移和带批索引
 
 CUDA 默认使用 BF16 autocast，几何、6D 旋转正交化与损失使用 FP32。CPU 使用 FP32。学习率在计划优化器更新步数的前 5% 预热，随后余弦衰减。可用 YAML 中每 rank 的 `accumulation_steps` 增大有效批量。训练默认打乱每回合的 64 帧块，再混洗每组 8 块内的帧。每 rank 有 4 个持久 worker，各预取 2 批。设 `num_workers: 0` 可同步加载，新训练可设 `shuffle_mode: global` 做全局置换。[训练依赖](../usage/setup.zh-CN.md#训练依赖) · [默认配置](../../config/default.yaml)
 
+验证使用 FP32。CUDA BF16 运行期间，训练和验证中的 FP32 算子遵循进程现有的 TF32 设置。CUDA 配置为 `precision: fp32` 时，训练和验证均关闭 TF32。
+
 ```powershell
 .\.venv\Scripts\python.exe -B -m src.cli train-3dws-encoder-decoder --data output/3dworldsimulator --output output/training/3dws-encoder-decoder --device cpu
 ```

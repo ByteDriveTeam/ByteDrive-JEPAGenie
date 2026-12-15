@@ -6,7 +6,7 @@
 对外接口: train, load_model
 """
 
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 import json
 from itertools import islice
 from math import ceil
@@ -295,16 +295,18 @@ def _latest(output):
 
 def train(settings, resume=None):
     """保存五个完整 epoch 和一个滚动恢复点，恢复到下一个未消费批次。"""
-    with distributed_run(settings["device"], select_device) as run, fp32_math(run.device), ExitStack() as lock:
-        return _train(settings, resume, run, lock)
+    with distributed_run(settings["device"], select_device) as run:
+        precision = settings["precision"] if run.device.type == "cuda" else "fp32"
+        compute = fp32_math(run.device) if precision == "fp32" else nullcontext()
+        with compute, ExitStack() as lock:
+            return _train(settings, resume, run, lock, precision=precision)
 
 
-def _train(settings, resume, run, lock):
+def _train(settings, resume, run, lock, *, precision):
     output = project_path(settings["output"])
     device = run.device
     with run.check_local():
-        require_cuda_bf16(device, settings["precision"])
-    precision = settings["precision"] if device.type == "cuda" else "fp32"
+        require_cuda_bf16(device, precision)
     path = (output / "last.pt" if resume == "latest" else project_path(resume)) if resume else None
     same_output = bool(path is not None and path.parent == output)
     if same_output:

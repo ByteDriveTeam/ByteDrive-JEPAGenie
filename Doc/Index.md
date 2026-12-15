@@ -145,8 +145,8 @@
 - `src/training/world3d/__init__.py` — 标识 3DWS 训练组件包。
 - `src/training/world3d/encoder_decoder/__init__.py` — 导出点云自编码器训练、设备选择和检查点加载接口。
 - `src/training/world3d/encoder_decoder/cloud_batches.py` — 管理点云与多视角帧的分块混洗、分布式采样、变长组批与并行预取。
-- `src/training/world3d/encoder_decoder/engine.py` — 管理 v16 分视图反传、相机抽样、混合精度、rank 0 诊断、跨批次与 rank 的评估汇总及训练目标 v11 的游标恢复。
-- `tests/world3d/test_encoder_decoder.py` — 验证 3DWS 编码、可学习空体素填充、逐体素 GS MLP 和光栅化、逐类损失与前景评估、分视图反传、梯度诊断及 v16 确定性 CPU 续训。
+- `src/training/world3d/encoder_decoder/engine.py` — 管理 v16 分视图反传、相机抽样、训练精度与 TF32 作用域、rank 0 诊断、跨批次与 rank 的评估汇总及训练目标 v11 的游标恢复。
+- `tests/world3d/test_encoder_decoder.py` — 验证 3DWS 编码、可学习空体素填充、逐体素 GS MLP 和光栅化、逐类损失与前景评估、分视图反传、精度策略、梯度诊断及 v16 确定性 CPU 续训。
 
 ## 3DWS 动作条件预测器
 

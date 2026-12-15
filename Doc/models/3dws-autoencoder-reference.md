@@ -54,6 +54,8 @@ Decoder 的各级块在该级上采样之后、逐体素 `LayerNorm` 与占用�
 
 CUDA 的 BF16 autocast 覆盖编码器与解码器主干。归一化坐标、体素索引、Gaussian 解码/SH 求值、6D 旋转 Gram-Schmidt 正交化、3DGS 光栅化与损失保持 FP32。训练在每个 rank 上累计实际微批，DDP 按全局实有样本数缩放梯度，尾组和验证均使用真实帧计数。
 
+CUDA 配置为 `precision: bf16` 时，splat head、SSIM 等 FP32 算子及 FP32 验证沿用进程的矩阵乘法和 cuDNN 卷积 TF32 设置。配置为 `precision: fp32` 时，两项 TF32 开关在训练和验证期间均关闭，退出时恢复原值。
+
 ### 前景渲染指标
 
 训练、周期验证和完整或部分 epoch 报告都输出以下指标。`rgb_psnr` 和 `seg_acc` 可用于整图历史对照。
