@@ -205,7 +205,7 @@ class PointCloudAutoencoder(nn.Module):
         self.fuse = nn.ModuleList(FuseBlock(coarsest) for _ in range(3))
         latent_channels = settings["latent_channels"]
         self.latent = nn.Conv3d(coarsest, latent_channels, 1)
-        channels = (256, 128, 64, 32)
+        channels = (256, 256, 128, 128)
         self.decoder_input = nn.Conv3d(latent_channels, channels[0], 1)
         self.up = nn.ModuleList(nn.Conv3d(a, 8 * b, 1) for a, b in zip(channels, channels[1:]))
         for conv in self.up:
@@ -220,6 +220,7 @@ class PointCloudAutoencoder(nn.Module):
         self.semantic_classes = settings["semantic_classes"]
         self.opacity_margin = settings["opacity_margin"]
         self.gaussian_channels = gaussian_channels(self.sh_degree, self.semantic_classes)
+        self.splat_hidden = nn.Conv3d(channels[-1], channels[-1], 1)
         self.splat_head = nn.Conv3d(channels[-1], settings["gaussians_per_voxel"] * self.gaussian_channels, 1)
         # 偏置初始化为低正不透明度，防止冷启动时全量不透明墙遮挡梯度或被 gsplat 直接剔除。
         opacity_prob = (settings["opacity_init"] + self.opacity_margin) / (1.0 + 2.0 * self.opacity_margin)
@@ -322,7 +323,8 @@ class PointCloudAutoencoder(nn.Module):
         size = self.sizes[0]
         with torch.autocast(features.device.type, enabled=False):
             features = features.to(self.splat_head.weight.dtype)
-            raw = self.splat_head(features).movedim(1, -1).unflatten(-1, (-1, self.gaussian_channels))
+            hidden = F.gelu(self.splat_hidden(features))
+            raw = self.splat_head(hidden).movedim(1, -1).unflatten(-1, (-1, self.gaussian_channels))
         dtype = torch.promote_types(torch.float32, torch.promote_types(raw.dtype, bounds.dtype))
         bounds = bounds.to(device=raw.device, dtype=dtype)
         geometry = raw[..., :12].to(dtype)

@@ -488,7 +488,7 @@ def test_point_layout_gap_and_full_decode():
     assert ser.valid_mask.sum(-1).tolist() == [2, 2]
     expected_positions = 8 * (torch.cat((xyz, other)) + 1) * torch.tensor([1., 2., 4.])
     torch.testing.assert_close(ser.orders[0].positions.reshape(-1, 3)[ser.orders[0].scatter], expected_positions)
-    assert latent.shape == (3, 64, 2, 2, 2) and latent.dtype == torch.float32
+    assert latent.shape == (3, 96, 2, 2, 2) and latent.dtype == torch.float32
     assert not torch.allclose(latent[0], latent[1])
     assert len(last) == len(fills) == 1
     first, second, empty = fills[0][:, :128].split((7, 7, 8))
@@ -498,7 +498,7 @@ def test_point_layout_gap_and_full_decode():
     raw = projections[0]
     torch.testing.assert_close(latent, raw / (raw.square().mean(dim=1, keepdim=True) + 1e-5).sqrt())
     decoded = model.decode(torch.zeros_like(latent), bounds.expand(3, -1, -1))
-    with pytest.raises(ValueError, match=r"\[B,64,2,2,2\]"):
+    with pytest.raises(ValueError, match=r"\[B,96,2,2,2\]"):
         model.decode(torch.zeros(1, 8, 2, 2, 2), bounds[None])
     with pytest.raises(ValueError, match=r"\[3,2,3\]"):
         model.decode(torch.zeros_like(latent), bounds[None])
@@ -613,7 +613,7 @@ def test_third_fusion_layer_carries_local_context_and_normalizes_after_projectio
         shifted[:, :, 1:] = F.gelu(normed[:, :, :-1])
         expected_grid = expected_grid + shifted
     transferred = expected_grid[0, 0, 3, 0, 0]
-    expected = transferred / (transferred.square() / 64 + 1e-5).sqrt()
+    expected = transferred / (transferred.square() / model.latent.out_channels + 1e-5).sqrt()
     torch.testing.assert_close(latents[0, 0, 3, 0, 0], expected)
     # Pre-Norm 约束大尺度输入下单个 FuseBlock 残差支路的幅度（含 LayerNorm eps 微小差异）。
     with torch.no_grad():
@@ -1467,7 +1467,7 @@ def test_epoch_rotation_mid_epoch_resume_and_reload(tmp_path):
     uninterrupted = train({**cfg, "max_steps": 0, "output": str(tmp_path / "baseline")})
     left = torch.load(continued["checkpoint"], weights_only=True)
     right = torch.load(uninterrupted["checkpoint"], weights_only=True)
-    assert left["version"] == right["version"] == 14
+    assert left["version"] == right["version"] == 15
     assert left["training_objective_version"] == right["training_objective_version"] == 11
     assert left["settings"]["latent_channels"] == 16
     assert continued["step"] == uninterrupted["step"] == 12
@@ -1525,10 +1525,10 @@ def test_epoch_rotation_mid_epoch_resume_and_reload(tmp_path):
     assert torch.equal(resumed_state["ranks"][0]["cpu_rng"], baseline_state["ranks"][0]["cpu_rng"])
     assert all(torch.equal(value, baseline_state["model"][key]) for key, value in resumed_state["model"].items())
     legacy = tmp_path / "legacy.pt"
-    torch.save({"kind": "world3d_encoder_decoder", "version": 13}, legacy)
-    with pytest.raises(ValueError, match="版本 13.*当前版本为 v14"):
+    torch.save({"kind": "world3d_encoder_decoder", "version": 14}, legacy)
+    with pytest.raises(ValueError, match="版本 14.*当前版本为 v15"):
         train(cfg, resume=legacy)
-    with pytest.raises(ValueError, match="版本 13.*当前版本为 v14"):
+    with pytest.raises(ValueError, match="版本 14.*当前版本为 v15"):
         load_model(legacy, "cpu")
 
 
@@ -1611,6 +1611,10 @@ def test_fp32_gradient_flow_across_all_normalized_stages():
            "render_size": [16, 16]}
     torch.manual_seed(7)
     model = PointCloudAutoencoder(cfg)
+    assert model.latent.out_channels == model.decoder_input.in_channels == 96
+    assert [head.in_channels for head in model.occupancy] == [256, 256, 128, 128]
+    assert model.splat_hidden.in_channels == model.splat_hidden.out_channels == model.splat_head.in_channels == 128
+    assert model.splat_hidden.kernel_size == model.splat_head.kernel_size == (1, 1, 1)
     optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3)
     xyz = torch.tensor([
         [-.9, -.9, -.9], [-.85, -.88, -.87], [-.2, .1, .3], [-.18, .12, .29], [.6, .5, .4],
@@ -1637,6 +1641,7 @@ def test_fp32_gradient_flow_across_all_normalized_stages():
         "refine": model.refine,
         "decoder_norm": model.decoder_norm,
         "occupancy": model.occupancy,
+        "splat_hidden": model.splat_hidden,
         "splat_head": model.splat_head,
     }
     for step in range(2):
@@ -2004,11 +2009,13 @@ def test_encoder_decoder_adamw_param_groups_exempt_norms_and_biases():
         model.sparse[0][0].kernel,
         model.down[0].projections,
         model.latent.weight,
+        model.splat_hidden.weight,
         model.splat_head.weight,
     ):
         assert id(expected_decay) in decay_ids
 
     for expected_no_decay in (
+        model.splat_hidden.bias,
         model.splat_head.bias,
         model.pool_mean_norm.weight,
         model.pool_max_norm.weight,

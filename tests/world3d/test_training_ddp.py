@@ -124,8 +124,8 @@ def test_distributed_ema_and_exact_resume(tmp_path):
                "gaussians_per_voxel": 2, "render_size": [16, 16], "output": str(tmp_path / "encoder"),
                "num_workers": 0, "batch_size": 1, "accumulation_steps": 2, "epochs": 2, "device": "cpu",
                "data": str(source), "ema_decay": .9, "grad_norm_log_every": 2}
-    model_checkpoint = tmp_path / "encoder-v14.pt"
-    torch.save({"kind": "world3d_encoder_decoder", "version": 14, "settings": encoder,
+    model_checkpoint = tmp_path / "encoder.pt"
+    torch.save({"kind": "world3d_encoder_decoder", "version": encoder_engine.VERSION, "settings": encoder,
                 "model": PointCloudAutoencoder(encoder).state_dict()}, model_checkpoint)
     episodes = tmp_path / "episodes"
     episodes.mkdir()
@@ -352,8 +352,8 @@ def test_ddp_sharded_latent_residency(tmp_path):
     config = load_config()
     archive = config["storage"]["numeric_export"]
     encoder = {**config["world3d_encoder_decoder"], "grid_size": [8, 8, 8], "latent_channels": 8, "gaussians_per_voxel": 2}
-    model_checkpoint = tmp_path / "encoder-v14.pt"
-    torch.save({"kind": "world3d_encoder_decoder", "version": 14, "settings": encoder,
+    model_checkpoint = tmp_path / "encoder.pt"
+    torch.save({"kind": "world3d_encoder_decoder", "version": encoder_engine.VERSION, "settings": encoder,
                 "model": PointCloudAutoencoder(encoder).state_dict()}, model_checkpoint)
     episodes = tmp_path / "episodes"
     episodes.mkdir()

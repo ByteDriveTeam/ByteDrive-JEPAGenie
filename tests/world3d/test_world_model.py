@@ -29,6 +29,7 @@ from src.model.world3d.world_model.model import (HIGH_MEMORY_TIMESCALE, LOW_MEMO
 from src.training.distributed import DistributedRun
 from src.training.optimizer import adamw_param_groups
 from src.training.precision import select_batch
+from src.training.world3d.encoder_decoder.engine import VERSION as ENCODER_VERSION
 from src.training.world3d.world_model import engine
 from src.training.world3d.world_model import load_model, prepare, train
 from src.training.world3d.world_model.engine import _evaluate_long, _lock_output
@@ -49,14 +50,15 @@ def cpu_threads():
 def test_shared_action_film_and_decoder_contract():
     config = load_config()
     encoder = PointCloudAutoencoder({**config["world3d_encoder_decoder"], "grid_size": [16, 16, 16]})
-    model = WorldModel(config["world3d_world_model"], 64, encoder.sizes[-1])
+    channels = encoder.settings["latent_channels"]
+    model = WorldModel(config["world3d_world_model"], channels, encoder.sizes[-1])
     assert len(model.blocks) == 12
     assert [i + 1 for i, block in enumerate(model.blocks) if block.film is not None] == [1, 3, 5, 7, 9, 11]
     assert [i + 1 for i, block in enumerate(model.blocks) if block.memory is not None] == [2, 4, 6, 8, 10, 12]
     added = sum(p.numel() for block in model.blocks if block.memory is not None for p in block.memory.parameters())
     assert added == 8_893_440
-    default = WorldModel(config["world3d_world_model"], 64, (6, 6, 3))
-    assert sum(parameter.numel() for parameter in default.parameters()) == 27_804_864
+    default = WorldModel(config["world3d_world_model"], channels, (6, 6, 3))
+    assert sum(parameter.numel() for parameter in default.parameters()) == 27_841_728
     attention = default.blocks[0].attention
     assert (attention.heads, attention.head_dim, attention.rope_heads) == (12, 32, 10)
     assert attention.q_norm.weight.shape == (32,)
@@ -65,13 +67,13 @@ def test_shared_action_film_and_decoder_contract():
     assert default.attention_mask.shape == (972, 972)
     assert default.attention_mask.sum().item() == 524_880
     assert model.blocks[0].ffn.down.weight.shape == (384, 768)
-    assert model.head.down.weight.shape == (64, 768)
+    assert model.head.down.weight.shape == (96, 768)
     assert model.blocks[0].film[0].weight.shape == (96, 76)
     for film in (model.blocks[1].memory.high_film, model.blocks[1].memory.token_film):
         assert film.source_projection.weight.shape == (384, 384)
         assert film.output.weight.shape == (768, 384)
     features = torch.randn(1, 9, 8, 384)
-    history = torch.randn(1, 8, 64, 2, 2, 2)
+    history = torch.randn(1, 8, channels, 2, 2, 2)
     history = history / history.square().mean(dim=2, keepdim=True).sqrt()
     actions = torch.zeros(1, 2, 7)
     actions[0, 0, 0] = .031
@@ -95,7 +97,7 @@ def test_shared_action_film_and_decoder_contract():
     for block in model.blocks:
         torch.testing.assert_close(block.modulate(features, condition), features, rtol=0, atol=0)
     result, memory = model.forward_step(history, actions)
-    assert result.shape == (1, 64, 2, 2, 2)
+    assert result.shape == (1, 96, 2, 2, 2)
     assert len(memory) == 6
     assert all(state.shape == (1, 8, 384) and state.dtype == torch.float32 for state in memory)
     torch.testing.assert_close(result.square().mean(dim=1), torch.ones_like(result[:, 0]),
@@ -811,17 +813,18 @@ def test_prepare_cache_and_train_four_stages(tmp_path, monkeypatch):
     autoencoder = {**config["world3d_encoder_decoder"], "grid_size": [8, 8, 8]}
     checkpoint = tmp_path / "encoder.pt"
     encoder = PointCloudAutoencoder(autoencoder)
-    torch.save({"kind": "world3d_encoder_decoder", "version": 14, "settings": autoencoder,
+    torch.save({"kind": "world3d_encoder_decoder", "version": ENCODER_VERSION, "settings": autoencoder,
                 "model": encoder.state_dict()}, checkpoint)
     architecture = {"dim": 48, "heads": 3, "ffn_mult": 1.5, "film_hidden": 24, "no_rope_heads": 2}
     settings = {**config["world3d_world_model"], **architecture, "device": "cpu", "layers": 2, "epochs": 1,
                 "batch_size": 2, "accumulation_steps": 1, "data": str(data),
                 "encoder_checkpoint": str(checkpoint), "cache": str(tmp_path / "cache")}
     root = Path(settings["cache"])
+    latent_shape = (autoencoder["latent_channels"], 1, 1, 1)
     legacy_encoder = {"sha256": hashlib.sha256(checkpoint.read_bytes()).hexdigest(), "grid_size": [1, 1, 1],
-                      "latent_channels": 64, "device": "cpu", "torch": str(torch.__version__)}
+                      "latent_channels": latent_shape[0], "device": "cpu", "torch": str(torch.__version__)}
     legacy_entry, _, _ = cache_episode(root, cloud_episodes(data / "0.h5")[0], legacy_encoder, 4,
-                                       lambda clouds: np.ones((len(clouds), 64, 1, 1, 1), dtype=np.float32))
+                                       lambda clouds: np.ones((len(clouds), *latent_shape), dtype=np.float32))
     legacy_path = publish_manifest(root, legacy_encoder, [legacy_entry])
     prepared = prepare(settings)
     assert prepared["episodes"] == 2 and prepared["reused"] == 0 and len(prepared["skipped"]) == 1
@@ -831,18 +834,18 @@ def test_prepare_cache_and_train_four_stages(tmp_path, monkeypatch):
     assert not prepared["packed_reused"] and reused["packed_reused"]
     assert reused["windows_by_stage"] == [26, 26, 26, 8]
     path, manifest = load_manifest(prepared["manifest"])
-    assert manifest["version"] == 4 and manifest["encoder"]["latent_channels"] == 64
+    assert manifest["version"] == 4 and manifest["encoder"]["latent_channels"] == 96
     assert manifest["encoder"]["encoding_revision"] == 4
     assert legacy_entry["shard"] not in {entry["shard"] for entry in manifest["episodes"]}
     _, legacy_manifest = load_manifest(legacy_path)
-    with LatentWindows(root, legacy_manifest["episodes"], 1, (64, 1, 1, 1)) as windows:
+    with LatentWindows(root, legacy_manifest["episodes"], 1, latent_shape) as windows:
         assert (windows[0][0] == 1).all()
     assert all(Path(entry["file"]).parts[0] == "v4" for entry in manifest["episodes"])
-    with LatentWindows(path.parent, manifest["episodes"][:1], 4, (64, 1, 1, 1)) as windows:
+    with LatentWindows(path.parent, manifest["episodes"][:1], 4, (96, 1, 1, 1)) as windows:
         bounds = [[0, 0, 0], [1, 1, 1]]
         np.testing.assert_allclose(windows[0][1][0], action_conditions(_command(6), _command(7), bounds))
         frames, conditions = windows[len(windows) - 1]
-        assert frames.shape == (24, 64, 1, 1, 1) and conditions.shape == (16, 2, 7)
+        assert frames.shape == (24, 96, 1, 1, 1) and conditions.shape == (16, 2, 7)
         assert frames.dtype == np.float32
         np.testing.assert_allclose(np.mean(frames**2, axis=1), 1., atol=5e-3, rtol=0)
         np.testing.assert_allclose(conditions[0], action_conditions(_command(10), _command(11), bounds))
@@ -851,7 +854,7 @@ def test_prepare_cache_and_train_four_stages(tmp_path, monkeypatch):
         tail, tail_actions = windows.read_chunk(0, 16, 4, include_history=False)
         np.testing.assert_allclose(tail, frames[-4:])
         np.testing.assert_allclose(tail_actions, conditions[-4:])
-    with LatentWindows(path.parent, manifest["episodes"][:1], 4, (64, 1, 1, 1),
+    with LatentWindows(path.parent, manifest["episodes"][:1], 4, (96, 1, 1, 1),
                        settings={**settings, "stage4_rollout_steps": 17}) as windows:
         frames, actions = windows[len(windows) - 1]
         assert len(windows) == 4 and frames.shape[0] == 25 and actions.shape[0] == 17
@@ -903,8 +906,8 @@ def test_prepare_cache_and_train_four_stages(tmp_path, monkeypatch):
     third_settings = {**settings, "output": str(tmp_path / "stage3")}
     partial = train(third_settings, 3, init_from=continued["checkpoint"])
     state = torch.load(partial["checkpoint"], weights_only=True)
-    assert state["ranks"][0]["streams"][0][1].shape == (8, 64, 1, 1, 1)
-    assert state["ranks"][0]["streams"][0][2].shape == (64, 1, 1, 1)
+    assert state["ranks"][0]["streams"][0][1].shape == (8, 96, 1, 1, 1)
+    assert state["ranks"][0]["streams"][0][2].shape == (96, 1, 1, 1)
     assert state["optimizer"]["param_groups"][0]["initial_lr"] == pytest.approx(1.5e-4)
     third = train({**third_settings, "max_steps": 0}, 3, resume="latest")
     third_baseline = train({**third_settings, "output": str(tmp_path / "stage3-baseline"), "max_steps": 0},
@@ -961,8 +964,8 @@ def test_prepare_cache_and_train_four_stages(tmp_path, monkeypatch):
         train({**long, "stage4_rollout_steps": 21}, 4, init_from=third["checkpoint"])
     model = load_model(fourth["checkpoint"], "cpu")
     assert model.encoder_sha256 == manifest["encoder"]["sha256"]
-    prediction, memory = model.forward_step(torch.zeros(1, 8, 64, 1, 1, 1), torch.zeros(1, 2, 7))
-    assert prediction.shape == (1, 64, 1, 1, 1)
+    prediction, memory = model.forward_step(torch.zeros(1, 8, 96, 1, 1, 1), torch.zeros(1, 2, 7))
+    assert prediction.shape == (1, 96, 1, 1, 1)
     assert prediction.isfinite().all()
     assert memory[0].shape == (1, 1, architecture["dim"])
     assert Path(fourth["checkpoint"]).with_name("metrics.jsonl").is_file()
@@ -970,7 +973,7 @@ def test_prepare_cache_and_train_four_stages(tmp_path, monkeypatch):
     checkpoint = tmp_path / "different-encoder.pt"
     with torch.no_grad():
         encoder.latent.bias.add_(.1)
-    torch.save({"kind": "world3d_encoder_decoder", "version": 14, "settings": autoencoder,
+    torch.save({"kind": "world3d_encoder_decoder", "version": ENCODER_VERSION, "settings": autoencoder,
                 "model": encoder.state_dict()}, checkpoint)
     different = prepare({**settings, "encoder_checkpoint": str(checkpoint)})
     assert different["manifest"] != prepared["manifest"] and different["reused"] == 0
@@ -1002,7 +1005,7 @@ def test_stream_non_overlapping_and_periodic_validation(tmp_path, monkeypatch):
         _archive(data / f"{seed}.h5", config["storage"]["numeric_export"], seed, sparse=False)
     autoencoder = {**config["world3d_encoder_decoder"], "grid_size": [8, 8, 8]}
     checkpoint = tmp_path / "encoder.pt"
-    torch.save({"kind": "world3d_encoder_decoder", "version": 14, "settings": autoencoder,
+    torch.save({"kind": "world3d_encoder_decoder", "version": ENCODER_VERSION, "settings": autoencoder,
                 "model": PointCloudAutoencoder(autoencoder).state_dict()}, checkpoint)
     settings = {**config["world3d_world_model"], "dim": 48, "heads": 3, "ffn_mult": 1.5, "film_hidden": 24,
                 "no_rope_heads": 2, "device": "cpu", "layers": 2, "epochs": 1, "batch_size": 1,
