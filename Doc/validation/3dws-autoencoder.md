@@ -319,3 +319,12 @@ CUDA `gsplat`、默认规模下的渲染开销及真实数据长程训练中的�
 - **实采归档 CPU 冒烟。** 读取 `output/3dws-encoder-decoder-cpu-final/episodes/cloth-godot.h5` 第 0 帧的 `front_left` 和 `front_right`，使用 `64×36` 渲染、`16×16×8` 网格和每体素 4 个 Gaussian。随机初始化模型的一次训练前反向得到有限的损失及 `point_input`、`decoder_input` 和 `splat_head` 非零梯度。随后验证的整图 PSNR 为 15.15 dB，物体和双臂前景 PSNR 为 10.72 dB。左右臂和物体 IoU 分别为 0.0969、0.0127 和 0.0442。
 
 CUDA 光栅化、默认网格规模下的吞吐和真实数据长程收敛待验证。
+
+### 梯度范数与多进程诊断
+
+项目虚拟环境执行 `pytest -q -p no:cacheprovider tests/world3d tests/test_config_loading.py -k 'not gsplat_matches_torch_reference'`，CPU 路径 209 项通过，CUDA 对齐测试 1 项排除，耗时 145.68 秒。
+
+- 有、无 latent 噪声的双视图合成测试均与独立 autograd 参考一致。重建项按视图均值计算 `decoder_input.weight` 和首个 latent 的梯度范数，一致性项在首个 latent 上使用完整损失权重。实际反传梯度、参数更新和解码图释放检查通过。
+- 双进程 CPU/Gloo 测试确认首次采样时 rank 0 调用重建探针一次，rank 1 调用零次。启用探测并中断续训的在线权重、EMA、优化器、调度器和各 rank 随机状态与关闭诊断的连续训练逐位一致。周期诊断写入检查点，单进程测试同时核对了 `metrics.jsonl`。
+
+目标 CUDA 多卡的 `gsplat` 路径及耗时待验证。

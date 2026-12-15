@@ -36,7 +36,11 @@ Decoder 的各级块在该级上采样之后、逐体素 `LayerNorm` 与占用�
 - **统一前景/背景语义（`seg`）**：将实体元数据统一重映射至 4 类跨任务前景类（`1..4`）与背景类 `0`，对精确概率单纯形 `[1 - alpha, sem]` 直接计算负对数似然交叉熵损失，同时监督轮廓不透明度与各实体语义分类。
 - **辅助占用、不透明度稀疏与双视图一致性（`occupancy`、`opacity`、`consistency`）**：四级占用标签由干净点云在该级网格实际落点生成，使用类别平衡 Focal BCE（默认 `occupancy_focal_gamma: 2.0`）与非空层 Soft Dice（默认 `occupancy_dice_weight: 0.5`）作为轻量辅助几何引导；`opacity` 为全网格解码不透明度的绝对值均值，精确零值采用零次梯度。双视图一致性按最粗网格真实占用分别在占用与空体素内均方对齐。
 
-目标损失权重 `loss_weights` 默认为 `{rgb: 1.0, depth: 0.10, seg: 0.05, occupancy: 0.15, opacity: 0.01, consistency: 0.1}`。训练期通过 `loss_curriculum` 在前 `ramp_fraction`（默认 `0.2`）计划优化步内从起始倍率（默认 `{occupancy: 0.75, rgb: 0.5, depth: 0.125, seg: 0.5, opacity: 0.0}`）余弦平滑过渡到 `1.0`。深度首步权重为 `0.0125`，用于降低初期大残差在共享梯度中的占比。不透明度首步权重为 `0.0`，逐步提高至 `0.01`。验证始终使用最终目标 `loss_weights`，保证跨步可比与 `best.pt` 选优一致性。配置 `grad_norm_log_every > 0` 时，在第 1 步及每隔相应优化器步于首个微批首视图探测各损失项在 `decoder_input.weight` 与 `latent` 上的加权梯度 L2 范数，写入 `metrics.jsonl` 与训练返回值。比较各项对 latent 的影响时使用 `grad_norms.latent`，日志中的 `ratio_to_occupancy` 基于 `decoder_input.weight`。同周期在 rank 0 的首个微批首视图采集更新前的 `opacity_diagnostics`，并在日志和训练返回值中保存最近一次采样。其 `step` 为 1 起算的优化步，`active_gaussians_per_voxel` 的第 `i` 项为恰有 `i` 个解码 opacity 大于零的体素数，覆盖 `0..K`。`opacity_bias_quantiles` 记录 `splat_head.bias.reshape(K, -1)[:, 12]` 的 `p0/p10/p50/p90/p100`。
+目标损失权重 `loss_weights` 默认为 `{rgb: 1.0, depth: 0.10, seg: 0.05, occupancy: 0.15, opacity: 0.01, consistency: 0.1}`。训练期通过 `loss_curriculum` 在前 `ramp_fraction`（默认 `0.2`）计划优化步内从起始倍率（默认 `{occupancy: 0.75, rgb: 0.5, depth: 0.125, seg: 0.5, opacity: 0.0}`）余弦平滑过渡到 `1.0`。深度首步权重为 `0.0125`，用于降低初期大残差在共享梯度中的占比。不透明度首步权重为 `0.0`，逐步提高至 `0.01`。验证始终使用最终目标 `loss_weights`，保证跨步可比与 `best.pt` 选优一致性。
+
+配置 `grad_norm_log_every > 0` 时，rank 0 在第 1 步及该周期的整数倍步上，于首个微批的首个增强视图探测加权梯度 L2 范数，写入 `metrics.jsonl` 与训练返回值。重建项使用当步损失权重除以增强视图数，记录 `decoder_input.weight` 和 latent 上的范数。一致性项使用当步损失权重，记录首个 latent 上的范数。两类探测均省略共享的微批样本权重。`grad_norms.latent` 可用于比较重建和一致性对首个 latent 的影响，`ratio_to_occupancy` 基于 `decoder_input.weight`。修正前的双视图记录可将重建范数除以 2 后与新口径比较，续训后的新尺度从下一次探测开始生效。
+
+同周期在 rank 0 的首个微批首视图采集更新前的 `opacity_diagnostics`，并在日志和训练返回值中保存最近一次采样。其 `step` 为 1 起算的优化步，`active_gaussians_per_voxel` 的第 `i` 项为恰有 `i` 个解码 opacity 大于零的体素数，覆盖 `0..K`。`opacity_bias_quantiles` 记录 `splat_head.bias.reshape(K, -1)[:, 12]` 的 `p0/p10/p50/p90/p100`。
 
 ## 训练与检查点
 

@@ -1,4 +1,4 @@
-"""真实双进程 CPU 验证 3DWS 分片、EMA 验证和精确续训。
+"""真实双进程 CPU 验证 3DWS 分片、主 rank 梯度诊断、EMA 验证和精确续训。
 
 模块: tests/world3d/test_training_ddp.py
 依赖: pytest, numpy, torch.distributed, config, data, src.training
@@ -24,6 +24,7 @@ from src.model.world3d.encoder_decoder import PointCloudAutoencoder
 from src.training import checkpoints
 from src.training.distributed import DistributedRun
 from src.training.schedule import warmup_cosine
+from src.training.world3d.encoder_decoder import engine as encoder_engine
 from src.training.world3d.encoder_decoder import train as train_encoder
 from src.training.world3d.world_model import load_model, prepare, train as train_predictor
 from src.training.world3d.world_model.engine import _evaluate, _evaluate_schedule, _stage2_validation_schedule
@@ -40,9 +41,21 @@ def _worker(rank, encoder, predictor, store):
     dist.init_process_group("gloo", init_method=store, rank=rank, world_size=2,
                             timeout=timedelta(seconds=60))
     try:
-        train_encoder({**encoder, "max_steps": 1})
+        probe = encoder_engine._probe_grad_norms
+        probe_count = 0
+
+        def count_probe(*args, **kwargs):
+            nonlocal probe_count
+            probe_count += 1
+            return probe(*args, **kwargs)
+
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(encoder_engine, "_probe_grad_norms", count_probe)
+            first = train_encoder({**encoder, "max_steps": 1})
+        assert probe_count == int(rank == 0)
+        assert (first["grad_norms"] is not None) == (rank == 0)
         train_encoder(encoder, resume="latest")
-        train_encoder({**encoder, "output": encoder["output"] + "-baseline"})
+        train_encoder({**encoder, "output": encoder["output"] + "-baseline", "grad_norm_log_every": 0})
         previous = predictor["previous"]
         for stage in (2, 3):
             output = f"{predictor['output']}-{stage}"
@@ -110,7 +123,7 @@ def test_distributed_ema_and_exact_resume(tmp_path):
     encoder = {**config["world3d_encoder_decoder"], "grid_size": [8, 8, 8], "latent_channels": 8,
                "gaussians_per_voxel": 2, "render_size": [16, 16], "output": str(tmp_path / "encoder"),
                "num_workers": 0, "batch_size": 1, "accumulation_steps": 2, "epochs": 2, "device": "cpu",
-               "data": str(source), "ema_decay": .9}
+               "data": str(source), "ema_decay": .9, "grad_norm_log_every": 2}
     model_checkpoint = tmp_path / "encoder-v14.pt"
     torch.save({"kind": "world3d_encoder_decoder", "version": 14, "settings": encoder,
                 "model": PointCloudAutoencoder(encoder).state_dict()}, model_checkpoint)
@@ -136,6 +149,7 @@ def test_distributed_ema_and_exact_resume(tmp_path):
         state = _checkpoint(Path(encoder["output"]) / latest)
         _assert_resumed(state, _checkpoint(Path(encoder["output"] + "-baseline") / latest))
         assert state["progress"]["step"] == 4
+        assert state["progress"]["grad_norms"]["step"] == 4
         assert min(row["validation"]["total"] for row in state["progress"]["history"]) == (
             _checkpoint(Path(encoder["output"]) / "best.pt")["progress"]["best_score"])
         excluded = {**encoder, "validation_fraction": 0, "ema_decay": 0, "epochs": 1,

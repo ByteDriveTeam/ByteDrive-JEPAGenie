@@ -1,4 +1,4 @@
-"""验证 3DWS 打包编码、逐类渲染监督与评估、分图反传和断点恢复。
+"""验证 3DWS 打包编码、逐类渲染监督与评估、分图反传、梯度诊断和断点恢复。
 
 模块: tests/world3d/test_encoder_decoder.py
 依赖: pytest, numpy, torch, config, data, src.model, src.training
@@ -1313,22 +1313,37 @@ def test_viewwise_backward_matches_joint_gradients_and_releases_decoder(monkeypa
     def reconstruction(latent):
         terms, _ = reconstruction_terms(reference.decode(perturb_latent(latent, cfg), bounds), targets, cfg,
                                         training=True, camera_indices=cam_sel)
-        return sum(cfg["loss_weights"][name] * term for name, term in terms.items())
+        return {name: cfg["loss_weights"][name] * term for name, term in terms.items()}
 
+    first_terms, second_terms = map(reconstruction, latents)
     consistency = consistency_loss(*latents, targets)
-    combined = sum(map(reconstruction, latents)) / 2 + cfg["loss_weights"]["consistency"] * consistency
+    weighted_consistency = cfg["loss_weights"]["consistency"] * consistency
+    expected_decoder = {}
+    expected_latent = {}
+    for name, term in first_terms.items():
+        decoder_grad, latent_grad = torch.autograd.grad(
+            term / 2, (reference.decoder_input.weight, latents[0]), retain_graph=True, allow_unused=True
+        )
+        expected_decoder[name] = decoder_grad.norm().item() if decoder_grad is not None else 0.0
+        expected_latent[name] = latent_grad.norm().item() if latent_grad is not None else 0.0
+    (consistency_grad,) = torch.autograd.grad(weighted_consistency, latents[0], retain_graph=True)
+    expected_latent["consistency"] = consistency_grad.norm().item()
+    combined = (sum(first_terms.values()) + sum(second_terms.values())) / 2 + weighted_consistency
     combined.backward()
     torch.nn.utils.clip_grad_norm_(reference.parameters(), cfg["clip_grad"])
     reference_optimizer.step()
 
     torch.manual_seed(23)
-    report = _step(model, targets, cfg, sample_weight=1.0)
+    norms = {}
+    report = _step(model, targets, cfg, sample_weight=1.0, probe_grad_norms=True, grad_norms_out=norms)
     torch.nn.utils.clip_grad_norm_(model.parameters(), cfg["clip_grad"])
     optimizer.step()
     assert len(decoded) == 2 and len(encoder_backward) == 1
     assert saved and all(item() is None for item in saved)
     assert report["total"] == pytest.approx(combined.item())
     assert report["consistency"] == pytest.approx(consistency.item())
+    assert norms["decoder_input"] == pytest.approx(expected_decoder)
+    assert norms["latent"] == pytest.approx(expected_latent)
     for observed, expected in zip(model.parameters(), reference.parameters(), strict=True):
         torch.testing.assert_close(observed.grad, expected.grad, atol=1e-7, rtol=1e-4)
         torch.testing.assert_close(observed, expected, atol=3e-6, rtol=1e-4)

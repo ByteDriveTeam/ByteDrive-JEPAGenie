@@ -1,4 +1,4 @@
-"""训练 3DWS 点云自编码器，汇总多视角评估指标并支持精确续训。
+"""训练 3DWS 点云自编码器并提供 rank 0 诊断、多视角评估和精确续训。
 
 模块: src/training/world3d/encoder_decoder/engine.py
 依赖: torch, config, data.world3d, src.model.world3d.encoder_decoder, src.training, .cloud_batches
@@ -98,15 +98,15 @@ def _batch(batch, device, sizes, settings=None):
     return targets
 
 
-def _probe_grad_norms(terms, weights, decoder_param, decoder_latent):
-    """无副作用探测各加权重建损失项在共享解码器入口与 latent 上的梯度 L2 范数。"""
+def _probe_grad_norms(terms, weights, decoder_param, base_latent, *, view_count):
+    """按训练的视图平均探测重建梯度 L2 范数，省略共享的微批样本权重。"""
     dec_norms = {}
     lat_norms = {}
     for name, value in terms.items():
-        weighted = weights[name] * value
+        weighted = (weights[name] * value) / view_count
         if weights[name] > 0 and weighted.requires_grad:
             g_dec, g_lat = torch.autograd.grad(
-                weighted, (decoder_param, decoder_latent), retain_graph=True, allow_unused=True
+                weighted, (decoder_param, base_latent), retain_graph=True, allow_unused=True
             )
             dec_norms[name] = g_dec.float().norm().item() if g_dec is not None else 0.0
             lat_norms[name] = g_lat.float().norm().item() if g_lat is not None else 0.0
@@ -165,6 +165,7 @@ def _step(model, targets, settings, profile=None, *, sample_weight=None, precisi
                 camera_indices.append(torch.arange(num_cams, device=device))
     reports = {}
     latent_grads = []
+    view_count = len(views)
     for view_index, latent in enumerate(views):
         start = perf_counter()
         base_latent = latent.detach().requires_grad_(True) if training else latent
@@ -183,18 +184,20 @@ def _step(model, targets, settings, profile=None, *, sample_weight=None, precisi
         start = perf_counter()
         if training:
             if probe_grad_norms and view_index == 0 and grad_norms_out is not None:
-                grad_norms_out.update(_probe_grad_norms(terms, weights, model.decoder_input.weight, base_latent))
+                grad_norms_out.update(_probe_grad_norms(
+                    terms, weights, model.decoder_input.weight, base_latent, view_count=view_count
+                ))
             if view_index == 0 and opacity_diagnostics_out is not None:
                 opacity_diagnostics_out.update(_opacity_diagnostics(
                     outputs.gaussians.opacity, model.splat_head.bias, model.gaussian_channels
                 ))
-            (loss * (sample_weight / len(views))).backward()
+            (loss * (sample_weight / view_count)).backward()
             latent_grads.append(base_latent.grad)
         _elapsed(device, start, "backward", profile)
         summary = {**terms, **metrics, "total": loss}
         numbers = torch.stack([value.detach() for value in summary.values()]).tolist()
         for name, value in zip(summary, numbers):
-            reports[name] = reports.get(name, 0.0) + value / len(views)
+            reports[name] = reports.get(name, 0.0) + value / view_count
         del base_latent, decoder_latent, outputs, terms, metrics, loss, summary
     if training:
         start = perf_counter()
@@ -410,10 +413,11 @@ def _train(settings, resume, run, lock):
                     step_weights = scheduled_loss_weights(settings, progress["step"], total_steps)
                     grad_log_every = settings["grad_norm_log_every"]
                     should_probe = bool(
-                        grad_log_every and (progress["step"] == 0 or (progress["step"] + 1) % grad_log_every == 0)
+                        run.rank == 0 and grad_log_every
+                        and (progress["step"] == 0 or (progress["step"] + 1) % grad_log_every == 0)
                     )
                     step_grad_norms = {} if should_probe else None
-                    step_opacity = {} if should_probe and run.rank == 0 else None
+                    step_opacity = {} if should_probe else None
                     optimizer.zero_grad(set_to_none=True)
                     with run.check_local(), forward.no_sync():
                         for micro_index, batch in enumerate(islice(stream, ceil(local_count / batch_size))):

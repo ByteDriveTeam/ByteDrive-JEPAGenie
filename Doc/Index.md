@@ -145,8 +145,8 @@
 - `src/training/world3d/__init__.py` — 标识 3DWS 训练组件包。
 - `src/training/world3d/encoder_decoder/__init__.py` — 导出点云自编码器训练、设备选择和检查点加载接口。
 - `src/training/world3d/encoder_decoder/cloud_batches.py` — 管理点云与多视角帧的分块混洗、分布式采样、变长组批与并行预取。
-- `src/training/world3d/encoder_decoder/engine.py` — 管理 v14 分视图反传、相机抽样、混合精度、诊断、跨批次与 rank 的评估汇总及训练目标 v11 的游标恢复。
-- `tests/world3d/test_encoder_decoder.py` — 验证 3DWS 编码、3DGS 光栅化、逐类损失与前景评估指标、分视图反传及 v14 确定性 CPU 续训。
+- `src/training/world3d/encoder_decoder/engine.py` — 管理 v14 分视图反传、相机抽样、混合精度、rank 0 诊断、跨批次与 rank 的评估汇总及训练目标 v11 的游标恢复。
+- `tests/world3d/test_encoder_decoder.py` — 验证 3DWS 编码、3DGS 光栅化、逐类损失与前景评估指标、分视图反传、梯度诊断尺度及 v14 确定性 CPU 续训。
 
 ## 3DWS 动作条件预测器
 
@@ -164,7 +164,7 @@
 - `src/training/world3d/world_model/stream.py` — 将连续轨迹切块，调度活跃流、微批和跨更新的模型状态。
 - `tests/world3d/test_world_model.py` — 验证预测器结构、FlexAttention 分派、v4 缓存、阶段 2 开环选优及含 FP32 尾部的 CPU 四阶段续训。
 - `tests/world3d/test_training_io.py` — 验证连续缓存发布、读值、容量回退和点云多进程预取。
-- `tests/world3d/test_training_ddp.py` — 验证双进程分片、精确续训、EMA 检查点与衰减上限、阶段 2 开环汇总及余弦调度下限。
+- `tests/world3d/test_training_ddp.py` — 验证双进程分片、rank 0 梯度诊断、精确续训、EMA 检查点与衰减上限、阶段 2 开环汇总及余弦调度下限。
 
 ## README 主题文档
 
