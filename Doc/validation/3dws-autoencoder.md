@@ -361,3 +361,11 @@ CUDA 内核、吞吐及 BF16 跨修复版本续训的数值轨迹待在目标 GP
 
 - **CPU 回归。** 项目虚拟环境执行 `python -B -m pytest -q -p no:cacheprovider tests/world3d tests/test_config_loading.py`，233 项通过，1 项 CUDA 对齐测试跳过。合成归档覆盖提前停止后的 EMA 验证与选优、轻量最佳权重和常规权重加载、最近十份权重轮换、发布中断恢复，以及当前步和完整轮的分量汇总。双进程 CPU/Gloo 核对中断续训与连续训练的在线权重、EMA、优化器、调度器及各 rank 随机状态逐值一致。
 - 默认网格与目标 GPU 上的实际权重体积、落盘耗时和训练吞吐待实测。
+
+### 训练目标 v13 深度逐类等权与低/高 alpha 梯度稳定
+
+- **CPU 回归与新增单元测试。** 项目虚拟环境执行 `.\.venv\Scripts\python.exe -B -m pytest -q -p no:cacheprovider tests/world3d tests/test_config_loading.py`（加 `--basetemp`），CPU 路径 **236 项通过**、**1 项跳过**（`test_gsplat_matches_torch_reference`，因本机无 CUDA / 未安装 `gsplat`），耗时 `216.13s`。新增 3 项单元测试覆盖：
+  - `depth_loss` 在类别严重失衡（背景 60 px、桌面 35 px、左臂 2 px、右臂 2 px、物体 1 px）及部分类别被 `depth_valid` / `alpha <= 1e-4` 屏蔽时，严格按 `depth_mask` 内可见前景类数与类内像素数归一化；双高斯可微合成（`alpha = 2e-4` vs `0.8`）下 `depth_loss` 权重梯度完全一致，不再按 $1/\alpha$ 放大；单高斯常深度下 `alpha.detach()` 调制不引入压低 `alpha` 的捷径梯度；
+  - `seg_loss` 在背景区 $\alpha \in \{1 - 10^{-7}, 1.0, 1 + 10^{-7}\}$ 与前景极低概率（`1e-8`、`0.0`）处均保持非零有限梯度，且 `_safe_nll` 在 $10^{-6}$ 处 $C^1$ 连续；
+  - `gsplat` CPU 替身与 `_expected_depth` / `_rasterize_torch` 统一按 `alpha > 1e-6` 掩码期望深度，低 `alpha` 边缘噪点输出 `0.0` 且零梯度；同时验证 `training_objective_version == 13` 精确续训与 v12 检查点推理兼容/续训拒绝。
+- **未验证项与已知限制。** 本机无 CUDA GPU 与真实 `gsplat` 运行时，CUDA `gsplat` 真实内核（`test_gsplat_matches_torch_reference`）、默认 `48×48×24` 规模真实多视角数据长程收敛及各类真实梯度范数分布待目标 GPU 环境实测。

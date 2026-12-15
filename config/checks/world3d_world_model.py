@@ -61,8 +61,8 @@ def validate_world_model(settings):
         raise ValueError(f"{prefix}: 噪声上限须在 [0,0.25]，升幅比例须在 (0,1)")
     if settings["noise_ar_rho"] >= 1:
         raise ValueError(f"{prefix}.noise_ar_rho: 须在 [0, 1) 内")
-    if not 0 < settings["memory_fraction"] < 1 or type(settings["adaptive_batch"]) is not bool:
-        raise ValueError(f"{prefix}: 显存预算比例须在 (0,1)，自动批量开关须为布尔值")
+    if not 0 < settings["memory_fraction"] < 1:
+        raise ValueError(f"{prefix}.memory_fraction: 显存预算比例须在 (0,1)")
     if not 0 < settings["latent_ram_fraction"] < 1 or settings["latent_residency"] not in ("auto", "host", "mmap"):
         raise ValueError(f"{prefix}: latent_ram_fraction 须在 (0,1)，latent_residency 需要 auto、host 或 mmap")
     if settings["latent_cache_dtype"] not in ("auto", "fp32", "bf16", "fp16"):

@@ -1699,7 +1699,7 @@ def test_epoch_rotation_mid_epoch_resume_and_reload(tmp_path):
     left = torch.load(continued["checkpoint"], weights_only=True)
     right = torch.load(uninterrupted["checkpoint"], weights_only=True)
     assert left["version"] == right["version"] == 16
-    assert left["training_objective_version"] == right["training_objective_version"] == 12
+    assert left["training_objective_version"] == right["training_objective_version"] == 13
     assert left["settings"]["latent_channels"] == 16
     assert continued["step"] == uninterrupted["step"] == 12
     assert all(torch.equal(tensor, right["model"][name]) for name, tensor in left["model"].items())
@@ -1738,7 +1738,7 @@ def test_epoch_rotation_mid_epoch_resume_and_reload(tmp_path):
     assert (model.decode(torch.zeros(1, 16, 1, 1, 1), torch.tensor([bounds])).gaussians.opacity.shape
             == (1, 8, 8, 8, 2))
     previous_objective = tmp_path / "previous_objective.pt"
-    left["training_objective_version"] = 11
+    left["training_objective_version"] = 12
     torch.save(left, previous_objective)
     assert load_model(previous_objective, "cpu").decoder_input.in_channels == 16
     with pytest.raises(ValueError, match="训练目标与当前版本不兼容"):
@@ -2450,4 +2450,196 @@ def test_asymmetric_three_axis_grid_and_voxels_end_to_end():
     assert torch.isfinite(loss) and all(torch.isfinite(v) for v in metrics.values())
     loss.backward()
     assert latent_var.grad.isfinite().all() and latent_var.grad.abs().sum() > 0
+
+
+def test_depth_loss_balances_foreground_classes_and_cancels_low_alpha_spike(monkeypatch):
+    cfg = settings()
+    model = PointCloudAutoencoder(cfg)
+    views = _synthetic_views(size=(50, 1), num_cams=2, fill_depth=1.0)
+    seg = views["seg"] = torch.tensor([0] * 60 + [1] * 35 + [2] * 2 + [3] * 2 + [4]).reshape(2, 1, 50)
+    target = RenderTargets(torch.empty(0, 3), torch.empty(0, 3, dtype=torch.uint8), model.sizes, UNIT_BOUNDS, views)
+    with torch.no_grad():
+        outputs = model.decode(torch.zeros(1, cfg["latent_channels"], 1, 1, 1), UNIT_BOUNDS[None])
+
+    log_errors = torch.tensor([0.5, 0.02, 0.04, 0.08, 0.16])
+    log_offset = log_errors[seg].clone().detach().requires_grad_()
+    pred_depth = views["depth"] * log_offset.exp()
+    alpha = torch.ones_like(pred_depth)
+    sem = torch.full((*seg.shape, 4), 0.25)
+    monkeypatch.setattr(
+        losses, "render_gaussians",
+        lambda *args, **kwargs: RenderedViews(views["rgb"], pred_depth, sem, alpha),
+    )
+
+    terms, _ = reconstruction_terms(outputs, [target], cfg)
+    beta = cfg["depth_smooth_l1_beta"]
+    expected_full = (log_errors[1:] - 0.5 * beta).mean().item()
+    assert terms["depth"].item() == pytest.approx(expected_full, rel=1e-5)
+    (offset_grad,) = torch.autograd.grad(terms["depth"], log_offset)
+    assert offset_grad[seg == 0].abs().sum().item() == 0.0
+    for class_id in range(1, 5):
+        assert offset_grad[seg == class_id].sum().item() == pytest.approx(0.25, rel=1e-5)
+
+    # 仅保留 table(1) 与 object(4) 在 depth_mask 内，验证按可见前景类数重新归一化。
+    views["depth_valid"][seg == 2] = False
+    alpha_masked = torch.where(seg == 3, 5e-5, 1.0)
+    log_offset2 = log_errors[seg].clone().detach().requires_grad_()
+    pred_depth2 = views["depth"] * log_offset2.exp()
+    monkeypatch.setattr(
+        losses, "render_gaussians",
+        lambda *args, **kwargs: RenderedViews(views["rgb"], pred_depth2, sem, alpha_masked),
+    )
+    terms_masked, _ = reconstruction_terms(outputs, [target], cfg)
+    expected_masked = ((log_errors[1] - 0.5 * beta) + (log_errors[4] - 0.5 * beta)).item() * 0.5
+    assert terms_masked["depth"].item() == pytest.approx(expected_masked, rel=1e-5)
+    (masked_grad,) = torch.autograd.grad(terms_masked["depth"], log_offset2)
+    for class_id, expected_sum in ((0, 0.0), (1, 0.5), (2, 0.0), (3, 0.0), (4, 0.5)):
+        assert masked_grad[seg == class_id].sum().item() == pytest.approx(expected_sum, rel=1e-5)
+
+    # 双高斯合成在低 alpha (2e-4) 与高 alpha (0.8) 下的梯度保持一致，不随 1/alpha 放大。
+    single_views = _synthetic_views(size=(1, 1), num_cams=1, fill_depth=1.0, fill_seg=4)
+    single_target = RenderTargets(
+        torch.empty(0, 3), torch.empty(0, 3, dtype=torch.uint8), model.sizes, UNIT_BOUNDS, single_views,
+    )
+    z1, z2 = 1.0, 1.4
+    grads = []
+    for weight in (1e-4, 0.4):
+        w1 = torch.full((1, 1, 1), weight, requires_grad=True)
+        w2 = torch.full((1, 1, 1), weight, requires_grad=True)
+        comp_alpha = w1 + w2
+        comp_depth = (w1 * z1 + w2 * z2) / comp_alpha
+        monkeypatch.setattr(
+            losses, "render_gaussians",
+            lambda *args, **kwargs: RenderedViews(single_views["rgb"], comp_depth, torch.full((1, 1, 1, 4), 0.25), comp_alpha),
+        )
+        comp_terms, _ = reconstruction_terms(outputs, [single_target], cfg)
+        (g_w1,) = torch.autograd.grad(comp_terms["depth"], w1)
+        grads.append(g_w1.item())
+    mixed_depth = 0.5 * (z1 + z2)
+    expected_w1_grad = (z1 - mixed_depth) / mixed_depth
+    assert grads[0] == pytest.approx(expected_w1_grad, rel=1e-5)
+    assert grads[1] == pytest.approx(expected_w1_grad, rel=1e-5)
+
+    # 单高斯常深度下 alpha.detach() 不引入压低 alpha 的捷径梯度。
+    const_alpha = torch.tensor([[[2e-4]]], requires_grad=True)
+    const_depth = (const_alpha * 1.2) / const_alpha
+    monkeypatch.setattr(
+        losses, "render_gaussians",
+        lambda *args, **kwargs: RenderedViews(single_views["rgb"], const_depth, torch.full((1, 1, 1, 4), 0.25), const_alpha),
+    )
+    const_terms, _ = reconstruction_terms(outputs, [single_target], cfg)
+    (const_alpha_grad,) = torch.autograd.grad(const_terms["depth"], const_alpha)
+    assert const_alpha_grad.item() == pytest.approx(0.0, abs=1e-7)
+
+
+def test_seg_loss_preserves_gradients_at_saturated_alpha_and_low_prob(monkeypatch):
+    eps = losses._SEG_PROB_FLOOR
+    p_hi = torch.tensor([1e-3, 1e-6], requires_grad=True)
+    torch.testing.assert_close(losses._safe_nll(p_hi), -p_hi.log(), rtol=0, atol=0)
+    p_edge = torch.tensor([eps - 1e-9, eps, eps + 1e-9], dtype=torch.float64, requires_grad=True)
+    nll_edge = losses._safe_nll(p_edge)
+    assert nll_edge[0].item() == pytest.approx(-math.log(eps) + 1e-9 / eps, rel=1e-12, abs=1e-12)
+    assert nll_edge[2].item() == pytest.approx(-math.log(eps + 1e-9), rel=1e-12, abs=1e-12)
+    torch.testing.assert_close(
+        losses._safe_nll(torch.tensor([eps - 1e-12, eps + 1e-12], dtype=torch.float64)),
+        torch.full((2,), -math.log(eps), dtype=torch.float64),
+        rtol=0, atol=2e-6,
+    )
+    (edge_grad,) = torch.autograd.grad(nll_edge.sum(), p_edge)
+    torch.testing.assert_close(edge_grad, torch.full((3,), -1.0 / eps, dtype=torch.float64), rtol=1e-3, atol=0)
+
+    cfg = settings()
+    model = PointCloudAutoencoder(cfg)
+    with torch.no_grad():
+        outputs = model.decode(torch.zeros(1, cfg["latent_channels"], 1, 1, 1), UNIT_BOUNDS[None])
+
+    # 背景像素在 alpha -> 1 及 alpha > 1 时均保留推动 alpha 下降的非零梯度。
+    bg_views = _synthetic_views(size=(3, 1), num_cams=1, fill_seg=0)
+    bg_views["depth_valid"].zero_()
+    bg_target = RenderTargets(
+        torch.empty(0, 3), torch.empty(0, 3, dtype=torch.uint8), model.sizes, UNIT_BOUNDS, bg_views,
+    )
+    alpha = torch.tensor([[[1.0 - 1e-7, 1.0, 1.0 + 1e-7]]], requires_grad=True)
+    sem = torch.zeros(1, 1, 3, 4)
+    monkeypatch.setattr(
+        losses, "render_gaussians",
+        lambda *args, **kwargs: RenderedViews(bg_views["rgb"], bg_views["depth"], sem, alpha),
+    )
+    bg_terms, _ = reconstruction_terms(outputs, [bg_target], cfg)
+    assert torch.isfinite(bg_terms["seg"])
+    (alpha_grad,) = torch.autograd.grad(bg_terms["seg"], alpha)
+    expected_alpha_grad = torch.full_like(alpha, (1.0 / 3.0) / eps)
+    torch.testing.assert_close(alpha_grad, expected_alpha_grad, rtol=1e-5, atol=1e-2)
+
+    # 前景像素目标语义概率极低或为零时同样保留非零梯度。
+    fg_views = _synthetic_views(size=(2, 1), num_cams=1, fill_seg=4)
+    fg_target = RenderTargets(
+        torch.empty(0, 3), torch.empty(0, 3, dtype=torch.uint8), model.sizes, UNIT_BOUNDS, fg_views,
+    )
+    fg_sem = torch.tensor([[[[0.5, 0.3, 0.2 - 1e-8, 1e-8], [0.5, 0.3, 0.2, 0.0]]]], requires_grad=True)
+    fg_alpha = torch.full((1, 1, 2), 0.5)
+    monkeypatch.setattr(
+        losses, "render_gaussians",
+        lambda *args, **kwargs: RenderedViews(fg_views["rgb"], fg_views["depth"], fg_sem, fg_alpha),
+    )
+    fg_terms, _ = reconstruction_terms(outputs, [fg_target], cfg)
+    assert torch.isfinite(fg_terms["seg"])
+    (sem_grad,) = torch.autograd.grad(fg_terms["seg"], fg_sem)
+    torch.testing.assert_close(sem_grad[0, 0, :, 3], torch.full((2,), -0.5 / eps), rtol=1e-5, atol=1e-2)
+
+
+def test_renderer_expected_depth_masks_low_alpha_on_both_backends(monkeypatch):
+    acc = torch.tensor([0.0, 1e-4, 1e-4, 1.1e-4, 1.0], requires_grad=True)
+    alpha = torch.tensor([0.0, 5e-7, 1e-6, 1.1e-6, 0.5], requires_grad=True)
+    depth = renderer._expected_depth(acc, alpha)
+    torch.testing.assert_close(depth[:3], torch.zeros(3), rtol=0, atol=0)
+    torch.testing.assert_close(depth[3:], torch.tensor([100.0, 2.0]))
+    grad_acc, grad_alpha = torch.autograd.grad(depth.sum(), (acc, alpha))
+    assert torch.isfinite(grad_acc).all() and torch.isfinite(grad_alpha).all()
+    assert (grad_acc[:3] == 0.0).all() and (grad_alpha[:3] == 0.0).all()
+    assert grad_acc[3:].abs().min().item() > 0
+
+    means = torch.tensor([[0.0, 0.0, 2.0], [0.0, 0.0, 200.0]], requires_grad=True)
+    opacity = torch.tensor([0.5, 5e-7], requires_grad=True)
+    sh = torch.zeros(2, 1, 3)
+    semantic = torch.tensor([[1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0]])
+    views = torch.eye(4)[None]
+
+    def project(*args, **kwargs):
+        centers = args[0]
+        return (
+            torch.tensor([0, 0], dtype=torch.int32),
+            torch.tensor([0, 1], dtype=torch.int32),
+            torch.ones(2, dtype=torch.int32),
+            centers[:, :2],
+            centers[:, 2],
+            torch.ones(2, 3),
+            None,
+        )
+
+    def intersect(*args, n_cameras, camera_ids, **kwargs):
+        return None, torch.tensor([0, 1]), torch.tensor([0, 1])
+
+    def rasterize(means2d, conics, features, opacities, *args, packed):
+        pixels = (features * opacities[:, None]).reshape(1, 1, 2, 8)
+        alphas = opacities.reshape(1, 1, 2, 1)
+        return pixels, alphas
+
+    monkeypatch.setitem(sys.modules, "gsplat", SimpleNamespace(
+        fully_fused_projection=project,
+        isect_tiles=intersect,
+        isect_offset_encode=lambda *args: torch.zeros(1, 1, 1, dtype=torch.int32),
+        rasterize_to_pixels=rasterize,
+    ))
+    gs_out = render_gaussians(
+        means, torch.full((2, 3), 0.1), torch.zeros(2, 6), opacity, sh, semantic,
+        views, torch.eye(3)[None], 2, 1, sh_degree=0, far_plane=300.0, backend="gsplat",
+    )
+    assert gs_out.depth[0, 0, 0].item() == pytest.approx(2.0)
+    assert gs_out.depth[0, 0, 1].item() == 0.0
+    low_means_grad, low_opacity_grad = torch.autograd.grad(gs_out.depth[0, 0, 1], (means, opacity), retain_graph=True)
+    assert low_means_grad.abs().sum().item() == 0.0 and low_opacity_grad.abs().sum().item() == 0.0
+    hi_means_grad, hi_opacity_grad = torch.autograd.grad(gs_out.depth[0, 0, 0], (means, opacity))
+    assert hi_means_grad[0, 2].item() == pytest.approx(1.0)
+    assert hi_means_grad[1].abs().sum().item() == 0.0 and hi_opacity_grad.abs().sum().item() == 0.0
 

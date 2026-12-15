@@ -510,5 +510,4 @@ world3d_world_model:
   precision: bf16
   compile: auto  # auto 在具备 Triton 的 CUDA 上启用 torch.compile 与 flex_attention
   fp32_epochs: [0, 0, 0, 4]  # 各阶段末尾切回 FP32 的轮数
-  adaptive_batch: true
   memory_fraction: 0.85

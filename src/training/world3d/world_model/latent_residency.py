@@ -57,7 +57,8 @@ def resolve_latent_cache_dtype(settings, device):
     return configured
 
 
-def place_latents(packed, model, optimizer, sample, settings, stage, device, progress, lanes, *, intervals=None):
+def place_latents(packed, model, optimizer, sample, settings, stage, device, progress, lanes, *,
+                  intervals=None, compiled=False):
     """选择驻留层级，支持按分片区间预算和降级，CUDA/RAM 不足时保留 mmap。"""
     policy = settings["latent_residency"]
     target_bytes = packed.nbytes if intervals is None else packed.resident_nbytes(intervals)
@@ -65,7 +66,7 @@ def place_latents(packed, model, optimizer, sample, settings, stage, device, pro
               "dtype": getattr(packed, "latent_dtype", "fp32"), "sharded": intervals is not None, "fallback": []}
     if policy == "auto" and device.type == "cuda":
         try:
-            if can_cache_cuda(model, optimizer, sample, settings, stage, device, progress, lanes, target_bytes):
+            if can_cache_cuda(model, optimizer, sample, settings, stage, device, progress, lanes, target_bytes, compiled):
                 if intervals is None:
                     packed.load_cuda(device)
                 else:

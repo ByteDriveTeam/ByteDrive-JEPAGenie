@@ -184,7 +184,7 @@ def test_residency_rechecks_ram_after_cuda_allocation_failure(monkeypatch, ram, 
     assert "CUDA 常驻分配失败" in info["fallback"]
 
 
-def test_cuda_residency_budget_covers_both_precisions_and_adaptive_batch(monkeypatch):
+def test_cuda_residency_budget_covers_both_precisions_and_compile_reserve(monkeypatch):
     observed = []
 
     @contextmanager
@@ -202,11 +202,96 @@ def test_cuda_residency_budget_covers_both_precisions_and_adaptive_batch(monkeyp
     monkeypatch.setattr(torch.cuda, "memory_allocated", lambda _device: 100)
     monkeypatch.setattr(torch.cuda, "is_bf16_supported", lambda: True)
     monkeypatch.setattr(rollout_module, "_memory_probe", memory_probe)
-    settings = load_config()["world3d_world_model"]
-    progress = {"epoch": 0, "fp32_batch_size": None}
-    fits = rollout_module.can_cache_cuda(None, None, lambda: None, settings, 4, torch.device("cuda"), progress, 8, 100)
+    base_settings = load_config()["world3d_world_model"]
+
+    # 默认配置 batch_size=2, precision="bf16"，CUDA FP32 尾部按半批 1 探测。
+    fits = rollout_module.can_cache_cuda(None, None, lambda: None, base_settings, 4, torch.device("cuda"),
+                                         {"epoch": 0}, 8, 100)
     assert not fits
-    assert observed == [(2, "bf16", 920.0), (8, "fp32", 920.0)]
+    assert observed == [(2, "bf16", 920.0), (1, "fp32", 920.0)]
+
+    # 模拟 4h 预设 (batch_size=4, precision="bf16")：FP32 尾部探测 batch_size//2=2。
+    @contextmanager
+    def accept_all(_model, _optimizer, _sample, _settings, _stage, _device, _lanes, _augment):
+        def probe(batch, precision, budget):
+            observed.append((batch, precision, budget))
+            return True
+
+        yield probe
+
+    monkeypatch.setattr(rollout_module, "_memory_probe", accept_all)
+    observed.clear()
+    preset_4h = {**base_settings, "batch_size": 4, "accumulation_steps": 4}
+    assert rollout_module.can_cache_cuda(None, None, lambda: None, preset_4h, 4, torch.device("cuda"),
+                                         {"epoch": 0}, 16, 100)
+    assert observed == [(4, "bf16", 920.0), (2, "fp32", 920.0)]
+
+    # batch_size=1 时最小钳位为 1；显式全 FP32 训练保持原微批。
+    observed.clear()
+    assert rollout_module.can_cache_cuda(None, None, lambda: None, {**base_settings, "batch_size": 1}, 4,
+                                         torch.device("cuda"), {"epoch": 0}, 16, 100)
+    assert observed[-1] == (1, "fp32", 920.0)
+
+    observed.clear()
+    assert rollout_module.can_cache_cuda(None, None, lambda: None, {**preset_4h, "precision": "fp32"}, 4,
+                                         torch.device("cuda"), {"epoch": 0}, 16, 100)
+    assert observed == [(4, "fp32", 920.0)]
+
+    # compiled=True 时按 5% 可用显存扣减（受 1 GiB 上限约束）。
+    observed.clear()
+    assert rollout_module.can_cache_cuda(None, None, lambda: None, preset_4h, 4, torch.device("cuda"),
+                                         {"epoch": 0}, 16, 100, compiled=True)
+    assert observed == [(4, "bf16", 860.0), (2, "fp32", 860.0)]
+
+    gib = 1024**3
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _device: (80 * gib, 80 * gib))
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda _device: 0)
+    observed.clear()
+    assert rollout_module.can_cache_cuda(None, None, lambda: None, preset_4h, 4, torch.device("cuda"),
+                                         {"epoch": 0}, 16, gib, compiled=True)
+    expected_capped = 80 * gib * base_settings["memory_fraction"] - gib - rollout_module.COMPILE_RESERVE_MAX_BYTES
+    assert observed == [(4, "bf16", expected_capped), (2, "fp32", expected_capped)]
+
+
+def test_place_latents_forwards_compiled_and_memory_probe_cleans_on_oom(monkeypatch):
+    seen = []
+
+    class Store:
+        nbytes = 64
+
+        def load_cuda(self, _device):
+            pass
+
+    monkeypatch.setattr(latent_residency, "can_cache_cuda",
+                        lambda *args: (seen.append(args), True)[1])
+    settings = {"latent_residency": "auto", "latent_ram_fraction": 0.5}
+    placed = latent_residency.place_latents(Store(), None, None, None, settings, 4, torch.device("cuda"),
+                                            {"epoch": 0}, 4, compiled=True)
+    assert placed["residency"] == "cuda"
+    assert seen and seen[0][-1] is True
+
+    events = []
+    monkeypatch.setattr(torch.cuda, "get_rng_state", lambda _device: "rng")
+    monkeypatch.setattr(torch.cuda, "set_rng_state", lambda state, _device: events.append(("set_rng", state)))
+    monkeypatch.setattr(torch.cuda, "reset_peak_memory_stats", lambda _device: events.append("reset_peak"))
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: events.append("empty_cache"))
+    monkeypatch.setattr(rollout_module, "rollout",
+                        lambda *args, **kwargs: (_ for _ in ()).throw(torch.cuda.OutOfMemoryError("mocked")))
+
+    dummy_model = SimpleNamespace(
+        parameters=lambda: [],
+        blocks=[],
+        query=torch.zeros(1),
+        zero_grad=lambda *, set_to_none=False: events.append(("zero_grad", set_to_none)),
+    )
+    sample = (np.zeros((10, 1), dtype=np.float32), np.zeros((2, 2, 7), dtype=np.float32))
+    probe_settings = load_config()["world3d_world_model"]
+    with rollout_module._memory_probe(dummy_model, SimpleNamespace(state={}), sample, probe_settings,
+                                      4, torch.device("cpu"), 2) as probe:
+        assert probe(1, "fp32", 1024) is False
+    assert ("zero_grad", True) in events
+    assert "empty_cache" in events
+    assert ("set_rng", "rng") in events
 
 
 def test_point_cloud_prefetch_preserves_order_ragged_batches_and_rng(tmp_path):

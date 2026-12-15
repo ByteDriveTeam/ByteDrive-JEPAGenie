@@ -31,7 +31,7 @@ from src.training.schedule import warmup_cosine
 from src.training.world3d.encoder_decoder import load_model as load_encoder, select_device
 
 from .latent_residency import place_latents, resolve_latent_cache_dtype
-from .rollout import calibrate_batch, epoch_precision, in_fp32_tail, noisy_history
+from .rollout import epoch_precision, in_fp32_tail, noisy_history, stage_microbatch
 from .stream import StreamSchedule, stream_group
 
 
@@ -247,7 +247,7 @@ def _save(output, state, model, optimizer, scheduler, active, run, *, archive_ep
 def _resume_contract(settings, stage, horizon, path, manifest, splits, run):
     # 精度和噪声复用原阶段的轮数及有效批量。
     runtime = ("seed", "epochs", "batch_size", "accumulation_steps", "learning_rate", "weight_decay",
-               "clip_grad", "precision", "fp32_epochs", "adaptive_batch", "memory_fraction",
+               "clip_grad", "precision", "fp32_epochs", "memory_fraction",
                "noise_max", "noise_ramp_fraction", "noise_ar_rho", "dynamic_voxel_alpha", "tbptt_steps",
                "stream_chunks", "stream_non_overlapping",
                "latent_cache_dtype", "activation_checkpointing", "warmup_fraction", "ema_decay",
@@ -268,7 +268,7 @@ def _resume_contract(settings, stage, horizon, path, manifest, splits, run):
 def _restore(checkpoint, resume, contract, model, optimizer, scheduler, run):
     epoch_totals = np.zeros((2, contract["horizon"])).tolist()
     progress = {"epoch": 0, "cursor": 0, "step": 0, "totals": epoch_totals, "history": [],
-                "counts": [0] * contract["horizon"], "run": {}, "partial_validation": None, "fp32_batch_size": None}
+                "counts": [0] * contract["horizon"], "run": {}, "partial_validation": None}
     if checkpoint is None:
         return progress, {}, None
     state = _load(checkpoint)
@@ -301,20 +301,12 @@ def _train_epoch(model, forward, ema, optimizer, scheduler, training, schedule, 
     epoch = progress["epoch"]
     precision = epoch_precision(settings, stage, epoch, device)
     ema_cap = settings["fp32_ema_decay"] if in_fp32_tail(settings, stage, epoch) else 1.0
-    microbatch = settings["batch_size"]
+    microbatch = stage_microbatch(settings, precision, device)
     teacher_forcing = stage <= TEACHER_FORCING_STAGES
     planned_steps = schedule.rounds * settings["epochs"]
     model.train()
     with run.check_local():
         require_cuda_bf16(device, precision)
-    if precision == "fp32" and device.type == "cuda" and settings["adaptive_batch"]:
-        if progress["fp32_batch_size"] is None:
-            augment = partial(noisy_history, step=1, total=planned_steps, settings=settings) if stage == 2 else None
-            with run.check_local():
-                local_batch_size = calibrate_batch(model, optimizer, training[0], settings, stage, device,
-                                                   max(1, len(schedule.lanes[run.rank::run.size])), augment)
-            progress["fp32_batch_size"] = run.minimum(local_batch_size)
-        microbatch = progress["fp32_batch_size"]
     progress["run"] = {"stage": stage, "horizon": training.horizon, "precision": precision, "batch_size": microbatch,
                        "accumulation_steps": effective // microbatch, "effective_batch_size": effective * run.size}
     groups = schedule.groups(settings["seed"] + epoch)
@@ -425,13 +417,12 @@ def _train(settings, stage, resume, init_from, run):
             if open_loop_schedule is not None:
                 intervals += validation.rank_intervals(open_loop_schedule, run.rank, run.size)
         with run.check_local():
+            compile_enabled = resolve_compile(settings["compile"], device)
+            flex_enabled = model.prepare_flex_attention(device) if compile_enabled else False
             latent_io = place_latents(packed, model, optimizer, lambda: training[0], residency, stage, device,
-                                      progress, lanes, intervals=intervals)
+                                      progress, lanes, intervals=intervals, compiled=compile_enabled)
         latent_io.update(path=str(cache_directory), reused=cache_reused)
-        compile_enabled = resolve_compile(settings["compile"], device)
-        flex_enabled = False
         if compile_enabled:
-            flex_enabled = model.prepare_flex_attention(device)
             compiled_methods = {"forward_windows": compile_callable(model.forward_windows, dynamic=True),
                                 "forward_step": compile_callable(model.forward_step, dynamic=True)}
             forward = LocalBackward(model, run, methods=compiled_methods)

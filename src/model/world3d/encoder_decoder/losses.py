@@ -20,6 +20,20 @@ from .sparse import flat_index, voxel_coordinates
 
 
 _SEMANTIC_NAMES = ("background", *FOREGROUND_SEMANTIC_NAMES)
+_DEPTH_ALPHA_THRESHOLD = 1e-4
+_SEG_PROB_FLOOR = 1e-6
+
+
+def _class_weights(class_counts):
+    """按可见类别数与各类像素数生成逐类等权归一化权重。"""
+    present = (class_counts > 0).sum().clamp_min(1)
+    return class_counts.clamp_min(1).float().reciprocal() / present
+
+
+def _safe_nll(prob, eps=_SEG_PROB_FLOOR):
+    """计算负对数似然；低于 eps 时按切线线性外推，保持 C1 连续且避免梯度截断为零。"""
+    safe = prob.clamp_min(eps)
+    return torch.where(prob > eps, -safe.log(), -math.log(eps) + (eps - prob) / eps)
 
 
 class RenderTargets:
@@ -182,10 +196,7 @@ def reconstruction_terms(decoded, targets, settings, profile=None, *, training=F
         )
 
         class_masks = cam_seg[..., None] == class_ids
-        class_counts = class_masks.sum(dim=(0, 1, 2))
-        present_classes = (class_counts > 0).sum()
-        class_weights = class_counts.clamp_min(1).float().reciprocal() / present_classes.clamp_min(1)
-        pixel_weights = class_weights[cam_seg]
+        pixel_weights = _class_weights(class_masks.sum(dim=(0, 1, 2)))[cam_seg]
 
         scene_mask = (cam_seg > 0)[..., None].float()
         scene_rgb = cam_rgb * scene_mask
@@ -203,21 +214,32 @@ def reconstruction_terms(decoded, targets, settings, profile=None, *, training=F
             rgb_loss = (1.0 - ssim_w) * rgb_loss + ssim_w * ssim
         rgb_losses.append(rgb_loss)
 
-        depth_mask = cam_valid & (cam_seg > 0) & (rendered.alpha.detach() > 1e-4) & (rendered.depth.detach() > 0.0)
+        depth_mask = (
+            cam_valid & (cam_seg > 0) & (rendered.alpha.detach() > _DEPTH_ALPHA_THRESHOLD)
+            & (rendered.depth.detach() > 0.0)
+        )
         if depth_mask.any():
-            depth_loss = F.smooth_l1_loss(
+            depth_counts = (class_masks[..., 1:] & depth_mask[..., None]).sum(dim=(0, 1, 2))
+            depth_class_weights = F.pad(_class_weights(depth_counts), (1, 0))
+            # 乘以分离的 alpha 权重精确抵消 expected_depth = acc_depth / alpha 反传中的 1/alpha 放大。
+            depth_weights = depth_class_weights[cam_seg[depth_mask]] * rendered.alpha[depth_mask].detach().clamp(0.0, 1.0)
+            depth_errors = F.smooth_l1_loss(
                 rendered.depth[depth_mask].clamp(near, far).log(),
                 cam_depth[depth_mask].clamp(near, far).log(),
                 beta=depth_beta,
+                reduction="none",
             )
+            depth_loss = (depth_errors * depth_weights).sum()
         else:
             depth_loss = rendered.depth.sum() * 0.0
         depth_losses.append(depth_loss)
 
-        bg_prob = (1.0 - rendered.alpha).clamp(0.0, 1.0)[..., None]
-        probs = torch.cat((bg_prob, rendered.semantic.clamp_min(0.0)), dim=-1)
+        # 仅限制上界，保留 alpha -> 1 时 1 - alpha <= 0 处回传到 alpha 的梯度；
+        # _safe_nll 已对 <= 1e-6 使用线性外推，无需对 semantic 做 clamp_min(0.0) 以免在 0 处截断梯度。
+        bg_prob = (1.0 - rendered.alpha).clamp_max(1.0)[..., None]
+        probs = torch.cat((bg_prob, rendered.semantic), dim=-1)
         target_prob = probs.gather(-1, cam_seg[..., None]).squeeze(-1)
-        seg_losses.append((-target_prob.clamp_min(1e-6).log() * pixel_weights).sum())
+        seg_losses.append((_safe_nll(target_prob) * pixel_weights).sum())
 
         with torch.no_grad():
             squared_error = (rendered.rgb - scene_rgb).square()

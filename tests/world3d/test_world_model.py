@@ -28,12 +28,11 @@ from src.model.world3d.world_model.model import (HIGH_MEMORY_TIMESCALE, LOW_MEMO
                                                _memory_gate_bias, _memory_scan, _phase)
 from src.training.distributed import DistributedRun
 from src.training.optimizer import adamw_param_groups
-from src.training.precision import select_batch
 from src.training.world3d.encoder_decoder.engine import VERSION as ENCODER_VERSION
 from src.training.world3d.world_model import engine
 from src.training.world3d.world_model import load_model, prepare, train
 from src.training.world3d.world_model.engine import _evaluate_long, _lock_output
-from src.training.world3d.world_model.rollout import epoch_precision, noisy_history, rollout
+from src.training.world3d.world_model.rollout import epoch_precision, noisy_history, rollout, stage_microbatch
 from src.training.world3d.world_model.stream import StreamSchedule, stream_group
 
 
@@ -749,9 +748,16 @@ def test_precision_tail_and_batch_choice():
     assert [epoch_precision(settings, 4, epoch, cuda) for epoch in (95, 96, 99)] == ["bf16", "fp32", "fp32"]
     assert epoch_precision(settings, 3, 99, cuda) == "bf16"
     assert epoch_precision(settings, 3, 0, cpu) == "fp32"
-    assert select_batch(8, 8, lambda size: size <= 3) == 2
-    with pytest.raises(RuntimeError, match="batch_size=1"):
-        select_batch(8, 8, lambda _size: False)
+    assert stage_microbatch({**settings, "batch_size": 4, "accumulation_steps": 4}, "bf16", cuda) == 4
+    assert stage_microbatch({**settings, "batch_size": 4, "accumulation_steps": 4}, "fp32", cuda) == 2
+    assert stage_microbatch({**settings, "batch_size": 2, "accumulation_steps": 4}, "fp32", cuda) == 1
+    assert stage_microbatch({**settings, "batch_size": 1, "accumulation_steps": 4}, "fp32", cuda) == 1
+    assert stage_microbatch({**settings, "batch_size": 5, "accumulation_steps": 1}, "fp32", cuda) == 1
+    assert stage_microbatch({**settings, "batch_size": 5, "accumulation_steps": 2}, "fp32", cuda) == 2
+    assert stage_microbatch({**settings, "batch_size": 4, "precision": "fp32"}, "fp32", cuda) == 4
+    assert stage_microbatch({**settings, "batch_size": 4}, "fp32", cpu) == 4
+    with pytest.raises(ValueError, match="未知配置字段"):
+        load_config(overrides={"world3d_world_model": {"adaptive_batch": True}})
 
 
 @pytest.mark.parametrize("steps", [0, -1, True, 17.0])
@@ -1358,3 +1364,52 @@ def test_spacetime_rotary_and_reshape_on_three_axis_asymmetric_grid(monkeypatch)
     torch.testing.assert_close(win_out.flatten(0, 1).flatten(2).transpose(1, 2), expected_win)
     win_out.square().mean().backward()
     assert all(p.grad is not None and p.grad.isfinite().all() for p in model.parameters())
+
+
+def test_prepare_flex_attention_runs_before_place_latents(tmp_path, monkeypatch):
+    from src.training.world3d.world_model import latent_residency
+
+    monkeypatch.setattr(latent_residency, "_available_ram", lambda: 10**8)
+    config = load_config()
+    data = tmp_path / "data"
+    data.mkdir()
+    for seed in range(3):
+        _archive(data / f"{seed}.h5", config["storage"]["numeric_export"], seed, sparse=False)
+    autoencoder = {**config["world3d_encoder_decoder"], "grid_size": [8, 8, 8]}
+    checkpoint = tmp_path / "encoder.pt"
+    torch.save({"kind": "world3d_encoder_decoder", "version": ENCODER_VERSION, "settings": autoencoder,
+                "model": PointCloudAutoencoder(autoencoder).state_dict()}, checkpoint)
+    base_settings = {
+        **config["world3d_world_model"], "dim": 48, "heads": 3, "ffn_mult": 1.5, "film_hidden": 24,
+        "no_rope_heads": 1, "device": "cpu", "layers": 2, "epochs": 1, "max_steps": 1,
+        "batch_size": 1, "accumulation_steps": 1, "data": str(data), "encoder_checkpoint": str(checkpoint),
+        "cache": str(tmp_path / "cache"), "ema_decay": 0,
+    }
+    base_settings["manifest"] = prepare(base_settings)["manifest"]
+
+    events = []
+    original_prepare_flex = WorldModel.prepare_flex_attention
+    original_place = engine.place_latents
+
+    def record_flex(self, device=None):
+        events.append("prepare_flex_attention")
+        return original_prepare_flex(self, device)
+
+    def record_place(*args, **kwargs):
+        events.append(("place_latents", kwargs.get("compiled")))
+        return original_place(*args, **kwargs)
+
+    monkeypatch.setattr(WorldModel, "prepare_flex_attention", record_flex)
+    monkeypatch.setattr(engine, "place_latents", record_place)
+    monkeypatch.setattr(engine, "compile_callable", lambda fn, **_kwargs: fn)
+
+    monkeypatch.setattr(engine, "resolve_compile", lambda *_args: True)
+    compiled_run = train({**base_settings, "output": str(tmp_path / "compiled")}, 1)
+    assert compiled_run["compiled"] is True
+    assert events == ["prepare_flex_attention", ("place_latents", True)]
+
+    events.clear()
+    monkeypatch.setattr(engine, "resolve_compile", lambda *_args: False)
+    uncompiled_run = train({**base_settings, "output": str(tmp_path / "uncompiled")}, 1)
+    assert uncompiled_run["compiled"] is False
+    assert events == [("place_latents", False)]

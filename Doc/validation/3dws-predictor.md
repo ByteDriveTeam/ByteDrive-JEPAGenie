@@ -129,3 +129,8 @@ MeanFlow 改用共享调度和进程组管理后通过 78 项 CPU 回归。文�
 
 - **CPU 回归。** 项目虚拟环境执行 `python -B -m pytest -q -p no:cacheprovider tests/world3d tests/test_config_loading.py`，233 项通过，1 项 CUDA 对齐测试跳过。四阶段合成训练覆盖 v16 轻量权重阶段迁移、第 2 阶段提前停止时的开环选优、各轮长程指标及周期验证的当前步损失。双进程 CPU/Gloo 核对中断续训与连续训练的在线权重、EMA、优化器、调度器及各 rank 活跃流和随机状态逐值一致。
 - 100、200、300 步指标的可用跨度与计数由合成连续段测试覆盖。真实数据的长程预测质量、逐轮验证耗时和目标 CUDA 吞吐待实测。
+
+### CUDA 驻留固定半批探测与编译前置
+
+- **CPU 与模拟 CUDA 回归。** 项目虚拟环境分别执行 `tests/world3d tests/test_config_loading.py`（238 项通过，1 项 CUDA gsplat 对齐测试跳过）与 `tests/meanflow/test_training_phases.py`（22 项通过），覆盖 `stage_microbatch` 固定半批及其有效批量整除约束、移除 `world3d_world_model.adaptive_batch` 后的未知字段拒绝、`can_cache_cuda` 对双精度/单精度与 `compiled=True` 编译安全余量（5% 上限 1 GiB）的预算校验、`_memory_probe` OOM 清理，以及 `prepare_flex_attention` 先于 `place_latents` 的调用次序；`tools/check_index.py`（203 个文件）与 `git diff --check` 通过。
+- **未验证边界。** 本机 Windows 环境无 NVIDIA CUDA GPU，真实 CUDA + Triton 环境下的 `flex_attention` 编译工作区峰值及 4 小时预设 Stage 4 实机驻留仍待在目标 CUDA GPU 上实测。

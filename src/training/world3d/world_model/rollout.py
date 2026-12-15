@@ -1,9 +1,9 @@
-"""实现教师强制与自回归、帧差加权损失、分段反传及 FP32 显存探测。
+"""实现教师强制与自回归、帧差加权损失、分段反传及显存探测。
 
 模块: src/training/world3d/world_model/rollout.py
 依赖: torch, config, src.model.world3d.encoder_decoder, src.training.precision
 读取配置: world3d_world_model（经参数传入）
-对外接口: noisy_history, rollout, in_fp32_tail, epoch_precision, calibrate_batch, can_cache_cuda
+对外接口: noisy_history, rollout, in_fp32_tail, epoch_precision, stage_microbatch, can_cache_cuda
 """
 
 from contextlib import contextmanager, nullcontext
@@ -14,7 +14,11 @@ import torch
 
 from config.checks.world3d_world_model import HISTORY_FRAMES, TEACHER_FORCING_STAGES
 from src.model.world3d.encoder_decoder import normalize_latent
-from src.training.precision import fp32_math, select_batch
+from src.training.precision import fp32_math
+
+
+COMPILE_MEMORY_FRACTION = 0.05
+COMPILE_RESERVE_MAX_BYTES = 1024**3
 
 
 def noisy_history(history, step, total, settings):
@@ -124,6 +128,16 @@ def epoch_precision(settings, stage, epoch, device):
     return settings["precision"]
 
 
+def stage_microbatch(settings, precision, device):
+    """CUDA 从 BF16 切入 FP32 尾部时改用常规微批一半（至少为 1 且整除单卡有效批量）。"""
+    if device.type == "cuda" and precision == "fp32" and settings["precision"] != "fp32":
+        batch_size = settings["batch_size"]
+        effective = batch_size * settings["accumulation_steps"]
+        target = max(1, batch_size // 2)
+        return max(size for size in range(1, target + 1) if effective % size == 0)
+    return settings["batch_size"]
+
+
 @contextmanager
 def _memory_probe(model, optimizer, sample, settings, stage, device, active_lanes, augment=None):
     cpu_rng = torch.get_rng_state()
@@ -139,6 +153,7 @@ def _memory_probe(model, optimizer, sample, settings, stage, device, active_lane
     reserve += active_lanes * state_elements * model.query.element_size()
 
     def probe(size, precision, budget):
+        frames = actions = memory = totals = None
         try:
             torch.cuda.reset_peak_memory_stats(device)
             frames, actions = (torch.as_tensor(values, device=device).unsqueeze(0).repeat(
@@ -155,6 +170,7 @@ def _memory_probe(model, optimizer, sample, settings, stage, device, active_lane
         except torch.cuda.OutOfMemoryError:
             return False
         finally:
+            frames = actions = memory = totals = None
             model.zero_grad(set_to_none=True)
             torch.cuda.empty_cache()
 
@@ -166,23 +182,15 @@ def _memory_probe(model, optimizer, sample, settings, stage, device, active_lane
         torch.cuda.reset_peak_memory_stats(device)
 
 
-def calibrate_batch(model, optimizer, sample, settings, stage, device, active_lanes, augment=None):
-    """用带继承状态的当前阶段反传链探测 FP32 显存。"""
-    effective = settings["batch_size"] * settings["accumulation_steps"]
-    free, _ = torch.cuda.mem_get_info(device)
-    budget = (free + torch.cuda.memory_reserved(device)) * settings["memory_fraction"]
-    with _memory_probe(model, optimizer, sample, settings, stage, device, active_lanes, augment) as probe:
-        # 即使活跃流不足，也保留能覆盖该组的有效批量约数。
-        return select_batch(effective, effective, lambda size: probe(min(size, active_lanes), "fp32", budget))
-
-
-def can_cache_cuda(model, optimizer, sample, settings, stage, device, progress, lanes, cache_bytes):
-    """校验剩余训练精度均能容纳缓存和反传峰值。"""
+def can_cache_cuda(model, optimizer, sample, settings, stage, device, progress, lanes, cache_bytes, compiled=False):
+    """校验剩余训练精度均能容纳缓存、编译余量和反传峰值。"""
     try:
         free, _ = torch.cuda.mem_get_info(device)
     except RuntimeError:
         return False
-    budget = (free + torch.cuda.memory_reserved(device)) * settings["memory_fraction"] - cache_bytes
+    available = free + torch.cuda.memory_reserved(device)
+    compile_reserve = min(COMPILE_RESERVE_MAX_BYTES, available * COMPILE_MEMORY_FRACTION) if compiled else 0
+    budget = available * settings["memory_fraction"] - cache_bytes - compile_reserve
     if cache_bytes > free or budget <= torch.cuda.memory_allocated(device):
         return False
     first_precision = epoch_precision(settings, stage, progress["epoch"], device)
@@ -190,10 +198,8 @@ def can_cache_cuda(model, optimizer, sample, settings, stage, device, progress, 
     precisions = dict.fromkeys((first_precision, last_precision))
     if "bf16" in precisions and not torch.cuda.is_bf16_supported():
         return False
-    effective = settings["batch_size"] * settings["accumulation_steps"]
-    fp32_batch = progress["fp32_batch_size"] or effective
     augment = partial(noisy_history, step=2, total=2, settings=settings) if stage == 2 else None
     # 验证运行时，训练流状态仍可驻留。
     with _memory_probe(model, optimizer, sample(), settings, stage, device, 2 * lanes, augment) as probe:
-        return all(probe(min(lanes, fp32_batch if precision == "fp32" and settings["adaptive_batch"]
-                             else settings["batch_size"]), precision, budget) for precision in precisions)
+        return all(probe(min(lanes, stage_microbatch(settings, precision, device)), precision, budget)
+                   for precision in precisions)

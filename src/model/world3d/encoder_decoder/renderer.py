@@ -20,6 +20,7 @@ _ALPHA_THRESHOLD = 1.0 / 255.0
 _OPACITY_RECOVERY_FLOOR = 2.5 * _ALPHA_THRESHOLD  # 给投影到像素中心时的衰减留余量
 _MAX_ALPHA = 0.999
 _EPS2D = 0.3
+_DEPTH_ALPHA_MIN = 1e-6
 
 _SH_C0 = 0.28209479177387814
 _SH_C1 = 0.4886025119029199
@@ -167,6 +168,11 @@ def _empty_views(shape, num_sem, *fields):
                          semantic=zero.expand(*shape, num_sem).clone(), alpha=zero.expand(shape).clone())
 
 
+def _expected_depth(acc_depth, alpha):
+    """由累计深度与累计不透明度计算期望深度，低覆盖像素置零以防边缘极值噪点。"""
+    return torch.where(alpha > _DEPTH_ALPHA_MIN, acc_depth / alpha.clamp_min(_DEPTH_ALPHA_MIN), acc_depth * 0.0)
+
+
 def _has_gsplat():
     try:
         import gsplat  # noqa: F401
@@ -217,7 +223,7 @@ def _rasterize_gsplat(means, quats, scales, opacities, active, sh, semantic, vie
     if len(rendered) > 1:
         pixels = torch.cat([images for images, _ in rendered], dim=-1)
     alpha = alphas[..., 0]
-    return RenderedViews(rgb=pixels[..., :3], depth=pixels[..., -1] / alpha.clamp_min(1e-10),
+    return RenderedViews(rgb=pixels[..., :3], depth=_expected_depth(pixels[..., -1], alpha),
                          semantic=pixels[..., 3:-1], alpha=alpha)
 
 
@@ -336,7 +342,7 @@ def _rasterize_torch(means, rotmats, scales, opacities, active, sh, semantic, vi
         acc_alpha = acc_alpha + weights.sum(dim=-1)
         t_running = t_running * one_minus.prod(dim=-1)
 
-    expected_depth = torch.where(acc_alpha > 0.0, acc_depth / acc_alpha.clamp_min(1e-6), acc_depth * 0.0)
+    expected_depth = _expected_depth(acc_depth, acc_alpha)
     return RenderedViews(
         rgb=acc_feat[..., :3],
         depth=expected_depth,
