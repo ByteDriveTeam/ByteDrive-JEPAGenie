@@ -141,3 +141,8 @@ MeanFlow 改用共享调度和进程组管理后通过 78 项 CPU 回归。文�
 
 - **CPU 与模拟 CUDA 回归。** 项目虚拟环境分别执行 `tests/world3d tests/test_config_loading.py`（238 项通过，1 项 CUDA gsplat 对齐测试跳过）与 `tests/meanflow/test_training_phases.py`（22 项通过），覆盖 `stage_microbatch` 固定半批及其有效批量整除约束、移除 `world3d_world_model.adaptive_batch` 后的未知字段拒绝、`can_cache_cuda` 对双精度/单精度与 `compiled=True` 编译安全余量（5% 上限 1 GiB）的预算校验、`_memory_probe` OOM 清理，以及 `prepare_flex_attention` 先于 `place_latents` 的调用次序；`tools/check_index.py`（203 个文件）与 `git diff --check` 通过。
 - **未验证边界。** 本机 Windows 环境无 NVIDIA CUDA GPU，真实 CUDA + Triton 环境下的 `flex_attention` 编译工作区峰值及 4 小时预设 Stage 4 实机驻留仍待在目标 CUDA GPU 上实测。
+
+### FP16 缓存精度保持与 FP32 分片精确回退
+
+- **CPU 与模拟 CUDA 回归。** 项目虚拟环境执行 `tests/world3d/test_training_io.py`、`tests/world3d/test_world_model.py`、`tests/world3d/test_training_ddp.py` 与 `tests/test_config_loading.py`（共 142 项通过，耗时 122.98 秒）。覆盖：`latent_cache_dtype: auto` 在模拟 CUDA BF16 下解析为 `fp16`、FP16 打包溢出拒载、半精度缓存下 `LatentWindows.read_batch(..., exact_fp32=True)` 与 `v4/` HDF5 分片比特级等价及有界 LRU 句柄回收、`FP32` 连续缓存 0 次打开 HDF5、`can_cache_cuda` 对半精度缓存的精简探测与 FP32 尾部拒绝驻留、BF16 `stream_group` 保持 10-bit FP16 目标/帧差精度（与截断成 BF16 存在显著差异）、FP32 验证与阶段 4 `fp32_epochs` 尾部回退精确 FP32 分片、进入 FP32 尾部前自动释放半精度驻留副本及断点精确续训。
+- **未验证边界。** 本机环境为 Windows + `torch 2.15.0+xpu`（无可用 NVIDIA CUDA GPU），真实 CUDA 设备上的 `packed-v1-<manifest>-fp16` 页锁定异步传输吞吐、`torch.compile` + `flex_attention` 兼容，以及阶段 4 切入 `fp32_epochs` 尾部时的实际显存回收峰值仍待目标 CUDA GPU 实测。

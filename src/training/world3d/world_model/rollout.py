@@ -83,18 +83,23 @@ def rollout(model, history, targets, actions, precision, group_targets=None, *, 
     with grad, compute:
         for start in range(0, horizon, tbptt_steps):
             stop = min(start + tbptt_steps, horizon)
-            with torch.autocast(device.type, dtype=torch.bfloat16, enabled=precision == "bf16"):
-                if teacher_forcing:
-                    windows = [frames[:, index:index + HISTORY_FRAMES] for index in range(start, stop)]
-                    inputs = torch.stack(windows if augment is None else [augment(window) for window in windows], dim=1)
+            if teacher_forcing:
+                windows = [frames[:, index:index + HISTORY_FRAMES] for index in range(start, stop)]
+                inputs = torch.stack(windows if augment is None else [augment(window) for window in windows], dim=1)
+                if precision == "bf16" and inputs.dtype == torch.float16:
+                    inputs = inputs.to(torch.bfloat16)
+                with torch.autocast(device.type, dtype=torch.bfloat16, enabled=precision == "bf16"):
                     predictions, memory = predict(inputs, actions[:, start:stop], memory)
-                    predictions = predictions.unbind(1)
-                else:
-                    predictions = []
-                    for index in range(start, stop):
-                        prediction, memory = predict(history, actions[:, index], memory)
-                        predictions.append(prediction)
-                        history = torch.cat((history[:, 1:], prediction.unsqueeze(1)), dim=1)
+                predictions = predictions.unbind(1)
+            else:
+                predictions = []
+                for index in range(start, stop):
+                    step_history = (history.to(torch.bfloat16)
+                                    if precision == "bf16" and history.dtype == torch.float16 else history)
+                    with torch.autocast(device.type, dtype=torch.bfloat16, enabled=precision == "bf16"):
+                        prediction, memory = predict(step_history, actions[:, index], memory)
+                    predictions.append(prediction)
+                    history = torch.cat((history[:, 1:], prediction.unsqueeze(1)), dim=1)
             losses = []
             for index, prediction in enumerate(predictions, start):
                 target = targets[:, index]
@@ -182,8 +187,12 @@ def _memory_probe(model, optimizer, sample, settings, stage, device, active_lane
         torch.cuda.reset_peak_memory_stats(device)
 
 
-def can_cache_cuda(model, optimizer, sample, settings, stage, device, progress, lanes, cache_bytes, compiled=False):
+def can_cache_cuda(model, optimizer, sample, settings, stage, device, progress, lanes, cache_bytes, compiled=False,
+                   *, cache_dtype="fp32"):
     """校验剩余训练精度均能容纳缓存、编译余量和反传峰值。"""
+    first_precision = epoch_precision(settings, stage, progress["epoch"], device)
+    if cache_dtype != "fp32" and first_precision == "fp32":
+        return False
     try:
         free, _ = torch.cuda.mem_get_info(device)
     except RuntimeError:
@@ -193,9 +202,8 @@ def can_cache_cuda(model, optimizer, sample, settings, stage, device, progress, 
     budget = available * settings["memory_fraction"] - cache_bytes - compile_reserve
     if cache_bytes > free or budget <= torch.cuda.memory_allocated(device):
         return False
-    first_precision = epoch_precision(settings, stage, progress["epoch"], device)
     last_precision = epoch_precision(settings, stage, settings["epochs"] - 1, device)
-    precisions = dict.fromkeys((first_precision, last_precision))
+    precisions = (first_precision,) if cache_dtype != "fp32" else dict.fromkeys((first_precision, last_precision))
     if "bf16" in precisions and not torch.cuda.is_bf16_supported():
         return False
     augment = partial(noisy_history, step=2, total=2, settings=settings) if stage == 2 else None

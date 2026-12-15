@@ -1,13 +1,14 @@
 """将逐帧命令对齐到连续的 3DWS latent 窗口并管理离线缓存。
 
 模块: data/world3d/latent_windows.py
-依赖: h5py, numpy, scipy, config, data.ArrayArchiveReader
+依赖: h5py, numpy, scipy, torch（按分片页锁定组批时）, config, data.ArrayArchiveReader
 读取配置: 归档帧率与 world3d_world_model.encoding_batch_size（经参数传入）
 对外接口: action_conditions, cache_episode, publish_manifest, load_manifest, read_shard_index,
           validate_window_index, LatentWindows
 """
 
 from bisect import bisect_right
+from collections import OrderedDict
 from contextlib import AbstractContextManager
 import hashlib
 from itertools import accumulate
@@ -227,7 +228,7 @@ def load_manifest(path):
 class LatentWindows(AbstractContextManager):
     """按阶段生成窗口和连续段索引，并读取对应的 latent 和动作。"""
 
-    def __init__(self, root, episodes, stage, shape, *, settings=None, packed=None):
+    def __init__(self, root, episodes, stage, shape, *, settings=None, packed=None, open_files=32):
         if type(stage) is not int or not 1 <= stage <= STAGE_COUNT:
             raise ValueError("需要阶段 1–4")
         if settings is None:
@@ -236,8 +237,11 @@ class LatentWindows(AbstractContextManager):
         self.horizon = horizon
         self.episodes = []
         self.runs = []
-        self.archive = None
-        self.current = None
+        self._shape = tuple(shape)
+        self._shards = []
+        self._open_files = max(1, int(open_files))
+        self._archives = OrderedDict()
+        self._verified_shards = set()
         self.packed = packed
         for episode in episodes:
             path = root / episode["file"]
@@ -254,6 +258,9 @@ class LatentWindows(AbstractContextManager):
                 for position in np.flatnonzero(np.r_[True, np.diff(rows[:, 0]) != 1]):
                     if lengths[position] >= horizon:
                         self.runs.append((len(self.episodes), int(rows[position, 0]), int(lengths[position])))
+                if packed is None:
+                    self._verified_shards.add(len(self.episodes))
+                self._shards.append((path, episode["shard"], count))
                 self.episodes.append((source, starts))
         self.ends = list(accumulate(len(starts) for _, starts in self.episodes))
 
@@ -268,21 +275,40 @@ class LatentWindows(AbstractContextManager):
         start = starts[index - (self.ends[number - 1] if number else 0)]
         return self.read_chunk(number, start, self.horizon)
 
-    def read_chunk(self, number, start, steps, *, include_history=True):
+    def _open_shard(self, number):
+        if number in self._archives:
+            self._archives.move_to_end(number)
+            return self._archives[number]
+        path, shard_id, count = self._shards[number]
+        handle = h5py.File(path, "r")
+        try:
+            if number not in self._verified_shards:
+                if (handle.attrs.get("identity") != shard_id
+                        or handle["latents"].shape != (count, *self._shape)
+                        or handle["latents"].dtype != np.float32
+                        or handle["conditions"].shape != (count, 2, ACTION_CONDITION_DIM)
+                        or handle["conditions"].dtype != np.float32):
+                    raise ValueError(f"latent 缓存形状、类型或身份无效: {path}")
+                self._verified_shards.add(number)
+        except Exception:
+            handle.close()
+            raise
+        if len(self._archives) >= self._open_files:
+            self._archives.popitem(last=False)[1].close()
+        self._archives[number] = handle
+        return handle
+
+    def read_chunk(self, number, start, steps, *, include_history=True, exact_fp32=False):
         """按回合和有效段内位置读取目标、动作及所需的真实历史。"""
         first_target = start + HISTORY_FRAMES
         stop = first_target + steps
         first_frame = start if include_history else first_target
-        if self.packed is not None:
+        if self.packed is not None and not (exact_fp32 and self.packed.latent_dtype != "fp32"):
             frames, actions = self._packed_slices(number, start, steps, include_history)
             return self.packed.read_latents_numpy(frames), self.packed.conditions[actions].copy()
-        if self.current != number:
-            self.__exit__()
-            path, _ = self.episodes[number]
-            self.archive = h5py.File(path, "r")
-            self.current = number
-        actions = self.archive["conditions"][first_target - 1:stop - 1]
-        return self.archive["latents"][first_frame:stop], actions
+        handle = self._open_shard(number)
+        actions = handle["conditions"][first_target - 1:stop - 1]
+        return handle["latents"][first_frame:stop], actions
 
     def _packed_slices(self, number, start, steps, include_history):
         offset, end = self.episodes[number][0]
@@ -290,11 +316,36 @@ class LatentWindows(AbstractContextManager):
         begin = offset + start if include_history else target
         return slice(begin, min(end, target + steps)), slice(target - 1, min(end, target + steps - 1))
 
-    def read_batch(self, chunks, device, *, include_history, latent_dtype=None):
-        """从共享缓存直接在目标层级组批。"""
-        slices = [self._packed_slices(chunk.episode, chunk.start, chunk.steps, include_history) for chunk in chunks]
-        frames, actions = zip(*slices, strict=True)
-        return self.packed.batch(frames, actions, device, latent_dtype=latent_dtype)
+    def _read_shard_batch(self, chunks, device, *, include_history, latent_dtype):
+        import torch
+
+        samples = [self.read_chunk(chunk.episode, chunk.start, chunk.steps,
+                                   include_history=include_history, exact_fp32=True)
+                   for chunk in chunks]
+        if device.type == "cpu":
+            latents = torch.from_numpy(np.stack([sample[0] for sample in samples]))
+            actions = torch.from_numpy(np.stack([sample[1] for sample in samples]))
+        else:
+            frame_shape = samples[0][0].shape
+            action_shape = samples[0][1].shape
+            latents_host = torch.empty((len(samples), *frame_shape), dtype=torch.float32, pin_memory=True)
+            actions_host = torch.empty((len(samples), *action_shape), dtype=torch.float32, pin_memory=True)
+            for idx, (frame_arr, action_arr) in enumerate(samples):
+                np.copyto(latents_host[idx].numpy(), frame_arr)
+                np.copyto(actions_host[idx].numpy(), action_arr)
+            latents = latents_host.to(device, non_blocking=True)
+            actions = actions_host.to(device, non_blocking=True)
+        if latent_dtype is not None and latents.dtype != latent_dtype:
+            latents = latents.to(latent_dtype)
+        return latents, actions
+
+    def read_batch(self, chunks, device, *, include_history, latent_dtype=None, exact_fp32=False):
+        """从共享缓存直接在目标层级组批，精确 FP32 模式下对半精度缓存回退读取 v4 分片。"""
+        if self.packed is not None and not (exact_fp32 and self.packed.latent_dtype != "fp32"):
+            slices = [self._packed_slices(chunk.episode, chunk.start, chunk.steps, include_history) for chunk in chunks]
+            frames, actions = zip(*slices, strict=True)
+            return self.packed.batch(frames, actions, device, latent_dtype=latent_dtype)
+        return self._read_shard_batch(chunks, device, include_history=include_history, latent_dtype=latent_dtype)
 
     def rank_intervals(self, schedule, rank, world_size):
         """提取指定 rank 在调度中实际读取的全局帧区间，供 DDP 分片驻留。"""
@@ -306,10 +357,8 @@ class LatentWindows(AbstractContextManager):
         return intervals
 
     def __exit__(self, *_exc):
-        if self.archive is not None:
-            self.archive.close()
-            self.archive = None
-            self.current = None
+        while self._archives:
+            self._archives.popitem()[1].close()
 
 
 def read_shard_index(handle, episode, shape):

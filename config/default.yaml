@@ -483,7 +483,7 @@ world3d_world_model:
   output: output/training/3dws-world-model
   device: auto
   encoding_batch_size: 4
-  latent_cache_dtype: auto  # auto 在 CUDA BF16 训练下以 BF16 存储/驻留，也可设为 fp32/bf16/fp16
+  latent_cache_dtype: auto  # auto 在 CUDA BF16 训练下以 FP16 存储/驻留，FP32 验证与退火回退精确 FP32 分片；也可设为 fp32/bf16/fp16
   latent_residency: auto  # auto 优先 CUDA，其次 RAM 和 mmap；host 从 RAM 开始；mmap 直接映射
   latent_ram_fraction: 0.5  # 可用于常驻 latent 的可用物理内存比例
   stream_non_overlapping: false  # true 时流间跳过历史帧，使含 8 帧历史的完整流窗口严格非重叠

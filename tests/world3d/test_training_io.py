@@ -413,3 +413,167 @@ def test_validation_cloud_loader_uses_lightweight_workers_and_handles_empty(tmp_
         empty_loader = cloud_loader(dataset, settings, torch.device("cpu"), [], training=False)
         assert empty_loader.num_workers == 0
         assert torch.equal(rng, torch.get_rng_state())
+
+
+def test_resolve_latent_cache_dtype_uses_fp16_on_cuda_bf16():
+    base = load_config()["world3d_world_model"]
+    cuda, cpu = torch.device("cuda"), torch.device("cpu")
+    assert latent_residency.resolve_latent_cache_dtype({**base, "latent_cache_dtype": "auto", "precision": "bf16"}, cuda) == "fp16"
+    assert latent_residency.resolve_latent_cache_dtype({**base, "latent_cache_dtype": "auto", "precision": "fp32"}, cuda) == "fp32"
+    assert latent_residency.resolve_latent_cache_dtype({**base, "latent_cache_dtype": "auto", "precision": "bf16"}, cpu) == "fp32"
+    for explicit in ("fp32", "bf16", "fp16"):
+        assert latent_residency.resolve_latent_cache_dtype({**base, "latent_cache_dtype": explicit}, cuda) == explicit
+
+
+def test_fp16_pack_rejects_overflow_values(tmp_path):
+    encoder = {"latent_channels": 4, "grid_size": [1, 1, 1]}
+    path = tmp_path / "overflow.h5"
+    frames = 12
+    runs = [(0, frames - 8)]
+    starts = [(offset, frames - 8 - offset) for offset in range(frames - 8)]
+    with h5py.File(path, "w") as source:
+        source.attrs["identity"] = "0"
+        source["frame_index"] = np.arange(frames)
+        source["windows"] = [(start, min(16, length)) for start, length in starts]
+        values = np.ones((frames, 4, 1, 1, 1), dtype=np.float32)
+        values[3, 0, 0, 0, 0] = 1e5  # 超出 FP16 最大有限值 65504。
+        source.create_dataset("latents", data=values, chunks=(1, 4, 1, 1, 1), compression="lzf")
+        source["conditions"] = np.zeros((frames, 2, 7), dtype=np.float32)
+    entries = [{"shard": "0", "identity": ["cloth", "0"], "file": path.name,
+                "windows": [sum(length >= total for _, length in starts) for total in (1, 1, 8, 16)]}]
+    manifest_path, info = load_manifest(publish_manifest(tmp_path, encoder, entries))
+    with pytest.raises(ValueError, match="FP16 latent 缓存转换产生非有限值"):
+        latent_pack.ensure_pack(manifest_path, info, dtype="fp16")
+    assert not list(tmp_path.glob("packed-v*/*/"))
+
+
+def test_exact_fp32_shard_fallback_matches_v4_shards_and_lru_bounds(tmp_path, monkeypatch):
+    encoder = {"latent_channels": 4, "grid_size": [1, 1, 1]}
+    entries = []
+    exact_arrays = {}
+    for number in range(2):
+        path = tmp_path / f"{number}.h5"
+        frames = 18
+        starts = [(offset, frames - 8 - offset) for offset in range(frames - 8)]
+        # 1.0 + 0.002 * frame 在 BF16 下会发生 7-bit 量化失真，用于区分精确 FP32 与量化上转。
+        values = np.ones((frames, 4, 1, 1, 1), dtype=np.float32)
+        values[:, 0, 0, 0, 0] = 1.0 + 0.002 * (np.arange(frames, dtype=np.float32) + number * 0.37)
+        conditions = np.arange(frames * 14, dtype=np.float32).reshape(frames, 2, 7) * 0.01 + number
+        exact_arrays[number] = (values, conditions)
+        with h5py.File(path, "w") as source:
+            source.attrs["identity"] = str(number)
+            source["frame_index"] = np.arange(frames)
+            source["windows"] = [(start, min(16, length)) for start, length in starts]
+            source.create_dataset("latents", data=values, chunks=(1, 4, 1, 1, 1), compression="lzf")
+            source["conditions"] = conditions
+        entries.append({"shard": str(number), "identity": ["cloth", str(number)], "file": path.name,
+                        "windows": [sum(length >= total for _, length in starts) for total in (1, 1, 8, 16)]})
+    manifest_path, info = load_manifest(publish_manifest(tmp_path, encoder, entries))
+
+    for cache_dtype in ("bf16", "fp16"):
+        pack_dir, _ = latent_pack.ensure_pack(manifest_path, info, dtype=cache_dtype)
+        real_open = h5py.File
+        opens = []
+
+        def tracked_open(file_path, mode="r", *args, **kwargs):
+            opens.append((str(file_path), mode))
+            return real_open(file_path, mode, *args, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(h5py, "File", tracked_open)
+            with (latent_pack.PackedLatents(pack_dir, manifest_path, info, dtype=cache_dtype) as packed,
+                  LatentWindows(manifest_path.parent, info["episodes"], 1, (4, 1, 1, 1),
+                                packed=packed, open_files=1) as windows):
+                # packed != None 时初始化不应打开 HDF5 分片。
+                assert opens == []
+                chunks = [Chunk(0, 0, 2, 0, False), Chunk(1, 0, 2, 0, False)]
+                quantized_latents, _ = windows.read_batch(chunks, torch.device("cpu"), include_history=True,
+                                                          latent_dtype=torch.float32, exact_fp32=False)
+                assert opens == []
+                assert not torch.equal(quantized_latents[0], torch.from_numpy(exact_arrays[0][0][:10]))
+
+                exact_latents, exact_actions = windows.read_batch(chunks, torch.device("cpu"), include_history=True,
+                                                                  latent_dtype=torch.float32, exact_fp32=True)
+                assert exact_latents.dtype == torch.float32 and exact_actions.dtype == torch.float32
+                torch.testing.assert_close(exact_latents[0], torch.from_numpy(exact_arrays[0][0][:10]), rtol=0, atol=0)
+                torch.testing.assert_close(exact_latents[1], torch.from_numpy(exact_arrays[1][0][:10]), rtol=0, atol=0)
+                torch.testing.assert_close(exact_actions[0], torch.from_numpy(exact_arrays[0][1][7:9]), rtol=0, atol=0)
+                torch.testing.assert_close(exact_actions[1], torch.from_numpy(exact_arrays[1][1][7:9]), rtol=0, atol=0)
+
+                chunk_latents, chunk_actions = windows.read_chunk(0, 0, 2, include_history=True, exact_fp32=True)
+                assert chunk_latents.dtype == np.float32
+                np.testing.assert_array_equal(chunk_latents, exact_arrays[0][0][:10])
+                np.testing.assert_array_equal(chunk_actions, exact_arrays[0][1][7:9])
+                # open_files=1 保持活跃句柄池有界（ep0 -> ep1 -> ep0 仅保留最新 1 个句柄）。
+                assert list(windows._archives) == [0]
+                assert len(opens) == 3
+
+                packed.load_ram()
+                assert packed.resident is not None
+                packed.release_resident()
+                assert packed.resident is None
+                after_release, _ = windows.read_batch([Chunk(0, 0, 2, 0, False)], torch.device("cpu"),
+                                                      include_history=True, exact_fp32=False)
+                assert after_release.shape == (1, 10, 4, 1, 1, 1)
+            assert len(windows._archives) == 0
+
+    fp32_dir, _ = latent_pack.ensure_pack(manifest_path, info, dtype="fp32")
+    with monkeypatch.context() as patch:
+        patch.setattr(h5py, "File", lambda *_a, **_kw: pytest.fail("FP32 连续缓存不应打开 HDF5 分片"))
+        with (latent_pack.PackedLatents(fp32_dir, manifest_path, info, dtype="fp32") as packed,
+              LatentWindows(manifest_path.parent, info["episodes"], 1, (4, 1, 1, 1), packed=packed) as windows):
+            got_latents, _ = windows.read_batch([Chunk(0, 0, 2, 0, False)], torch.device("cpu"),
+                                                include_history=True, latent_dtype=torch.float32, exact_fp32=True)
+            torch.testing.assert_close(got_latents[0], torch.from_numpy(exact_arrays[0][0][:10]), rtol=0, atol=0)
+            chunk_latents, _ = windows.read_chunk(0, 0, 2, include_history=True, exact_fp32=True)
+            np.testing.assert_array_equal(chunk_latents, exact_arrays[0][0][:10])
+
+
+def test_cuda_residency_budget_for_half_precision_cache(monkeypatch):
+    observed = []
+
+    @contextmanager
+    def accept_all(_model, _optimizer, _sample, _settings, _stage, _device, _lanes, _augment):
+        def probe(batch, precision, budget):
+            observed.append((batch, precision, budget))
+            return True
+
+        yield probe
+
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _device: (1000, 2000))
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda _device: 200)
+    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda _device: 100)
+    monkeypatch.setattr(torch.cuda, "is_bf16_supported", lambda: True)
+    monkeypatch.setattr(rollout_module, "_memory_probe", accept_all)
+    settings = load_config()["world3d_world_model"]
+
+    # 半精度缓存进入 FP32 尾部前会释放驻留，故第 0 轮仅探测 BF16 峰值，不额外探测 FP32。
+    assert rollout_module.can_cache_cuda(None, None, lambda: None, settings, 4, torch.device("cuda"),
+                                         {"epoch": 0}, 8, 100, cache_dtype="fp16")
+    assert observed == [(2, "bf16", 920.0)]
+
+    # 已位于 FP32 尾部时不再将半精度缓存驻留到 CUDA。
+    observed.clear()
+    tail_epoch = settings["epochs"] - settings["fp32_epochs"][3]
+    assert not rollout_module.can_cache_cuda(None, None, lambda: None, settings, 4, torch.device("cuda"),
+                                             {"epoch": tail_epoch}, 8, 100, cache_dtype="fp16")
+    assert observed == []
+
+    # place_latents 为半精度缓存透传 cache_dtype 关键字参数。
+    seen_calls = []
+
+    class HalfStore:
+        nbytes = 64
+        latent_dtype = "fp16"
+
+        def load_cuda(self, _device):
+            pass
+
+    monkeypatch.setattr(latent_residency, "can_cache_cuda",
+                        lambda *args, **kwargs: (seen_calls.append((args, kwargs)), True)[1])
+    placed = latent_residency.place_latents(HalfStore(), None, None, None,
+                                            {"latent_residency": "auto", "latent_ram_fraction": 0.5},
+                                            4, torch.device("cuda"), {"epoch": 0}, 4, compiled=True)
+    assert placed["residency"] == "cuda"
+    assert seen_calls == [((None, None, None, {"latent_residency": "auto", "latent_ram_fraction": 0.5},
+                            4, torch.device("cuda"), {"epoch": 0}, 4, 64, True), {"cache_dtype": "fp16"})]

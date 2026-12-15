@@ -1540,3 +1540,155 @@ def test_world_model_ema_enables_flex_attention_and_compiled_eval(tmp_path, monk
     result3 = train({**base_settings, "output": str(tmp_path / "s3"), "max_steps": 0}, 3, init_from=stage2)
     assert result3["compiled"] is True
     assert "forward_step" in compiled_eval_calls
+
+
+def test_fp16_bf16_stream_preserves_target_precision_and_uses_exact_fp32_for_validation_and_tail(tmp_path, monkeypatch):
+    import json
+    import h5py
+    from data.world3d import latent_pack
+    from data.world3d.point_clouds import split_episode_groups
+    from src.training.world3d.world_model import latent_residency
+
+    monkeypatch.setattr(latent_residency, "_available_ram", lambda: 10**8)
+    config = load_config()
+    root = tmp_path / "cache"
+    encoder = {"sha256": "0" * 64, "grid_size": [2, 1, 1], "latent_channels": 8,
+               "device": "cpu", "torch": str(torch.__version__),
+               "encoding_revision": PointCloudAutoencoder.encoding_revision}
+    latent_shape = (8, 2, 1, 1)
+    entries = []
+    # 构造带微小 10 Hz 帧差（~1.5e-3）的单位 RMS latent：voxel 0 慢动、voxel 1 静止。
+    # 1.5e-3 在 BF16（ulp ~ 7.8e-3）下会被截断为 0 或跳变到 7.8e-3，但在 FP16（ulp ~ 9.8e-4）与 FP32 下仍可分辨。
+    frames = 28
+    for seed in range(3):
+        shard_dir = root / f"v4/{encoder['sha256']}/{seed}"
+        shard_dir.mkdir(parents=True)
+        shard_file = shard_dir / "latent.h5"
+        latents = np.zeros((frames, *latent_shape), dtype=np.float32)
+        t = np.arange(frames, dtype=np.float32)[:, None]
+        raw_v0 = np.ones((frames, 8), dtype=np.float32)
+        raw_v0[:, 1] = 0.0015 * (t[:, 0] + seed * 0.25)
+        raw_v0 /= np.sqrt(np.mean(raw_v0**2, axis=1, keepdims=True))
+        latents[:, :, 0, 0, 0] = raw_v0
+        latents[:, :, 1, 0, 0] = 1.0  # 静态体素，单位 RMS=1
+        conditions = np.zeros((frames, 2, 7), dtype=np.float32)
+        conditions[:, 0, 0] = 0.01 * np.arange(frames, dtype=np.float32)
+        starts = [(offset, frames - 8 - offset) for offset in range(frames - 8)]
+        with h5py.File(shard_file, "w") as handle:
+            handle.attrs["identity"] = f"shard-{seed}"
+            handle["frame_index"] = np.arange(frames)
+            handle["windows"] = [(start, min(16, length)) for start, length in starts]
+            handle["latents"] = latents
+            handle["conditions"] = conditions
+        entries.append({"shard": f"shard-{seed}", "identity": ["cloth", str(seed)],
+                        "file": shard_file.relative_to(root).as_posix(),
+                        "windows": [sum(length >= total for _, length in starts) for total in (1, 1, 8, 16)]})
+    manifest_path = publish_manifest(root, encoder, entries)
+    _, manifest = load_manifest(manifest_path)
+
+    # 1) 验证 stream_group 在 BF16 训练下保持 FP16 目标/帧差精度，而在 FP32 模式下对半精度缓存回退读取精确 FP32 分片。
+    class DtypeRecorder(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.input_dtypes = []
+
+        def forward_windows(self, history, actions, memory=None):
+            self.input_dtypes.append(history.dtype)
+            base = history[:, :, -1].float()
+            pred = base + 0.002 * actions[:, :, 0, :1].reshape(*base.shape[:2], 1, 1, 1, 1)
+            return pred, (torch.zeros(history.shape[0], 2, 16),)
+
+        def forward_step(self, history, actions, memory=None):
+            self.input_dtypes.append(history.dtype)
+            base = history[:, -1].float()
+            pred = base + 0.002 * actions[:, 0, :1].reshape(base.shape[0], 1, 1, 1, 1)
+            return pred, (torch.zeros(history.shape[0], 2, 16),)
+
+    splits = split_episode_groups(manifest["episodes"], 0.1, 0)
+    fp16_dir, _ = latent_pack.ensure_pack(manifest_path, manifest, dtype="fp16")
+    bf16_dir, _ = latent_pack.ensure_pack(manifest_path, manifest, dtype="bf16")
+    schedule = StreamSchedule([(0, 0, 16)], horizon=8, lanes=1, chunks_per_stream=2)
+    group = next(schedule.groups(0))
+
+    with LatentWindows(root, splits["validation"], 1, latent_shape) as exact_windows:
+        for teacher_forcing in (True, False):
+            ref_reports, _ = stream_group(DtypeRecorder(), exact_windows, group, {}, 1, torch.device("cpu"), "fp32",
+                                          4, teacher_forcing=teacher_forcing, dynamic_voxel_alpha=4.0)
+            ref_losses = ref_reports[0][1]
+            for cache_dtype, cache_dir in (("fp16", fp16_dir), ("bf16", bf16_dir)):
+                with (latent_pack.PackedLatents(cache_dir, manifest_path, manifest, dtype=cache_dtype) as packed,
+                      LatentWindows(root, splits["validation"], 1, latent_shape, packed=packed) as half_win):
+                    # FP32 验证必须与直读 v4 FP32 分片比特级一致（而非量化上转）。
+                    got_reports, _ = stream_group(DtypeRecorder(), half_win, group, {}, 1, torch.device("cpu"), "fp32",
+                                                  4, teacher_forcing=teacher_forcing, dynamic_voxel_alpha=4.0)
+                    torch.testing.assert_close(got_reports[0][1], ref_losses, rtol=0, atol=0)
+
+            # BF16 训练读取 FP16 缓存：送入模型的输入转为 bfloat16，但监督目标保持 10-bit float16。
+            with (latent_pack.PackedLatents(fp16_dir, manifest_path, manifest, dtype="fp16") as fp16_pack,
+                  LatentWindows(root, splits["validation"], 1, latent_shape, packed=fp16_pack) as fp16_win):
+                recorder = DtypeRecorder()
+                fp16_reports, _ = stream_group(recorder, fp16_win, group, {}, 1, torch.device("cpu"), "bf16",
+                                               4, teacher_forcing=teacher_forcing, dynamic_voxel_alpha=4.0)
+                assert recorder.input_dtypes and recorder.input_dtypes[0] == torch.bfloat16
+                assert all(dtype in (torch.bfloat16, torch.float32) for dtype in recorder.input_dtypes)
+                # 对照：用 FP16 目标 vs 错误截断成 BF16 目标计算的 rollout 损失应显著不同。
+                chunks = [group[0]]
+                frames_fp16, actions = fp16_win.read_batch(chunks, torch.device("cpu"), include_history=True)
+                assert frames_fp16.dtype == torch.float16
+                ref_fp16, _, _ = rollout(DtypeRecorder(), frames_fp16[:, :8], frames_fp16[:, 8:],
+                                         actions, "bf16", tbptt_steps=4, dynamic_voxel_alpha=4.0,
+                                         teacher_forcing=teacher_forcing)
+                trunc_bf16, _, _ = rollout(DtypeRecorder(), frames_fp16[:, :8].to(torch.bfloat16),
+                                           frames_fp16[:, 8:].to(torch.bfloat16), actions, "bf16", tbptt_steps=4,
+                                           dynamic_voxel_alpha=4.0, teacher_forcing=teacher_forcing)
+                torch.testing.assert_close(fp16_reports[0][1], ref_fp16, rtol=0, atol=0)
+                assert not torch.allclose(fp16_reports[0][1], trunc_bf16, rtol=1e-2, atol=1e-8)
+
+    # 2) 端到端阶段 4 含 fp32_epochs 尾部（显式半精度缓存）：FP32 验证对齐精确分片、进入尾部释放驻留并支持断点续训。
+    settings = {
+        **config["world3d_world_model"], "dim": 16, "heads": 2, "layers": 2, "film_hidden": 8,
+        "no_rope_heads": 1, "device": "cpu", "manifest": str(manifest_path),
+        "latent_cache_dtype": "bf16", "latent_residency": "host", "latent_ram_fraction": 0.99,
+        "epochs": 2, "batch_size": 1, "accumulation_steps": 1, "tbptt_steps": 2,
+        "ema_decay": 0.9, "fp32_epochs": [0, 0, 0, 1], "fp32_ema_decay": 0.5,
+    }
+    stage1 = train({**settings, "output": str(tmp_path / "s1"), "epochs": 1, "max_steps": 1}, 1)
+    assert stage1["latent_io"]["dtype"] == "bf16" and stage1["latent_io"]["fp32_source"] == "shards"
+    stage2 = train({**settings, "output": str(tmp_path / "s2"), "epochs": 1, "max_steps": 1}, 2,
+                   init_from=stage1["checkpoint"])
+    stage3 = train({**settings, "output": str(tmp_path / "s3"), "epochs": 1, "max_steps": 1}, 3,
+                   init_from=stage2["checkpoint"])
+
+    # 模拟前一轮 BF16 后切入 FP32 尾部，确认进入 FP32 轮次时自动释放半精度驻留副本，且精确续训可恢复。
+    release_calls = 0
+    orig_release = latent_pack.PackedLatents.release_resident
+
+    def count_release(self):
+        nonlocal release_calls
+        if self.resident is not None:
+            release_calls += 1
+        orig_release(self)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(engine, "epoch_precision",
+                      lambda _settings, _stage, epoch, _device: "fp32" if epoch >= 1 else "bf16")
+        patch.setattr(latent_pack.PackedLatents, "release_resident", count_release)
+        stage4_out = tmp_path / "s4"
+        train({**settings, "output": str(stage4_out), "max_steps": 1}, 4, init_from=stage3["checkpoint"])
+        result4 = train({**settings, "output": str(stage4_out)}, 4, resume="latest")
+        assert result4["latent_io"]["residency"] == "ram"
+        assert result4["latent_io"]["fp32_source"] == "shards"
+        assert release_calls >= 1
+
+    # 用无 packed 缓存的精确 v4 分片重算阶段 4 末轮验证损失，应与 metrics.jsonl 完全一致（非量化上转值）。
+    rows = [json.loads(line) for line in (stage4_out / "metrics.jsonl").read_text().splitlines()]
+    loaded = load_model(stage4_out / "last.pt", "cpu")
+    with LatentWindows(root, splits["validation"], 4, latent_shape, settings=settings) as val_shards:
+        exact_report = engine._evaluate(loaded, val_shards, 1, torch.device("cpu"), "fp32", 4, settings)
+        exact_frames = val_shards.read_chunk(0, 0, 16, include_history=True)[0]
+    assert rows[-1]["validation"]["loss"] == pytest.approx(exact_report["loss"], rel=1e-6)
+    assert rows[-1]["validation"]["copy_last"] == pytest.approx(exact_report["copy_last"], rel=0, abs=0)
+    with latent_pack.PackedLatents(bf16_dir, manifest_path, manifest, dtype="bf16") as bf16_pack:
+        # 对照：如果错误使用 bf16 上转值，同一批数据的输入帧会明显偏离精确 FP32 分片。
+        bf16_only_frames = torch.from_numpy(bf16_pack.read_latents_numpy(slice(0, frames)))
+        assert not np.allclose(bf16_only_frames[:24].numpy(), exact_frames, rtol=1e-4, atol=1e-4)

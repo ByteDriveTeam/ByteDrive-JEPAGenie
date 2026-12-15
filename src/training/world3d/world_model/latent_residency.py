@@ -50,10 +50,10 @@ def _available_ram():
 
 
 def resolve_latent_cache_dtype(settings, device):
-    """解析派生缓存与显存/内存驻留精度；auto 在 CUDA BF16 训练时使用 bf16。"""
+    """解析派生缓存与显存/内存驻留精度；auto 在 CUDA BF16 训练时使用 fp16。"""
     configured = settings["latent_cache_dtype"]
     if configured == "auto":
-        return "bf16" if device.type == "cuda" and settings["precision"] == "bf16" else "fp32"
+        return "fp16" if device.type == "cuda" and settings["precision"] == "bf16" else "fp32"
     return configured
 
 
@@ -66,7 +66,9 @@ def place_latents(packed, model, optimizer, sample, settings, stage, device, pro
               "dtype": getattr(packed, "latent_dtype", "fp32"), "sharded": intervals is not None, "fallback": []}
     if policy == "auto" and device.type == "cuda":
         try:
-            if can_cache_cuda(model, optimizer, sample, settings, stage, device, progress, lanes, target_bytes, compiled):
+            probe_kwargs = {"cache_dtype": result["dtype"]} if result["dtype"] != "fp32" else {}
+            if can_cache_cuda(model, optimizer, sample, settings, stage, device, progress, lanes,
+                              target_bytes, compiled, **probe_kwargs):
                 if intervals is None:
                     packed.load_cuda(device)
                 else:

@@ -83,11 +83,10 @@ def stream_group(model, dataset, group, active, microbatch, device, precision, t
             warm = bool(chunks[0].age)
             read_history = teacher_forcing or not warm
             if getattr(dataset, "packed", None) is not None:
-                target_dtype = torch.float32 if precision == "fp32" else None
+                exact_fp32 = precision == "fp32"
+                target_dtype = torch.float32 if exact_fp32 else None
                 frames, actions = dataset.read_batch(chunks, device, include_history=read_history,
-                                                     latent_dtype=target_dtype)
-                if precision == "bf16" and frames.dtype == torch.float16:
-                    frames = frames.to(torch.bfloat16)
+                                                     latent_dtype=target_dtype, exact_fp32=exact_fp32)
             else:
                 loaded = [dataset.read_chunk(chunk.episode, chunk.start, chunk.steps, include_history=read_history)
                           for chunk in chunks]

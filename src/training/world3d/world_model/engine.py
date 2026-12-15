@@ -301,6 +301,11 @@ def _train_epoch(model, forward, ema, optimizer, scheduler, training, schedule, 
     effective = settings["batch_size"] * settings["accumulation_steps"]
     epoch = progress["epoch"]
     precision = epoch_precision(settings, stage, epoch, device)
+    if (precision == "fp32" and training.packed is not None and training.packed.latent_dtype != "fp32"
+            and training.packed.resident is not None):
+        training.packed.release_resident()
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
     ema_cap = settings["fp32_ema_decay"] if in_fp32_tail(settings, stage, epoch) else 1.0
     microbatch = stage_microbatch(settings, precision, device)
     teacher_forcing = stage <= TEACHER_FORCING_STAGES
@@ -411,20 +416,28 @@ def _train(settings, stage, resume, init_from, run):
         lanes = max(len(schedule.lanes[run.rank::run.size]), len(validation_schedule.lanes[run.rank::run.size]), 1)
         intervals = None
         if run.size > 1:
-            eval_schedule = StreamSchedule(validation.runs, horizon, settings["batch_size"] * run.size,
-                                           settings["stream_chunks"], non_overlapping=non_overlapping)
-            intervals = (training.rank_intervals(schedule, run.rank, run.size)
-                         + validation.rank_intervals(eval_schedule, run.rank, run.size))
-            if open_loop_schedule is not None:
-                intervals += validation.rank_intervals(open_loop_schedule, run.rank, run.size)
+            intervals = training.rank_intervals(schedule, run.rank, run.size)
+            if cache_dtype == "fp32":
+                eval_schedule = StreamSchedule(validation.runs, horizon, settings["batch_size"] * run.size,
+                                               settings["stream_chunks"], non_overlapping=non_overlapping)
+                intervals += validation.rank_intervals(eval_schedule, run.rank, run.size)
+                if open_loop_schedule is not None:
+                    intervals += validation.rank_intervals(open_loop_schedule, run.rank, run.size)
         with run.check_local():
             compile_enabled = resolve_compile(settings["compile"], device)
             flex_enabled = model.prepare_flex_attention(device) if compile_enabled else False
             if flex_enabled and ema.model is not model:
                 ema.model.prepare_flex_attention(device)
-            latent_io = place_latents(packed, model, optimizer, lambda: training[0], residency, stage, device,
-                                      progress, lanes, intervals=intervals, compiled=compile_enabled)
-        latent_io.update(path=str(cache_directory), reused=cache_reused)
+            needs_packed_train = (cache_dtype == "fp32"
+                                  or epoch_precision(settings, stage, progress["epoch"], device) != "fp32")
+            if needs_packed_train:
+                latent_io = place_latents(packed, model, optimizer, lambda: training[0], residency, stage, device,
+                                          progress, lanes, intervals=intervals, compiled=compile_enabled)
+            else:
+                latent_io = {"residency": "mmap", "bytes": 0, "total_bytes": packed.nbytes,
+                             "dtype": packed.latent_dtype, "sharded": intervals is not None, "fallback": []}
+        latent_io.update(path=str(cache_directory), reused=cache_reused,
+                         fp32_source="packed" if cache_dtype == "fp32" else "shards")
         eval_forward = None
         if compile_enabled:
             compiled_methods = {"forward_windows": compile_callable(model.forward_windows, dynamic=True),

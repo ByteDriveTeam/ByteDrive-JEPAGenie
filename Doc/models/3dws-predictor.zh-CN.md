@@ -18,7 +18,7 @@
 
 四个阶段都按相邻真实 latent 的逐体素通道 RMS 差值对半 MSE 加权，每帧除以体素权重之和。`dynamic_voxel_alpha` 默认为 `4.0`，设为 `0.0` 时体素等权。模型误差和复制末帧基线使用同一组权重。
 
-准备命令在 manifest 同级目录下构建连续缓存。已有 v4 manifest 在首次训练时自动打包。额外磁盘空间为未压缩的 FP32 数组和窗口索引大小。`world3d_world_model.latent_residency: auto` 先校验 CUDA 训练预算，再检查物理内存，最后使用只读映射。`host` 从 RAM 开始检查，`mmap` 直接使用映射。训练结果的 `latent_io` 记录实际驻留层级和数据大小。[缓存契约](../architecture/world3d-latents.md)
+准备命令在 manifest 同级目录下构建连续缓存。已有 v4 manifest 在首次训练时自动打包。`latent_cache_dtype: auto` 在 CUDA BF16 训练下以 FP16 存储和驻留（半字节占位），在 FP32 验证及阶段 4 `fp32_epochs` 退火期间自动回退读取 `v4/` 原始 FP32 分片。`world3d_world_model.latent_residency: auto` 先校验 CUDA 训练预算，再检查物理内存，最后使用只读映射。`host` 从 RAM 开始检查，`mmap` 直接使用映射。训练结果的 `latent_io` 记录实际驻留层级、数据大小与 `fp32_source`。[缓存契约](../architecture/world3d-latents.md)
 
 将缓存准备命令返回的 manifest 路径传给 `train-3dws-world-model --stage 1`。每次优化器更新为每条活跃流处理一个块，第 1–3 阶段每块 8 步，第 4 阶段默认每块 16 步。默认每条流连续四块，分别覆盖最多 32 或 64 个预测步。默认每 8 个预测步截断反传，并启用激活检查点。自回归阶段结束时报告留出数据第 100、200、300 步的误差和有效样本数。[`world3d_world_model`](../../config/default.yaml)
 

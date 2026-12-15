@@ -59,7 +59,11 @@ def _encode_latents(values, dtype):
     if dtype == "fp32":
         return np.asarray(values, dtype=np.float32)
     if dtype == "fp16":
-        return np.asarray(values, dtype=np.float16)
+        with np.errstate(over="ignore"):
+            encoded = np.asarray(values, dtype=np.float16)
+        if not np.isfinite(encoded).all():
+            raise ValueError("FP16 latent 缓存转换产生非有限值，请改用 latent_cache_dtype: fp32 或 bf16")
+        return encoded
     import torch
 
     tensor = torch.from_numpy(np.ascontiguousarray(values, dtype=np.float32)).to(torch.bfloat16)
@@ -228,8 +232,14 @@ class PackedLatents(AbstractContextManager):
         self.resident = None
         self._resident_map = None
 
+    def release_resident(self):
+        """释放已驻留的 CUDA 或 RAM 副本，保留只读 mmap 与元数据。"""
+        self.resident = None
+        self._resident_map = None
+
     def __exit__(self, *_exc):
-        self.resident = self.latents = self.conditions = self.windows = self._resident_map = None
+        self.release_resident()
+        self.latents = self.conditions = self.windows = None
 
     @property
     def nbytes(self):
