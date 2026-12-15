@@ -68,7 +68,7 @@ class StreamSchedule:
 
 def stream_group(model, dataset, group, active, microbatch, device, precision, tbptt_steps, *,
                  teacher_forcing, dynamic_voxel_alpha, training=False, augment=None, group_by_age=False,
-                 group_targets=None, forward=None):
+                 group_targets=None, forward=None, last_backward=None):
     """运行一轮流，按步长和状态是否就绪组合微批。"""
     buckets = defaultdict(list)
     for lane, chunk in group.items():
@@ -76,7 +76,7 @@ def stream_group(model, dataset, group, active, microbatch, device, precision, t
     if training and group_targets is None:
         group_targets = sum(chunk.steps for chunk in group.values())
     next_active, reports = {}, []
-    for lanes in buckets.values():
+    for bucket_index, lanes in enumerate(buckets.values()):
         for offset in range(0, len(lanes), microbatch):
             batch = lanes[offset:offset + microbatch]
             chunks = [group[lane] for lane in batch]
@@ -102,11 +102,12 @@ def stream_group(model, dataset, group, active, microbatch, device, precision, t
                 baseline = torch.stack([state[2] for state in states]) if warm else history[:, -1]
                 if warm:
                     previous_target = torch.stack([state[3] for state in states])
+            last_batch = bucket_index + 1 == len(buckets) and offset + microbatch >= len(lanes)
             totals, memory, history = rollout(model, history, targets, actions, precision, group_targets,
                                               teacher_forcing=teacher_forcing, augment=augment,
                                               tbptt_steps=tbptt_steps, dynamic_voxel_alpha=dynamic_voxel_alpha,
                                               memory=memory, baseline=baseline, previous_target=previous_target,
-                                              forward=forward)
+                                              forward=forward, last_backward=last_backward if last_batch else None)
             reports.append((chunks, totals))
             for index, (lane, chunk) in enumerate(zip(batch, chunks, strict=True)):
                 if chunk.continues:

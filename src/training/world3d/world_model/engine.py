@@ -25,7 +25,7 @@ from src.training.checkpoints import (EMA, output_lock as _lock_output, recover_
                                       save_best, save_training_checkpoint, seed_torch, update_best, write_metrics)
 from src.training.checks import require_cuda_bf16
 from src.training.compile import compile_callable, resolve_compile
-from src.training.distributed import DistributedRun, LocalBackward, distributed_run, synchronize_gradients
+from src.training.distributed import DistributedRun, LocalBackward, distributed_run
 from src.training.optimizer import adamw_param_groups
 from src.training.schedule import warmup_cosine
 from src.training.world3d.encoder_decoder import load_model as load_encoder, select_device
@@ -296,6 +296,14 @@ def _restore(checkpoint, resume, contract, model, optimizer, scheduler, run):
     return progress, {}, None
 
 
+def _gradient_groups(model):
+    # 输出头的梯度先就绪，单独归约可覆盖后续主干反传。
+    head = (*model.head.parameters(), *model.norm.parameters())
+    head_parameters = set(head)
+    backbone = tuple(p for p in reversed(tuple(model.parameters())) if p not in head_parameters)
+    return head, backbone
+
+
 def _train_epoch(model, forward, ema, optimizer, scheduler, training, schedule, settings, stage, progress, active, run):
     device = run.device
     effective = settings["batch_size"] * settings["accumulation_steps"]
@@ -320,19 +328,21 @@ def _train_epoch(model, forward, ema, optimizer, scheduler, training, schedule, 
         optimizer.zero_grad(set_to_none=True)
         augment = (partial(noisy_history, step=progress["step"], total=planned_steps, settings=settings)
                    if stage == 2 else None)
-        with run.check_local(), forward.no_sync():
+        full = (run.size > 1 and len(group) == effective * run.size
+                and all(chunk.steps == training.horizon for chunk in group.values()))
+        with forward.gradient_step():
             reports, active = stream_group(model, training, _local_group(group, run), active, microbatch,
                                            device, precision, settings["tbptt_steps"], teacher_forcing=teacher_forcing,
                                            dynamic_voxel_alpha=settings["dynamic_voxel_alpha"],
                                            training=True, augment=augment, forward=forward,
-                                           group_targets=sum(chunk.steps for chunk in group.values()))
+                                           group_targets=sum(chunk.steps for chunk in group.values()),
+                                           last_backward=forward.last_backward if full else None)
         totals = torch.zeros(2, training.horizon, device=device, dtype=torch.float64)
         counts = np.zeros(training.horizon, dtype=np.int64)
         _accumulate(reports, totals, counts)
         totals, counts = _global_totals(totals, counts, run)
         if not np.isfinite(totals).all():
             raise FloatingPointError("3DWS 训练损失出现非有限值")
-        synchronize_gradients(model, run)
         torch.nn.utils.clip_grad_norm_(model.parameters(), settings["clip_grad"], error_if_nonfinite=True)
         progress["run"]["learning_rate"] = optimizer.param_groups[0]["lr"]
         optimizer.step()
@@ -402,6 +412,8 @@ def _train(settings, stage, resume, init_from, run):
                                   min_lr_ratio=settings["min_lr_ratio"])
         with run.check_local():
             progress, active, saved = _restore(checkpoint, resume, contract, model, optimizer, scheduler, run)
+        forward = LocalBackward(model, run, parameter_groups=_gradient_groups(model))
+        lock.callback(forward.close)
         ema = EMA(model, settings["ema_decay"], saved["model"] if saved is not None else None,
                   step=progress["step"])
         if saved is not None:
@@ -440,16 +452,16 @@ def _train(settings, stage, resume, init_from, run):
                          fp32_source="packed" if cache_dtype == "fp32" else "shards")
         eval_forward = None
         if compile_enabled:
-            compiled_methods = {"forward_windows": compile_callable(model.forward_windows, dynamic=True),
-                                "forward_step": compile_callable(model.forward_step, dynamic=True)}
-            forward = LocalBackward(model, run, methods=compiled_methods)
+            if run.size > 1:
+                model.compile_training_blocks(compile_callable)
+            else:
+                forward.bind({"forward_windows": compile_callable(model.forward_windows, dynamic=True),
+                              "forward_step": compile_callable(model.forward_step, dynamic=True)})
             eval_methods = {"forward_windows": compile_callable(ema.model.forward_windows, dynamic=True),
                             "forward_step": compile_callable(ema.model.forward_step, dynamic=True)}
 
             def eval_forward(method, *args, **kwargs):
                 return eval_methods[method](*args, **kwargs)
-        else:
-            forward = LocalBackward(model, run)
         if not same_output:
             run.primary(output.mkdir, parents=True)
             run.primary(lock.enter_context, _lock_output(output))

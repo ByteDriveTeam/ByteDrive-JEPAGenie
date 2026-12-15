@@ -461,7 +461,7 @@ world3d_encoder_decoder:
   loss_curriculum:
     ramp_fraction: 0.2  # 前 20% 计划优化步由起始倍率余弦过渡至 1.0；0.0 关闭课程
     start_scales: {occupancy: 0.75, rgb: 0.5, depth: 0.125, seg: 0.5, opacity: 0.0}  # 降低初期深度权重，逐步引入稀疏正则
-  grad_norm_log_every: 50  # 0 关闭；按优化步周期（含第 1 步）记录加权梯度 L2 范数和不透明度诊断
+  grad_norm_log_every: 50  # 0 关闭；按优化步周期（含第 1 步）记录归约后裁剪前梯度 L2 范数和单帧不透明度
 
 # 3DWS 预测器。离线编码和训练分别指定 Encoder 权重与缓存 manifest。
 world3d_world_model:

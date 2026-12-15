@@ -240,6 +240,12 @@ class Block(nn.Module):
         return x + self.ffn(self.ffn_norm(x)), memory
 
 
+def _run_block(block, recompute, *args):
+    if recompute:
+        return checkpoint(block, *args, use_reentrant=False)
+    return block(*args)
+
+
 class WorldModel(nn.Module):
     """用八帧观测和当前双臂动作条件预测逐体素 RMS 归一化的下一帧 latent。"""
 
@@ -265,6 +271,7 @@ class WorldModel(nn.Module):
         self.sequence_length = len(coordinates)
         self._block_mask = None
         self._block_mask_device = None
+        self._compiled_training_block = None
         self.query = nn.Parameter(torch.empty(voxel_count, self.dim))
         nn.init.normal_(self.query, std=0.02)
         bands = torch.pi * torch.tensor(POSE_FOURIER_MULTIPLIERS, dtype=torch.float32)
@@ -297,6 +304,10 @@ class WorldModel(nn.Module):
         self._block_mask_device = device
         return True
 
+    def compile_training_blocks(self, compile_callable):
+        """按块编译多卡训练，使输出头及后部块的梯度能在其余块反传时归约。"""
+        self._compiled_training_block = compile_callable(_run_block, dynamic=True)
+
     def _features(self, history, actions, batch_steps, memory):
         historical = self.input(history.flatten(3).transpose(2, 3))
         query = self.query.to(historical.dtype).expand(historical.shape[0], 1, -1, -1)
@@ -310,13 +321,11 @@ class WorldModel(nn.Module):
         rotary = self.rotary_cos, self.rotary_sin
         mask = (self._block_mask if self._block_mask is not None and self._block_mask_device == x.device
                 else self.attention_mask)
+        run_block = (self._compiled_training_block if self.training and self._compiled_training_block is not None
+                     else _run_block)
         for block in self.blocks:
             state = next(states) if block.memory is not None else None
-            args = (x, condition, rotary, mask, batch_steps, state)
-            if recompute:
-                x, state = checkpoint(block, *args, use_reentrant=False)
-            else:
-                x, state = block(*args)
+            x, state = run_block(block, recompute, x, condition, rotary, mask, batch_steps, state)
             if block.memory is not None:
                 next_states.append(state)
         return x, tuple(next_states)

@@ -34,4 +34,6 @@ Validation uses FP32. During CUDA BF16 runs, FP32 operations in training and val
 
 On a CUDA/NCCL host, launch two ranks from the project environment with `python -m torch.distributed.run --standalone --nproc-per-node=2 -m src.cli train-3dws-encoder-decoder --device cuda`. Both ranks use the same dataset and output path.
 
+Full distributed batches can overlap decoder gradient reduction with encoder backpropagation. Partial batches use the actual global frame count. The periodic `grad_norms` log reports the reduced, pre-clip L2 norms of all gradients and of `decoder_input.weight` from the training backward pass. Opacity histograms sample the first frame of the first augmented view.
+
 [Architecture, losses, and resumption (Chinese)](3dws-autoencoder-reference.md) · [Collect point clouds](../data/world3d.md) · [Train the predictor](3dws-predictor.md)

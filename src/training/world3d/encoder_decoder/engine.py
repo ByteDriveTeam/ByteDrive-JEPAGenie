@@ -24,7 +24,7 @@ from src.training.checkpoints import (EMA, output_lock, recover_weights, restore
                                       save_training_checkpoint, seed_torch, update_best, write_metrics)
 from src.training.checks import require_cuda_bf16
 from src.training.compile import resolve_compile
-from src.training.distributed import LocalBackward, distributed_run, synchronize_gradients
+from src.training.distributed import LocalBackward, distributed_run
 from src.training.optimizer import adamw_param_groups
 from src.training.precision import fp32_math
 from src.training.schedule import warmup_cosine
@@ -95,24 +95,14 @@ def _batch(batch, device, sizes):
                 xyz.split(lengths), rgb.split(lengths), bounds, views_list, strict=True)]
 
 
-def _probe_grad_norms(terms, weights, decoder_param, base_latent, *, view_count):
-    """按训练的视图平均探测重建梯度 L2 范数，省略共享的微批样本权重。"""
-    dec_norms = {}
-    lat_norms = {}
-    for name, value in terms.items():
-        weighted = (weights[name] * value) / view_count
-        if weights[name] > 0 and weighted.requires_grad:
-            g_dec, g_lat = torch.autograd.grad(
-                weighted, (decoder_param, base_latent), retain_graph=True, allow_unused=True
-            )
-            dec_norms[name] = g_dec.float().norm().item() if g_dec is not None else 0.0
-            lat_norms[name] = g_lat.float().norm().item() if g_lat is not None else 0.0
-        else:
-            dec_norms[name] = 0.0
-            lat_norms[name] = 0.0
-    occ_norm = dec_norms.get("occupancy", 0.0)
-    ratios = {name: (norm / occ_norm if occ_norm > 0 else None) for name, norm in dec_norms.items()}
-    return {"decoder_input": dec_norms, "latent": lat_norms, "ratio_to_occupancy": ratios}
+def _gradient_groups(model):
+    # 第二视图结束后解码器梯度已定型，可在编码器反传前提交归约。
+    decoder = (model.decoder_input, model.up, model.refine, model.decoder_norm, model.occupancy,
+               model.splat_hidden, model.splat_head)
+    decoder_parameters = {p for module in decoder for p in module.parameters()}
+    parameters = tuple(reversed(tuple(model.parameters())))
+    return (tuple(p for p in parameters if p in decoder_parameters),
+            tuple(p for p in parameters if p not in decoder_parameters))
 
 
 def _elapsed(device, start, name, profile):
@@ -133,7 +123,7 @@ def _opacity_diagnostics(opacity, bias, gaussian_channels):
 
 
 def _step(model, targets, settings, profile=None, *, sample_weight=None, precision="fp32", forward=None,
-          loss_weights=None, probe_grad_norms=False, grad_norms_out=None, opacity_diagnostics_out=None):
+          loss_weights=None, overlap=False, opacity_diagnostics_out=None):
     training = sample_weight is not None
     device = targets[0].xyz.device
     if forward is None:
@@ -166,15 +156,12 @@ def _step(model, targets, settings, profile=None, *, sample_weight=None, precisi
         _elapsed(device, start, "supervision", profile)
         start = perf_counter()
         if training:
-            if probe_grad_norms and view_index == 0 and grad_norms_out is not None:
-                grad_norms_out.update(_probe_grad_norms(
-                    terms, weights, model.decoder_input.weight, base_latent, view_count=view_count
-                ))
             if view_index == 0 and opacity_diagnostics_out is not None:
                 opacity_diagnostics_out.update(_opacity_diagnostics(
-                    outputs.gaussians.opacity, model.splat_head.bias, model.gaussian_channels
+                    outputs.gaussians.opacity[0], model.splat_head.bias, model.gaussian_channels
                 ))
-            (loss * (sample_weight / view_count)).backward()
+            with forward.last_backward(0) if overlap and view_index == view_count - 1 else nullcontext():
+                (loss * (sample_weight / view_count)).backward()
             latent_grads.append(base_latent.grad)
         _elapsed(device, start, "backward", profile)
         summary = {**terms, **metrics, "total": loss}
@@ -185,18 +172,10 @@ def _step(model, targets, settings, profile=None, *, sample_weight=None, precisi
     if training:
         start = perf_counter()
         consistency = consistency_loss(*views, targets)
-        if probe_grad_norms and grad_norms_out is not None:
-            weighted_cons = weights["consistency"] * consistency
-            if weights["consistency"] > 0 and weighted_cons.requires_grad:
-                (g_cons,) = torch.autograd.grad(weighted_cons, (views[0],), retain_graph=True, allow_unused=True)
-                grad_norms_out.setdefault("latent", {})["consistency"] = (
-                    g_cons.float().norm().item() if g_cons is not None else 0.0
-                )
-            else:
-                grad_norms_out.setdefault("latent", {})["consistency"] = 0.0
         # 重建梯度与一致性梯度一起穿过两份 Encoder 图。
-        torch.autograd.backward((*views, (sample_weight * weights["consistency"]) * consistency),
-                                (*latent_grads, None))
+        with forward.last_backward(1) if overlap else nullcontext():
+            torch.autograd.backward((*views, (sample_weight * weights["consistency"]) * consistency),
+                                    (*latent_grads, None))
         _elapsed(device, start, "backward", profile)
         consistency_value = consistency.detach().double()
         reports["consistency"] = consistency_value
@@ -373,7 +352,8 @@ def _train(settings, resume, run, lock, *, precision):
             else:
                 progress.pop("best_step", None)
                 progress.pop("best_score", None)
-        forward = LocalBackward(model, run)
+        forward = LocalBackward(model, run, parameter_groups=_gradient_groups(model))
+        lock.callback(forward.close)
         ema = EMA(model, settings["ema_decay"], saved["model"] if saved is not None else None,
                   step=progress["step"])
         compile_enabled = resolve_compile(settings["compile"], device)
@@ -409,40 +389,46 @@ def _train(settings, resume, run, lock, *, precision):
                     local_count = len(range(run.rank, group_count, run.size))
                     step_weights = scheduled_loss_weights(settings, progress["step"], total_steps)
                     grad_log_every = settings["grad_norm_log_every"]
-                    should_probe = bool(
+                    log_diagnostics = bool(
                         run.rank == 0 and grad_log_every
                         and (progress["step"] == 0 or (progress["step"] + 1) % grad_log_every == 0)
                     )
-                    step_grad_norms = {} if should_probe else None
-                    step_opacity = {} if should_probe else None
+                    step_opacity = {} if log_diagnostics else None
                     step_totals = {}
+                    microbatches = ceil(local_count / batch_size)
                     optimizer.zero_grad(set_to_none=True)
-                    with run.check_local(), forward.no_sync(), skip_bounds_value_check():
-                        for micro_index, batch in enumerate(islice(stream, ceil(local_count / batch_size))):
+                    with forward.gradient_step(), skip_bounds_value_check():
+                        for micro_index, batch in enumerate(islice(stream, microbatches)):
                             profile["data_wait"] = profile.get("data_wait", 0.0) + perf_counter() - data_clock
                             targets = _batch(batch, device, model.sizes)
-                            probe_now = should_probe and micro_index == 0
                             report = _step(
                                 model, targets, settings, step_profile,
                                 sample_weight=len(targets) / group_count, precision=precision, forward=forward,
-                                loss_weights=step_weights, probe_grad_norms=probe_now,
-                                grad_norms_out=step_grad_norms if probe_now else None,
-                                opacity_diagnostics_out=step_opacity if probe_now else None,
+                                loss_weights=step_weights,
+                                overlap=run.size > 1 and group_count == effective and micro_index + 1 == microbatches,
+                                opacity_diagnostics_out=step_opacity if micro_index == 0 else None,
                             )
                             _accumulate(step_totals, report, len(targets))
                             data_clock = perf_counter()
                         step_totals = _materialize_metrics(step_totals)
                     _accumulate(progress["totals"], step_totals, 1)
-                    synchronize_gradients(model, run)
-                    torch.nn.utils.clip_grad_norm_(model.parameters(), settings["clip_grad"], error_if_nonfinite=True)
+                    decoder_grad = model.decoder_input.weight.grad
+                    decoder_norm = decoder_grad.norm() if log_diagnostics and decoder_grad is not None else None
+                    total_norm = torch.nn.utils.clip_grad_norm_(
+                        model.parameters(), settings["clip_grad"], error_if_nonfinite=True
+                    )
+                    if log_diagnostics:
+                        norms = (total_norm.tolist(), None) if decoder_norm is None else torch.stack(
+                            (total_norm, decoder_norm)
+                        ).tolist()
+                        progress["grad_norms"] = {"step": progress["step"] + 1,
+                                                  "total_pre_clip": norms[0], "decoder_input_pre_clip": norms[1]}
                     learning_rate = optimizer.param_groups[0]["lr"]
                     optimizer.step()
                     ema.update(model)
                     scheduler.step()
                     optimizer.zero_grad(set_to_none=True)
                     progress.update(learning_rate=learning_rate, precision=precision, loss_weights=step_weights)
-                    if step_grad_norms:
-                        progress["grad_norms"] = {"step": progress["step"] + 1, **step_grad_norms}
                     if step_opacity:
                         progress["opacity_diagnostics"] = {"step": progress["step"] + 1, **step_opacity}
                     progress["cursor"] += group_count

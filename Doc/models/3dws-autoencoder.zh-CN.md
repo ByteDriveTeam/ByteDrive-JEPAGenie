@@ -20,7 +20,7 @@ Encoder 将每个视图的点云打包，通过样本前缀偏移和带批索引
 
 ## 训练与检查点
 
-训练目标 v13 直接以多视角 3DGS 可微渲染监督几何、外观与语义：RGB 采用 `L1 + (1 - SSIM)` 并在训练期对背景区合成随机纯色抑制黑背景漂浮物；期望深度在有效前景像素掩码 `depth_mask` 内按可见前景四类等权、并乘以 `alpha.detach()` 调制后计算对数深度 Smooth L1，消除大面积桌面稀释小物体梯度及低 `alpha` 处的 $1/\alpha$ 梯度尖峰；语义使用包含 `1 - alpha` 背景概率（去掉下界截断）的 5 类交叉熵，并在概率 $\le 10^{-6}$ 处改用 $C^1$ 切线线性外推避免 $\alpha \to 1$ 梯度截断为零；四级占用保持为类别平衡 Focal + Soft Dice 辅助损失，并辅以全网格不透明度 L1 稀疏正则、双视图一致性、解码前潜空间去噪扰动（`latent_noise_max: 0.15`、`latent_noise_prob: 0.75`，按样本以 75% 概率注入体素 RMS 尺度高斯噪声并经 `normalize_latent` 重归一化，25% 保持严格干净，增强 Decoder 对下游预测器 rollout 漂移的鲁棒性）、余弦课程 `loss_curriculum` 与周期梯度范数探测 `grad_norm_log_every`。默认 `depth_smooth_l1_beta: 0.01`，约 1% 相对深度误差时进入线性区。RGB、深度、语义、占用和不透明度的权重在前 20% 计划优化步内逐步达到目标值 `1.0`、`0.10`、`0.05`、`0.15`、`0.01`。不透明度稀疏权重从零起步。训练期对不透明度截断使用 STE，渲染重建时将点云占用体素内的低不透明度提高至至少 `2.5 / 255`。验证和推理使用截断后的解码不透明度。RGB 和语义损失按每帧所选相机中的可见真值类别等权，深度损失按 `depth_mask` 内可见前景类等权。训练与验证报告物体和双臂的 `rgb_psnr_foreground`，以及背景、桌面、左右臂和物体的逐类 IoU。训练日志还记录每体素活跃 Gaussian 数分布与不透明度偏置分位数。
+训练目标 v13 直接以多视角 3DGS 可微渲染监督几何、外观与语义：RGB 采用 `L1 + (1 - SSIM)` 并在训练期对背景区合成随机纯色抑制黑背景漂浮物；期望深度在有效前景像素掩码 `depth_mask` 内按可见前景四类等权、并乘以 `alpha.detach()` 调制后计算对数深度 Smooth L1，消除大面积桌面稀释小物体梯度及低 `alpha` 处的 $1/\alpha$ 梯度尖峰；语义使用包含 `1 - alpha` 背景概率（去掉下界截断）的 5 类交叉熵，并在概率 $\le 10^{-6}$ 处改用 $C^1$ 切线线性外推避免 $\alpha \to 1$ 梯度截断为零；四级占用保持为类别平衡 Focal + Soft Dice 辅助损失，并辅以全网格不透明度 L1 稀疏正则、双视图一致性、解码前潜空间去噪扰动（`latent_noise_max: 0.15`、`latent_noise_prob: 0.75`，按样本以 75% 概率注入体素 RMS 尺度高斯噪声并经 `normalize_latent` 重归一化，25% 保持严格干净，增强 Decoder 对下游预测器 rollout 漂移的鲁棒性）、余弦课程 `loss_curriculum` 与周期梯度范数记录 `grad_norm_log_every`。默认 `depth_smooth_l1_beta: 0.01`，约 1% 相对深度误差时进入线性区。RGB、深度、语义、占用和不透明度的权重在前 20% 计划优化步内逐步达到目标值 `1.0`、`0.10`、`0.05`、`0.15`、`0.01`。不透明度稀疏权重从零起步。训练期对不透明度截断使用 STE，渲染重建时将点云占用体素内的低不透明度提高至至少 `2.5 / 255`。验证和推理使用截断后的解码不透明度。RGB 和语义损失按每帧所选相机中的可见真值类别等权，深度损失按 `depth_mask` 内可见前景类等权。训练与验证报告物体和双臂的 `rgb_psnr_foreground`，以及背景、桌面、左右臂和物体的逐类 IoU。训练日志还记录每体素活跃 Gaussian 数分布与不透明度偏置分位数。
 
 使用 `train-3dws-encoder-decoder` 从兼具点云与多视角图像的原始归档训练（默认 `render_size: [424, 240]`）。`last.pt` 保存完整训练状态，用 `--resume latest` 精确续训。最近十份 `epoch_XXXXXX.pt` 和 `best.pt` 保存用于验证的 EMA 权重及元数据。默认每轮保存一次（`checkpoint_every_epochs: 1`），常规权重独立于验证成绩保存。`best.pt` 依据以最终目标权重计量的最低验证损失更新，选优包含启用的周期验证和 `--max-steps` 停止时的验证。推理和 v4 latent 缓存生成（`encoding_revision: 5`）使用 v16 检查点。更早的检查点使用对应版本代码加载。使用原始点云归档训练 v16 自编码器后，可重新生成匹配的 latent 缓存。训练目标 v13 从原始归档启动新训练。精确续训要求 v13 训练检查点及匹配的训练配置。`cameras_per_step > 0` 时，每帧在读盘前确定性抽取相机，两份增强视图共用该子集。验证及 `cameras_per_step: 0` 使用全部可用相机。
 
@@ -33,5 +33,7 @@ CUDA 默认使用 BF16 autocast，几何、6D 旋转正交化与损失使用 FP3
 ```
 
 在支持 CUDA/NCCL 的机器上，运行 `python -m torch.distributed.run --standalone --nproc-per-node=2 -m src.cli train-3dws-encoder-decoder --device cuda` 可启动两个 rank。两个 rank 使用相同的数据和输出路径。
+
+多卡满批可让解码器梯度归约与编码器反传重叠，尾组按全局实有帧数加权。周期性 `grad_norms` 从训练反传中读取归约后、裁剪前的全模型和 `decoder_input.weight` 梯度 L2 范数。不透明度直方图采样首个增强视图的第一帧。
 
 [结构、损失与续训](3dws-autoencoder-reference.md) · [采集点云](../data/world3d.zh-CN.md) · [训练预测器](3dws-predictor.zh-CN.md)

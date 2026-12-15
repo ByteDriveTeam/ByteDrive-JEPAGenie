@@ -1,4 +1,4 @@
-"""真实双进程 CPU 验证 3DWS 分片、主 rank 梯度诊断、EMA 验证和精确续训。
+"""真实双进程 CPU 验证 3DWS 异步梯度归约、分片训练和 EMA 精确续训。
 
 模块: tests/world3d/test_training_ddp.py
 依赖: pytest, numpy, torch.distributed, config, data, src.training
@@ -22,7 +22,7 @@ from data.world3d.latent_windows import LatentWindows, load_manifest
 from data.world3d.point_clouds import split_episode_groups
 from src.model.world3d.encoder_decoder import PointCloudAutoencoder
 from src.training import checkpoints
-from src.training.distributed import DistributedRun
+from src.training.distributed import DistributedRun, LocalBackward
 from src.training.schedule import warmup_cosine
 from src.training.world3d.encoder_decoder import engine as encoder_engine
 from src.training.world3d.encoder_decoder import train as train_encoder
@@ -36,23 +36,102 @@ def _checkpoint(path):
     return torch.load(path, map_location="cpu", weights_only=True)
 
 
+def _gradient_worker(rank, store):
+    torch.set_num_threads(1)
+    dist.init_process_group("gloo", init_method=store, rank=rank, world_size=2,
+                            timeout=timedelta(seconds=30))
+    try:
+        params = torch.nn.ParameterList(torch.nn.Parameter(torch.tensor(rank + 1.0)) for _ in range(3))
+        early, late, unused = params
+        run = DistributedRun(torch.device("cpu"), rank, 2, 2)
+        with pytest.raises(ValueError, match="梯度桶布局必须一致"):
+            LocalBackward(torch.nn.Linear(rank + 1, 1), run)
+        forward = LocalBackward(params, run, parameter_groups=((early,), (late, unused)))
+        assert all(p.item() == 1.0 for p in params)
+        all_reduce = dist.all_reduce
+        submitted = []
+        blocking = []
+
+        def observe(tensor, *args, **kwargs):
+            if kwargs.get("async_op"):
+                submitted.append((tensor.data_ptr(), late.grad is None))
+            else:
+                blocking.append(tensor.shape)
+            return all_reduce(tensor, *args, **kwargs)
+
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(dist, "all_reduce", observe)
+            weight = (rank + 1) / 3
+            with forward.gradient_step():
+                (early * weight).backward()
+                assert not submitted
+                # 同一次反传中，第一个桶应在晚到梯度产生前提交。
+                with forward.last_backward():
+                    (early * (late.square() * weight)).backward()
+            assert len(submitted) == 2 and submitted[0][1]
+            assert blocking == [torch.Size()]
+            buffers = [ptr for ptr, _ in submitted]
+            assert early.grad.item() == late.grad.item() == 2.0
+            assert unused.grad is None
+
+            def tail():
+                params.zero_grad(set_to_none=True)
+                submitted.clear()
+                blocking.clear()
+                with forward.gradient_step():
+                    if rank == 0:
+                        (3 * late).backward()
+                    assert not submitted
+                assert [ptr for ptr, _ in submitted] == buffers
+                assert blocking == [torch.Size()]
+                assert early.grad is None and unused.grad is None and late.grad.item() == 3.0
+
+            tail()
+            params.zero_grad(set_to_none=True)
+            with pytest.raises(ValueError if rank == 0 else RuntimeError, match="injected backward failure"):
+                with forward.gradient_step():
+                    with forward.last_backward(0):
+                        early.backward()
+                    if rank == 0:
+                        raise ValueError("injected backward failure")
+                    with forward.last_backward(1):
+                        late.backward()
+            tail()
+        forward.close()
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.skipif(not dist.is_available() or not dist.is_gloo_available(), reason="需要 Gloo")
+def test_async_gradient_buckets_overlap_and_drain(tmp_path):
+    mp.spawn(_gradient_worker, args=((tmp_path / "gradient-rendezvous").as_uri(),), nprocs=2, join=True)
+
+
 def _worker(rank, encoder, predictor, store):
     torch.set_num_threads(1)
     dist.init_process_group("gloo", init_method=store, rank=rank, world_size=2,
                             timeout=timedelta(seconds=60))
     try:
-        probe = encoder_engine._probe_grad_norms
-        probe_count = 0
+        diagnostics = encoder_engine._opacity_diagnostics
+        diagnostics_count = 0
+        phases = []
+        last_backward = LocalBackward.last_backward
 
-        def count_probe(*args, **kwargs):
-            nonlocal probe_count
-            probe_count += 1
-            return probe(*args, **kwargs)
+        def count_diagnostics(*args, **kwargs):
+            nonlocal diagnostics_count
+            diagnostics_count += 1
+            return diagnostics(*args, **kwargs)
+
+        def capture_phase(forward, group=None):
+            phases.append(group)
+            return last_backward(forward, group)
 
         with pytest.MonkeyPatch.context() as patch:
-            patch.setattr(encoder_engine, "_probe_grad_norms", count_probe)
+            patch.setattr(encoder_engine, "_opacity_diagnostics", count_diagnostics)
+            patch.setattr(LocalBackward, "last_backward", capture_phase)
             first = train_encoder({**encoder, "max_steps": 1})
-        assert probe_count == int(rank == 0)
+        assert phases == [0, 1]
+        assert diagnostics_count == int(rank == 0)
         assert (first["grad_norms"] is not None) == (rank == 0)
         train_encoder(encoder, resume="latest")
         train_encoder({**encoder, "output": encoder["output"] + "-baseline", "grad_norm_log_every": 0})
@@ -61,7 +140,11 @@ def _worker(rank, encoder, predictor, store):
             output = f"{predictor['output']}-{stage}"
             settings = {**predictor, "output": output}
             train_predictor({**settings, "max_steps": 1}, stage, init_from=previous)
-            completed = train_predictor(settings, stage, resume="latest")
+            with pytest.MonkeyPatch.context() as patch:
+                phases.clear()
+                patch.setattr(LocalBackward, "last_backward", capture_phase)
+                completed = train_predictor(settings, stage, resume="latest")
+            assert phases and all(phase is None for phase in phases)
             train_predictor({**settings, "output": output + "-baseline"}, stage, init_from=previous)
             previous = completed["best_checkpoint"]
     finally:

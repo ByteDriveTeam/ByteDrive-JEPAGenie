@@ -62,7 +62,8 @@ def _distance(prediction, target, weights):
 
 
 def rollout(model, history, targets, actions, precision, group_targets=None, *, tbptt_steps, dynamic_voxel_alpha,
-            teacher_forcing=False, augment=None, memory=None, baseline=None, previous_target=None, forward=None):
+            teacher_forcing=False, augment=None, memory=None, baseline=None, previous_target=None, forward=None,
+            last_backward=None):
     """按块预测并返回逐步加权损失和、末步高级状态及历史。"""
     if actions.shape[:2] != targets.shape[:2] or not targets.shape[1]:
         raise ValueError("动作序列的批大小和步数须与预测目标一致")
@@ -112,7 +113,8 @@ def rollout(model, history, targets, actions, precision, group_targets=None, *, 
                 baseline_totals.append(_distance(observed, target, weights).sum())
                 previous_target = target
             if group_targets is not None:
-                (sum(losses) / group_targets).backward()
+                with last_backward() if last_backward is not None and stop == horizon else nullcontext():
+                    (sum(losses) / group_targets).backward()
                 memory = tuple(state.detach() for state in memory)
                 if not teacher_forcing:
                     history = history.detach()

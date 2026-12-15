@@ -42,4 +42,6 @@ $manifest = (.\.venv\Scripts\python.exe -B -m src.cli prepare-3dws-world-model -
 
 On a CUDA/NCCL host, run stage 1 with two ranks using `python -m torch.distributed.run --standalone --nproc-per-node=2 -m src.cli train-3dws-world-model --stage 1 --manifest $manifest --device cuda`. Batch size and accumulation are per rank.
 
+Full distributed groups can start reducing ready gradients during the last TBPTT backward pass. Incomplete groups reduce after local backpropagation. Both paths weight gradients by the actual global prediction-target count. When compilation is enabled, distributed training compiles the Transformer one block at a time so earlier-ready gradients can reach the reducer during backpropagation.
+
 [Training details and memory interface (Chinese)](3dws-predictor-reference.md) · [Train the autoencoder](3dws-autoencoder.md) · [CPU validation record (Chinese)](../validation/3dws-predictor.md#阶段-2-开环选优)

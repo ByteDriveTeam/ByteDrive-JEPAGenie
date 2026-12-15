@@ -42,4 +42,6 @@ $manifest = (.\.venv\Scripts\python.exe -B -m src.cli prepare-3dws-world-model -
 
 在支持 CUDA/NCCL 的机器上，运行 `python -m torch.distributed.run --standalone --nproc-per-node=2 -m src.cli train-3dws-world-model --stage 1 --manifest $manifest --device cuda` 可用两个 rank 训练 Stage 1。批量和累积步数按 rank 配置。
 
+多卡满组在最后一个 TBPTT 段反传期间即可提交已就绪的梯度。尾组在本地反传结束后归约。两条路径均按全局实有预测目标数加权。启用编译时，多卡训练按 Transformer 块编译，让梯度可以在其余块反传时进入归约。
+
 [训练细节与记忆接口](3dws-predictor-reference.md) · [训练自编码器](3dws-autoencoder.zh-CN.md) · [CPU 验收记录](../validation/3dws-predictor.md#阶段-2-开环选优)

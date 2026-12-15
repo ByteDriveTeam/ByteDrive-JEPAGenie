@@ -40,9 +40,9 @@ Decoder 的各级块在该级上采样之后、逐体素 `LayerNorm` 与占用�
 
 目标损失权重 `loss_weights` 默认为 `{rgb: 1.0, depth: 0.10, seg: 0.05, occupancy: 0.15, opacity: 0.01, consistency: 0.1}`。训练期通过 `loss_curriculum` 在前 `ramp_fraction`（默认 `0.2`）计划优化步内从起始倍率（默认 `{occupancy: 0.75, rgb: 0.5, depth: 0.125, seg: 0.5, opacity: 0.0}`）余弦平滑过渡到 `1.0`。深度首步权重为 `0.0125`，用于降低初期大残差在共享梯度中的占比。不透明度首步权重为 `0.0`，逐步提高至 `0.01`。验证始终使用最终目标 `loss_weights`，保证跨步可比与 `best.pt` 选优一致性。
 
-配置 `grad_norm_log_every > 0` 时，rank 0 在第 1 步及该周期的整数倍步上，于首个微批的首个增强视图探测加权梯度 L2 范数，写入 `metrics.jsonl` 与训练返回值。重建项使用当步损失权重除以增强视图数，记录 `decoder_input.weight` 和 latent 上的范数。一致性项使用当步损失权重，记录首个 latent 上的范数。两类探测均省略共享的微批样本权重。`grad_norms.latent` 可用于比较重建和一致性对首个 latent 的影响，`ratio_to_occupancy` 基于 `decoder_input.weight`。修正前的双视图记录可将重建范数除以 2 后与新口径比较，续训后的新尺度从下一次探测开始生效。
+配置 `grad_norm_log_every > 0` 时，rank 0 在第 1 步及该周期的整数倍步上，从实际训练梯度读取归约后、裁剪前的 L2 范数。`grad_norms` 在 `metrics.jsonl` 与训练返回值中记录 `step`、全模型的 `total_pre_clip` 以及 `decoder_input.weight` 的 `decoder_input_pre_clip`。该权重梯度全局缺失时记录 `null`。历史逐损失项范数使用各自当时的口径，续训从下一次采样起写入新字段。
 
-同周期在 rank 0 的首个微批首视图采集更新前的 `opacity_diagnostics`，并在日志和训练返回值中保存最近一次采样。其 `step` 为 1 起算的优化步，`active_gaussians_per_voxel` 的第 `i` 项为恰有 `i` 个解码 opacity 大于零的体素数，覆盖 `0..K`。`opacity_bias_quantiles` 记录 `splat_head.bias.reshape(K, -1)[:, 12]` 的 `p0/p10/p50/p90/p100`。
+同周期在 rank 0 的首个微批、首个增强视图采集更新前的 `opacity_diagnostics`，直方图只统计第一个样本。日志和训练返回值保存最近一次采样。其 `step` 为 1 起算的优化步，`active_gaussians_per_voxel` 的第 `i` 项为恰有 `i` 个解码 opacity 大于零的体素数，覆盖 `0..K`。`opacity_bias_quantiles` 记录 `splat_head.bias.reshape(K, -1)[:, 12]` 的 `p0/p10/p50/p90/p100`。
 
 ## 训练与检查点
 
@@ -57,6 +57,8 @@ Decoder 的各级块在该级上采样之后、逐体素 `LayerNorm` 与占用�
 完整 epoch 及 `--max-steps` 提前停止时运行 FP32 验证。`validate_every > 0` 额外按优化器步执行轮内验证。验证使用 EMA，`ema_decay: 0` 时使用在线权重。`best.pt` 只在有效 `validation.total` 严格降低时更新。普通轮内验证触发的权重保存仅限更新 `best.pt`。`metrics.jsonl` 中带 `partial: true` 的记录汇总当前优化器步的 loss 和分量，完整 epoch 记录汇总这一轮的所有有效样本。`compile: auto` 在具备 Triton 的 CUDA 设备上对在线模型与 EMA 模型的 `decode` 同步启用动态批量 `torch.compile(..., dynamic=True)`，同时保持模型权重键名不变；深度监督与深度误差统计全程使用无同步稠密张量掩码算子，仅在优化器步边界与评估末尾一次性执行有限性检查和指标汇总回传（CUDA 训练同步关闭每微批同步分段计时，并在已于 CPU 端校验的训练/验证作用域内跳过重复 GPU 边界值同步）。日志记录学习率、精度、有效 `loss_weights`、周期性 `grad_norms`、各损失、四级占用指标及渲染指标（`rgb_psnr`、`depth_mae_mm`、`seg_acc`、`active_gaussian_fraction`）。
 
 CUDA 的 BF16 autocast 覆盖编码器与解码器主干。归一化坐标、体素索引、Gaussian 解码/SH 求值、6D 旋转 Gram-Schmidt 正交化、3DGS 光栅化与损失保持 FP32。训练在每个 rank 上累计实际微批，DDP 按全局实有样本数缩放梯度，尾组和验证均使用真实帧计数。
+
+多卡训练在优化器步之间复用通信桶。满批的最后一个微批在第二视图反传时提交就绪的解码器梯度桶，并在编码器反传前补交其余解码器桶。通信可继续与编码器反传重叠。尾组在各 rank 完成本地反传后归约，桶内的梯度存在标记用于空 rank 参与更新并保留全局缺失梯度的 `None` 状态。
 
 CUDA 配置为 `precision: bf16` 时，splat head、SSIM 等 FP32 算子及 FP32 验证沿用进程的矩阵乘法和 cuDNN 卷积 TF32 设置。配置为 `precision: fp32` 时，两项 TF32 开关在训练和验证期间均关闭，退出时恢复原值。
 

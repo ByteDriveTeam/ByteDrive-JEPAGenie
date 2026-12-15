@@ -1508,32 +1508,19 @@ def test_viewwise_backward_matches_joint_gradients_and_releases_decoder(monkeypa
     first_terms, second_terms = map(reconstruction, latents)
     consistency = consistency_loss(*latents, targets)
     weighted_consistency = cfg["loss_weights"]["consistency"] * consistency
-    expected_decoder = {}
-    expected_latent = {}
-    for name, term in first_terms.items():
-        decoder_grad, latent_grad = torch.autograd.grad(
-            term / 2, (reference.decoder_input.weight, latents[0]), retain_graph=True, allow_unused=True
-        )
-        expected_decoder[name] = decoder_grad.norm().item() if decoder_grad is not None else 0.0
-        expected_latent[name] = latent_grad.norm().item() if latent_grad is not None else 0.0
-    (consistency_grad,) = torch.autograd.grad(weighted_consistency, latents[0], retain_graph=True)
-    expected_latent["consistency"] = consistency_grad.norm().item()
     combined = (sum(first_terms.values()) + sum(second_terms.values())) / 2 + weighted_consistency
     combined.backward()
     torch.nn.utils.clip_grad_norm_(reference.parameters(), cfg["clip_grad"])
     reference_optimizer.step()
 
     torch.manual_seed(23)
-    norms = {}
-    report = _step(model, targets, cfg, sample_weight=1.0, probe_grad_norms=True, grad_norms_out=norms)
+    report = _step(model, targets, cfg, sample_weight=1.0)
     torch.nn.utils.clip_grad_norm_(model.parameters(), cfg["clip_grad"])
     optimizer.step()
     assert len(decoded) == 2 and len(encoder_backward) == 1
     assert saved and all(item() is None for item in saved)
     assert float(report["total"]) == pytest.approx(combined.item())
     assert float(report["consistency"]) == pytest.approx(consistency.item())
-    assert norms["decoder_input"] == pytest.approx(expected_decoder)
-    assert norms["latent"] == pytest.approx(expected_latent)
     for observed, expected in zip(model.parameters(), reference.parameters(), strict=True):
         torch.testing.assert_close(observed.grad, expected.grad, atol=1e-7, rtol=1e-4)
         torch.testing.assert_close(observed, expected, atol=3e-6, rtol=1e-4)
@@ -2125,12 +2112,12 @@ def test_loss_curriculum_and_stationary_validation(tmp_path, monkeypatch):
     orig_step = engine._step
 
     def spy_step(model, targets, s, profile=None, *, sample_weight=None, precision="fp32", forward=None,
-                 loss_weights=None, probe_grad_norms=False, grad_norms_out=None, opacity_diagnostics_out=None):
+                 loss_weights=None, overlap=False, opacity_diagnostics_out=None):
         if sample_weight is None:
             seen_eval_weights.append(s["loss_weights"] if loss_weights is None else loss_weights)
         return orig_step(model, targets, s, profile, sample_weight=sample_weight, precision=precision,
-                         forward=forward, loss_weights=loss_weights, probe_grad_norms=probe_grad_norms,
-                         grad_norms_out=grad_norms_out, opacity_diagnostics_out=opacity_diagnostics_out)
+                         forward=forward, loss_weights=loss_weights, overlap=overlap,
+                         opacity_diagnostics_out=opacity_diagnostics_out)
 
     monkeypatch.setattr(engine, "_step", spy_step)
     train({**cfg, "data": str(data), "device": "cpu", "epochs": 2, "max_steps": 1,
@@ -2138,7 +2125,7 @@ def test_loss_curriculum_and_stationary_validation(tmp_path, monkeypatch):
     assert seen_eval_weights and all(w == cfg["loss_weights"] for w in seen_eval_weights)
 
 
-def test_grad_norm_probing_is_side_effect_free_and_logged(tmp_path):
+def test_grad_norm_logging_reuses_pre_clip_gradients(tmp_path, monkeypatch):
     data = tmp_path / "episodes"
     data.mkdir()
     archive = load_config()["storage"]["numeric_export"]
@@ -2146,8 +2133,27 @@ def test_grad_norm_probing_is_side_effect_free_and_logged(tmp_path):
     for episode in range(2):
         _write_multiview_archive(data / f"{episode}.h5", archive, bounds, frames=3, size=(16, 16))
 
-    base_cfg = {**settings(), "data": str(data), "device": "cpu", "epochs": 2, "max_steps": 2, "ema_decay": 0.9}
-    probed = train({**base_cfg, "grad_norm_log_every": 1, "output": str(tmp_path / "probed")})
+    base_cfg = {**settings(), "data": str(data), "device": "cpu", "epochs": 2, "max_steps": 2,
+                "ema_decay": 0.9, "batch_size": 2, "clip_grad": 1e-5, "validate_every": 1}
+    clip = torch.nn.utils.clip_grad_norm_
+    expected = []
+    decoder_index = list(dict(PointCloudAutoencoder(base_cfg).named_parameters())).index("decoder_input.weight")
+
+    def observe_clip(parameters, *args, **kwargs):
+        params = tuple(parameters)
+        decoder_norm = params[decoder_index].grad.norm().item()
+        total = clip(params, *args, **kwargs)
+        assert params[decoder_index].grad.norm().item() < decoder_norm
+        expected.append((total.item(), decoder_norm))
+        return total
+
+    def unexpected_grad(*args, **kwargs):
+        pytest.fail("采样步使用了额外的 autograd.grad")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(torch.nn.utils, "clip_grad_norm_", observe_clip)
+        patch.setattr(torch.autograd, "grad", unexpected_grad)
+        probed = train({**base_cfg, "grad_norm_log_every": 1, "output": str(tmp_path / "probed")})
     silent = train({**base_cfg, "grad_norm_log_every": 0, "output": str(tmp_path / "silent")})
 
     left = torch.load(probed["checkpoint"], weights_only=True)
@@ -2157,13 +2163,8 @@ def test_grad_norm_probing_is_side_effect_free_and_logged(tmp_path):
     assert torch.equal(left["ranks"][0]["cpu_rng"], right["ranks"][0]["cpu_rng"])
 
     assert silent["grad_norms"] is None
-    assert probed["grad_norms"] is not None and probed["grad_norms"]["step"] == 2
-    dec_norms = probed["grad_norms"]["decoder_input"]
-    lat_norms = probed["grad_norms"]["latent"]
-    ratios = probed["grad_norms"]["ratio_to_occupancy"]
-    assert all(math.isfinite(dec_norms[k]) and dec_norms[k] >= 0 for k in ("occupancy", "rgb", "depth", "seg"))
-    assert math.isfinite(lat_norms["consistency"]) and lat_norms["consistency"] >= 0
-    assert ratios["occupancy"] == pytest.approx(1.0)
+    assert probed["grad_norms"] == {"step": 2, "total_pre_clip": expected[-1][0],
+                                    "decoder_input_pre_clip": expected[-1][1]}
     rows = [json.loads(line) for line in (Path(base_cfg["data"]).parent / "probed" / "metrics.jsonl").read_text().splitlines()]
     assert rows[-1]["grad_norms"] == probed["grad_norms"]
     assert rows[-1]["loss_weights"] == probed["loss_weights"]
@@ -2172,7 +2173,8 @@ def test_grad_norm_probing_is_side_effect_free_and_logged(tmp_path):
     assert opacity == rows[-1]["opacity_diagnostics"] and opacity["step"] == 2
     hist = opacity["active_gaussians_per_voxel"]
     assert len(hist) == base_cfg["gaussians_per_voxel"] + 1
-    assert sum(hist) == base_cfg["batch_size"] * math.prod(base_cfg["grid_size"])
+    assert sum(hist) == math.prod(base_cfg["grid_size"])
+    assert sum(rows[0]["opacity_diagnostics"]["active_gaussians_per_voxel"]) == sum(hist)
     quantiles = list(opacity["opacity_bias_quantiles"].values())
     assert len(quantiles) == 5 and all(map(math.isfinite, quantiles)) and quantiles == sorted(quantiles)
 

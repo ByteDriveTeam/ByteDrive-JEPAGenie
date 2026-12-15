@@ -1466,6 +1466,27 @@ def test_memory_scan_dynamic_compile_avoids_step_recompiles_and_falls_back():
     assert counters["frames"]["total"] <= baseline_frames + 1
 
 
+def test_compiled_training_blocks_preserve_tbptt_gradients():
+    settings = {**load_config()["world3d_world_model"], "layers": 2, "dim": 16, "heads": 2,
+                "film_hidden": 8, "no_rope_heads": 1}
+    eager = WorldModel(settings, 8, (1, 1, 1), activation_checkpointing=True)
+    compiled = WorldModel(settings, 8, (1, 1, 1), activation_checkpointing=True)
+    compiled.load_state_dict(eager.state_dict())
+    compiled.compile_training_blocks(lambda fn, **kwargs: torch.compile(fn, backend="aot_eager", **kwargs))
+    history = torch.randn(1, 8, 8, 1, 1, 1)
+    targets = torch.randn(1, 4, 8, 1, 1, 1)
+    actions = torch.zeros(1, 4, 2, 7)
+    for teacher_forcing in (True, False):
+        results = []
+        for model in (compiled, eager):
+            model.zero_grad(set_to_none=True)
+            results.append(rollout(model, history, targets, actions, "fp32", 4, tbptt_steps=2,
+                                   dynamic_voxel_alpha=0.0, teacher_forcing=teacher_forcing))
+        torch.testing.assert_close(*results, atol=1e-6, rtol=1e-5)
+        for observed, reference in zip(compiled.parameters(), eager.parameters(), strict=True):
+            torch.testing.assert_close(observed.grad, reference.grad, atol=1e-6, rtol=1e-5)
+
+
 def test_world_model_ema_enables_flex_attention_and_compiled_eval(tmp_path, monkeypatch):
     from src.training.world3d.world_model import latent_residency
 
