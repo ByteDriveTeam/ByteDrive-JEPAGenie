@@ -449,7 +449,7 @@ world3d_encoder_decoder:
   latent_noise_prob: 0.75  # 训练期对单个样本注入解码前潜空间噪声的概率（其余样本保持严格干净）；0 关闭
   render_size: [424, 240]  # [宽, 高]；null 表示保持归档原分辨率
   render_cameras: []  # 空列表使用帧内全部具 RGB+Depth+Seg 的相机，也可指定子集
-  cameras_per_step: 0  # 0 渲染全部可用相机；正整数按步确定性抽样相机数
+  cameras_per_step: 0  # 0 读取全部可用相机，正整数为每训练帧读盘前确定性抽样的相机数
   ssim_weight: 0.2  # RGB 损失中 1-SSIM 占比
   random_background: true  # 训练期在背景区合成随机纯色，抑制黑背景漂浮物
   depth_near_m: 0.01  # 光栅化与对数深度下界（米）

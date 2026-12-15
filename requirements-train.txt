@@ -1,4 +1,4 @@
 torch>=2.8,<3
 scipy>=1.15,<2
-# 可选 CUDA 3DGS 可微光栅化（3DWS v14 GPU 渲染监督需安装 gsplat；CPU 参考路径自动回退至 PyTorch 实现）
+# 可选 CUDA 3DGS 可微光栅化。3DWS 在 CUDA 上使用 gsplat 的 packed 投影和光栅化。
 # gsplat>=1.4,<2

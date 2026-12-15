@@ -1,4 +1,4 @@
-"""为变长点云及对齐的多视角相机帧生成可续训批次并并行预取。
+"""按可续训顺序预取变长点云，并按分辨率打包所选相机帧。
 
 模块: src/training/world3d/encoder_decoder/cloud_batches.py
 依赖: numpy, torch, src.model.world3d.encoder_decoder.checks
@@ -16,19 +16,23 @@ from src.model.world3d.encoder_decoder.checks import validate_cloud
 
 
 SAMPLING_KEYS = ("shuffle_mode", "shuffle_block_frames", "shuffle_buffer_blocks")
+_VIEW_FIELDS = ("rgb", "depth", "depth_valid", "seg", "viewmat", "K")
 
 
 class CloudOrder(Sampler):
     """在主进程冻结当轮顺序，按已完成的样本游标迭代。"""
 
-    def __init__(self, ends, strategy, rank=0, world_size=1):
+    def __init__(self, ends, strategy, rank=0, world_size=1, *, cameras_per_step=0):
         self.ends = ends
         self.strategy = strategy
         self.rank = rank
         self.world_size = world_size
+        self.cameras_per_step = cameras_per_step
+        self.epoch_seed = 0
         self.indices = np.empty(0, dtype=np.int64)
 
     def reset(self, seed, cursor):
+        self.epoch_seed = seed
         rng = np.random.default_rng(seed)
         if self.strategy["shuffle_mode"] == "global":
             order = rng.permutation(self.ends[-1])
@@ -50,6 +54,9 @@ class CloudOrder(Sampler):
         return len(self.indices)
 
     def __iter__(self):
+        if self.cameras_per_step:
+            seed, limit = self.epoch_seed, self.cameras_per_step
+            return ((int(index), seed, limit) for index in self.indices)
         return (int(index) for index in self.indices)
 
 
@@ -58,12 +65,12 @@ def _collate(clouds):
     has_previous = bool(clouds) and len(clouds[0]) == 4 and not has_views
     xyz, rgb, bounds, lengths = [], [], [], []
     prev_xyz, prev_lengths = [], []
-    views_list = []
-    for cloud in clouds:
+    view_groups = {}
+    for item, cloud in enumerate(clouds):
         if has_views:
             points, colors, workspace = (torch.from_numpy(values) for values in cloud[:3])
-            views = {key: torch.from_numpy(val) for key, val in cloud[3].items()}
-            views_list.append(views)
+            views = cloud[3]
+            view_groups.setdefault(views["rgb"].shape[1:3], []).append((item, views))
         elif has_previous:
             points, colors, workspace, prev_points = (torch.from_numpy(values) for values in cloud)
         else:
@@ -81,7 +88,13 @@ def _collate(clouds):
             prev_xyz.append(prev)
             prev_lengths.append(len(prev))
     if has_views:
-        return torch.cat(xyz), torch.cat(rgb), torch.stack(bounds), lengths, views_list
+        packed_views = []
+        for group in view_groups.values():
+            items, views = zip(*group)
+            counts = [len(view["rgb"]) for view in views]
+            fields = {key: torch.cat([torch.from_numpy(view[key]) for view in views]) for key in _VIEW_FIELDS}
+            packed_views.append((items, counts, fields))
+        return torch.cat(xyz), torch.cat(rgb), torch.stack(bounds), lengths, packed_views
     if has_previous:
         return torch.cat(xyz), torch.cat(rgb), torch.stack(bounds), lengths, torch.cat(prev_xyz), prev_lengths
     return torch.cat(xyz), torch.cat(rgb), torch.stack(bounds), lengths

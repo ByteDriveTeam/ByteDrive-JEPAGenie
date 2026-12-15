@@ -82,6 +82,7 @@ def _encoder_archive(root, archive):
             "far": 5.0,
         }
     }
+    cal["front"] = {**cal["overhead"], "camera_to_world_t": [0.6, 0.5, 1.5]}
     entities = {
         "task_table": {"id": 1, "class_id": 1, "class_name": "table", "role": "table"},
         "cloth_0": {"id": 2, "class_id": 2, "class_name": "cloth_0", "role": "object"},
@@ -97,14 +98,14 @@ def _encoder_archive(root, archive):
                 depth = np.full((16, 16), 1.4, dtype=np.float32)
                 valid = np.ones((16, 16), dtype=bool)
                 seg = np.full((16, 16), 2, dtype=np.int32)
-                writer.write(frame, {
+                arrays = {
                     "point_cloud/xyz": points + frame / 100,
                     "point_cloud/color": colors,
-                    "overhead/rgb": rgb,
-                    "overhead/depth": depth,
-                    "overhead/depth_valid": valid,
-                    "overhead/seg_class": seg,
-                }, {}, {"calibration": cal})
+                }
+                for camera in cal:
+                    arrays.update({f"{camera}/rgb": rgb, f"{camera}/depth": depth,
+                                   f"{camera}/depth_valid": valid, f"{camera}/seg_class": seg})
+                writer.write(frame, arrays, {}, {"calibration": cal})
 
 
 def _assert_resumed(state, baseline):
@@ -123,7 +124,7 @@ def test_distributed_ema_and_exact_resume(tmp_path):
     encoder = {**config["world3d_encoder_decoder"], "grid_size": [8, 8, 8], "latent_channels": 8,
                "gaussians_per_voxel": 2, "render_size": [16, 16], "output": str(tmp_path / "encoder"),
                "num_workers": 0, "batch_size": 1, "accumulation_steps": 2, "epochs": 2, "device": "cpu",
-               "data": str(source), "ema_decay": .9, "grad_norm_log_every": 2}
+               "data": str(source), "ema_decay": .9, "grad_norm_log_every": 2, "cameras_per_step": 1}
     model_checkpoint = tmp_path / "encoder.pt"
     torch.save({"kind": "world3d_encoder_decoder", "version": encoder_engine.VERSION, "settings": encoder,
                 "model": PointCloudAutoencoder(encoder).state_dict()}, model_checkpoint)

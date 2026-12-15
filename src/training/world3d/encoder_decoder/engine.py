@@ -34,7 +34,7 @@ from .cloud_batches import SAMPLING_KEYS, CloudOrder, cloud_loader
 
 VERSION = 16
 INFERENCE_VERSIONS = (VERSION,)
-TRAINING_OBJECTIVE_VERSION = 11
+TRAINING_OBJECTIVE_VERSION = 12
 
 
 def select_device(name):
@@ -72,30 +72,27 @@ def load_model(path, device="auto"):
     return model.to(select_device(device)).eval()
 
 
-def _batch(batch, device, sizes, settings=None):
-    del settings
+def _batch(batch, device, sizes):
+    """按分辨率传输拼接后的相机张量，再按帧拆分监督视图。"""
     if len(batch) == 5:
-        xyz, rgb, bounds, lengths, views_list = batch
+        xyz, rgb, bounds, lengths, packed_views = batch
     else:
         xyz, rgb, bounds, lengths = batch
-        views_list = [None] * len(lengths)
+        packed_views = ()
     xyz, rgb, bounds = (
         value.to(device=device, non_blocking=value.is_pinned())
         for value in (xyz, rgb, bounds)
     )
-    targets = []
-    for points, colors, workspace, views in zip(
-        xyz.split(lengths), rgb.split(lengths), bounds, views_list, strict=True
-    ):
-        gpu_views = None
-        if views is not None:
-            gpu_views = {
-                key: value.to(device=device, non_blocking=value.is_pinned())
-                for key, value in views.items()
-            }
-            gpu_views["rgb"] = gpu_views["rgb"].float() / 255.0
-        targets.append(RenderTargets(points, colors, sizes, workspace, views=gpu_views))
-    return targets
+    views_list = [None] * len(lengths)
+    for items, counts, fields in packed_views:
+        views = {key: value.to(device=device, non_blocking=value.is_pinned()) for key, value in fields.items()}
+        views["rgb"] = views["rgb"].float().div_(255.0)
+        split_fields = [value.split(counts) for value in views.values()]
+        for item, values in zip(items, zip(*split_fields, strict=True), strict=True):
+            views_list[item] = dict(zip(views, values, strict=True))
+    return [RenderTargets(points, colors, sizes, workspace, views=views)
+            for points, colors, workspace, views in zip(
+                xyz.split(lengths), rgb.split(lengths), bounds, views_list, strict=True)]
 
 
 def _probe_grad_norms(terms, weights, decoder_param, base_latent, *, view_count):
@@ -153,16 +150,6 @@ def _step(model, targets, settings, profile=None, *, sample_weight=None, precisi
             views.append(forward("encode_normalized", *zip(*clouds), bounds, profile=profile))
     _elapsed(device, start, "encode", profile)
     weights = settings["loss_weights"] if loss_weights is None else loss_weights
-    cameras_per_step = settings["cameras_per_step"]
-    camera_indices = None
-    if training and cameras_per_step > 0:
-        camera_indices = []
-        for target in targets:
-            num_cams = len(target.views["viewmat"])
-            if cameras_per_step < num_cams:
-                camera_indices.append(torch.randperm(num_cams, device=device)[:cameras_per_step])
-            else:
-                camera_indices.append(torch.arange(num_cams, device=device))
     reports = {}
     latent_grads = []
     view_count = len(views)
@@ -174,9 +161,7 @@ def _step(model, targets, settings, profile=None, *, sample_weight=None, precisi
             outputs = forward("decode", decoder_latent, bounds)
         _elapsed(device, start, "decode", profile)
         start = perf_counter()
-        terms, metrics = reconstruction_terms(
-            outputs, targets, settings, profile=profile, training=training, camera_indices=camera_indices
-        )
+        terms, metrics = reconstruction_terms(outputs, targets, settings, profile=profile, training=training)
         loss = sum(weights[name] * value for name, value in terms.items())
         _elapsed(device, start, "supervision", profile)
         if not torch.isfinite(loss):
@@ -235,7 +220,7 @@ def _evaluate(model, loader, settings, run):
     totals = {}
     with run.check_local():
         for batch in loader:
-            targets = _batch(batch, run.device, model.sizes, settings)
+            targets = _batch(batch, run.device, model.sizes)
             _accumulate(totals, _step(model, targets, settings), len(targets))
     return _global_metrics(totals, len(loader.dataset), run)
 
@@ -397,7 +382,8 @@ def _train(settings, resume, run, lock, *, precision):
             run.primary(lock.enter_context, output_lock(output))
         if device.type == "cuda":
             torch.cuda.reset_peak_memory_stats(device)
-        order = CloudOrder(training.ends, sampling, run.rank, run.size)
+        order = CloudOrder(training.ends, sampling, run.rank, run.size,
+                           cameras_per_step=settings["cameras_per_step"])
         train_batches = cloud_loader(training, settings, device, order)
         val_batches = cloud_loader(validation, settings, device, range(run.rank, len(validation), run.size),
                                    training=False)
@@ -424,7 +410,7 @@ def _train(settings, resume, run, lock, *, precision):
                     with run.check_local(), forward.no_sync():
                         for micro_index, batch in enumerate(islice(stream, ceil(local_count / batch_size))):
                             profile["data_wait"] = profile.get("data_wait", 0.0) + perf_counter() - data_clock
-                            targets = _batch(batch, device, model.sizes, settings)
+                            targets = _batch(batch, device, model.sizes)
                             probe_now = should_probe and micro_index == 0
                             report = _step(
                                 model, targets, settings, profile,

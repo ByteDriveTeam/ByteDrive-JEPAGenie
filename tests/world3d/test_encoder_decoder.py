@@ -12,6 +12,8 @@ from dataclasses import replace
 import json
 import math
 from pathlib import Path
+import sys
+from types import SimpleNamespace
 import weakref
 
 import numpy as np
@@ -21,13 +23,14 @@ torch = pytest.importorskip("torch")
 from torch.nn import functional as F
 
 from config import load_config
-from data import ArrayArchiveWriter
+from data import ArrayArchiveReader, ArrayArchiveWriter
 from data.world3d import (FOREGROUND_SEMANTIC_NAMES, ViewCloudFrames, semantic_class_lookup, split_view_episodes,
                           view_episodes)
 from src.model.world3d.encoder_decoder import (PointCloudAutoencoder, RenderedViews, camera_matrices, eval_sh_colors,
                                                gaussian_channels, matrix_to_quaternion, normalize_latent,
                                                orthonormalize_6d, render_gaussians, rotation_matrix)
-from src.model.world3d.encoder_decoder import losses, sparse
+from src.model.world3d.encoder_decoder import losses, renderer, sparse
+from src.model.world3d.encoder_decoder import model as encoder_model
 from src.model.world3d.encoder_decoder.losses import (RenderTargets, augmented_view, consistency_loss,
                                                       perturb_latent, reconstruction_terms, scheduled_loss_weights)
 from src.model.world3d.encoder_decoder.model import (FuseBlock, icnr_init_3d, normalize_xyz, pixel_shuffle_3d,
@@ -38,8 +41,8 @@ from src.model.world3d.encoder_decoder.sparse import (LOCAL_GEOM_DIM, POINT_PATC
                                                      voxel_coordinates)
 from src.training.world3d.encoder_decoder import load_model, train
 from src.training.distributed import DistributedRun
-from src.training.world3d.encoder_decoder.cloud_batches import cloud_loader
-from src.training.world3d.encoder_decoder.engine import _accumulate, _evaluate, _step, _summarize_metrics, _write_metrics
+from src.training.world3d.encoder_decoder.cloud_batches import CloudOrder, cloud_loader
+from src.training.world3d.encoder_decoder.engine import _accumulate, _batch, _evaluate, _step, _summarize_metrics, _write_metrics
 from src.world3d.points import DepthCloud
 
 
@@ -107,9 +110,13 @@ def _synthetic_views(bounds=UNIT_BOUNDS, size=(16, 16), num_cams=2, *, fill_rgb=
     }
 
 
-def _write_multiview_archive(path, archive, bounds, frames=3, size=(16, 16), seed=None):
+def _write_multiview_archive(path, archive, bounds, frames=3, size=(16, 16), seed=None, *, extra_cameras=0):
     w, h = size
     cals = _synthetic_calibration(torch.tensor(bounds, dtype=torch.float32), size)
+    for index in range(extra_cameras):
+        camera = deepcopy(cals["overhead"])
+        camera["camera_to_world_t"][0] += (index + 1) * 0.1
+        cals[f"extra_{index}"] = camera
     entities = {
         "task_table": {"id": 1, "class_id": 1, "class_name": "table", "role": "table"},
         "left/base_link": {"id": 2, "class_id": 2, "class_name": "left/base_link", "role": "robot"},
@@ -903,11 +910,53 @@ def test_torch_3dgs_renderer_rgb_depth_semantic_and_zero_culling():
     assert (zero_out.alpha == 0).all() and (zero_out.depth == 0).all()
 
 
+@pytest.mark.parametrize("degree", range(4))
+def test_packed_sh_matches_dense_values_and_gradients(monkeypatch, degree):
+    generator = torch.Generator().manual_seed(29)
+    centers = torch.tensor([[0., 0., 1.], [0., 0., 1.], [5., 0., 1.], [0.53, 0., 1.], [0., 0., -1.]])
+    fields = tuple(value.requires_grad_() for value in (
+        centers, torch.tensor([.04, .06, .08]).repeat(5, 1), torch.randn(5, 6, generator=generator),
+        torch.tensor([.7, 0., .8, .6, .7]), torch.randn(5, (degree + 1) ** 2, 3, generator=generator),
+        torch.rand(5, 4, generator=generator),
+    ))
+    viewmats = torch.eye(4).repeat(2, 1, 1)
+    viewmats[1, 0, 3] = -5.0
+    ks = torch.tensor([[16., 0., 8.], [0., 16., 8.], [0., 0., 1.]]).repeat(2, 1, 1)
+    visible_colors = renderer._visible_colors
+    seen = []
+
+    def record(sh, means, views, cameras, gaussians, sh_degree, sources):
+        seen.extend(zip(cameras.tolist(), sources.tolist(), strict=True))
+        return visible_colors(sh, means, views, cameras, gaussians, sh_degree, sources)
+
+    def render_and_grad(views):
+        out = render_gaussians(*fields, views, ks, 16, 16, sh_degree=degree, backend="torch")
+        values = (out.rgb, out.depth, out.semantic, out.alpha)
+        return values, torch.autograd.grad(sum(value.sum() for value in values), fields)
+
+    monkeypatch.setattr(renderer, "_visible_colors", record)
+    packed, packed_grads = render_and_grad(viewmats)
+    assert sorted(seen) == [(0, 0), (0, 3), (1, 2)]
+    assert packed[3][0, :, -1].max() > 0.0
+
+    def dense(sh, means, views, cameras, gaussians, sh_degree, sources):
+        positions = -(views[:, :3, :3].mT @ views[:, :3, 3:4]).squeeze(-1)
+        return eval_sh_colors(sh[fields[3] > 0], means, positions, sh_degree)[cameras, gaussians]
+
+    monkeypatch.setattr(renderer, "_visible_colors", dense)
+    expected, expected_grads = render_and_grad(viewmats)
+    torch.testing.assert_close(packed, expected)
+    torch.testing.assert_close(packed_grads, expected_grads, atol=1e-5, rtol=1e-5)
+    viewmats[:, 2, 3] = -100.0
+    empty, empty_grads = render_and_grad(viewmats)
+    assert all(torch.count_nonzero(value).item() == 0 for value in (*empty, *empty_grads))
+
+
 def test_gsplat_matches_torch_reference():
     if not torch.cuda.is_available():
         pytest.skip("无 CUDA 设备，跳过 gsplat 对齐测试")
     try:
-        import gsplat  # noqa: F401
+        from gsplat import rasterization
     except ImportError:
         pytest.skip("未安装 gsplat，跳过 gsplat 对齐测试")
 
@@ -932,6 +981,69 @@ def test_gsplat_matches_torch_reference():
     torch.testing.assert_close(out_gs.semantic, out_ref.semantic, atol=2e-3, rtol=2e-3)
     fg = out_ref.alpha > 0.05
     torch.testing.assert_close(out_gs.depth[fg], out_ref.depth[fg], atol=5e-3, rtol=5e-3)
+
+    fields = (center, scale, rotation, opacity, sh, sem)
+    positions = -(viewmats[:, :3, :3].mT @ viewmats[:, :3, 3:4]).squeeze(-1)
+    features = torch.cat((eval_sh_colors(sh, center, positions, 1), sem[None].expand(len(viewmats), -1, -1)), -1)
+    pixels, alphas, _ = rasterization(center, matrix_to_quaternion(rotation_matrix(rotation)), scale, opacity,
+                                      features, viewmats, ks, 32, 32, near_plane=.01, far_plane=3.0,
+                                      eps2d=.3, packed=True, sh_degree=None, render_mode="RGB+ED")
+    expected = (pixels[..., :3], pixels[..., -1], pixels[..., 3:-1], alphas[..., 0])
+    actual = (out_gs.rgb, out_gs.depth, out_gs.semantic, out_gs.alpha)
+    torch.testing.assert_close(actual, expected, atol=1e-5, rtol=1e-5)
+    actual_grads = torch.autograd.grad(sum(x.mean() for x in actual), fields)
+    expected_grads = torch.autograd.grad(sum(x.mean() for x in expected), fields)
+    torch.testing.assert_close(actual_grads, expected_grads, atol=1e-5, rtol=1e-4)
+
+
+@pytest.mark.parametrize("modern_api", [False, True])
+def test_gsplat_uses_packed_projection_once(monkeypatch, modern_api):
+    means = torch.tensor([[0., 0., 1.], [1., 0., 2.]], requires_grad=True)
+    opacity = torch.tensor([0., .5], requires_grad=True)
+    sh = torch.tensor([[[1., 2., 3.]], [[4., 5., 6.]]], requires_grad=True)
+    semantic = torch.tensor([[.4, .3, .2, .1], [.1, .2, .3, .4]], requires_grad=True)
+    views = torch.eye(4)[None]
+    calls = []
+
+    def project(*args, **kwargs):
+        calls.append("projection")
+        centers = args[0]
+        torch.testing.assert_close(centers, means[1:])
+        return (torch.tensor([0], dtype=torch.int32), torch.tensor([0], dtype=torch.int32),
+                torch.ones((1, 2) if modern_api else (1,), dtype=torch.int32), centers[:, :2],
+                centers[:, 2], torch.ones(1, 3), None)
+
+    def project_modern(*args, opacities, **kwargs):
+        torch.testing.assert_close(opacities, opacity[1:])
+        return (torch.tensor([0], dtype=torch.int32), *project(*args, **kwargs))
+
+    def intersect(*args, n_cameras, camera_ids, **kwargs):
+        assert n_cameras == len(camera_ids) == 1
+        calls.append("intersections")
+        return None, torch.tensor([0]), torch.tensor([0])
+
+    def intersect_modern(*args, n_images, image_ids, **kwargs):
+        return intersect(*args, n_cameras=n_images, camera_ids=image_ids, **kwargs)
+
+    def rasterize(means2d, conics, features, opacities, *args, packed):
+        assert packed and features.shape == (1, 8)
+        calls.append("rasterize")
+        return (features * opacities[:, None]).reshape(1, 1, 1, 8), opacities.reshape(1, 1, 1, 1)
+
+    monkeypatch.setitem(sys.modules, "gsplat", SimpleNamespace(
+        fully_fused_projection=project_modern if modern_api else project,
+        isect_tiles=intersect_modern if modern_api else intersect,
+        isect_offset_encode=lambda *args: torch.zeros(1, 1, 1, dtype=torch.int32),
+        rasterize_to_pixels=rasterize,
+    ))
+    outputs = render_gaussians(means, torch.full((2, 3), .1), torch.zeros(2, 6), opacity, sh, semantic,
+                               views, torch.eye(3)[None], 1, 1, sh_degree=0, backend="gsplat")
+    assert calls == ["projection", "intersections", "rasterize"]
+    rgb = eval_sh_colors(sh[1:], means[1:], views[:, :3, 3], 0).reshape(1, 1, 1, 3)
+    torch.testing.assert_close(outputs.rgb, rgb * .5)
+    torch.testing.assert_close(outputs.semantic, semantic[1:].reshape(1, 1, 1, 4) * .5)
+    torch.testing.assert_close(outputs.depth, means[1:, 2].reshape(1, 1, 1))
+    torch.testing.assert_close(outputs.alpha, opacity[1:].reshape(1, 1, 1))
 
 
 def test_multiview_3dgs_synthetic_convergence():
@@ -1034,6 +1146,72 @@ def test_view_archive_loading_semantic_remapping_and_resizing(tmp_path):
         assert views["depth_valid"].shape == (2, 8, 16) and views["depth_valid"].dtype == bool
         assert views["seg"].shape == (2, 8, 16) and (views["seg"] == 4).all()
         assert views["viewmat"].shape == (2, 4, 4) and views["K"].shape == (2, 3, 3)
+
+
+def test_camera_subset_is_read_before_decode_and_packed_for_transfer(tmp_path, monkeypatch):
+    cfg = {**settings(), "batch_size": 3, "num_workers": 0, "render_size": None}
+    archive = load_config()["storage"]["numeric_export"]
+    _write_multiview_archive(tmp_path / "a.h5", archive, UNIT_BOUNDS.tolist(), frames=2, extra_cameras=3)
+    _write_multiview_archive(tmp_path / "b.h5", archive, UNIT_BOUNDS.tolist(), frames=1, size=(32, 16))
+    episodes = view_episodes(tmp_path)
+    episodes[0]["frame_cameras"][1] = ["front_left"]
+    reads = []
+    read_array = ArrayArchiveReader.array
+
+    def read(reader, frame, name, **kwargs):
+        reads.append(name)
+        return read_array(reader, frame, name, **kwargs)
+
+    seed = 13
+    with ViewCloudFrames(episodes, render_size=(16, 8)) as resized:
+        _, _, _, full = resized[0]
+        monkeypatch.setattr(ArrayArchiveReader, "array", read)
+        xyz, rgb, _, views = resized[0, seed, 2]
+        selection = np.random.default_rng([seed, 0]).choice(5, size=2, replace=False)
+        names = [episodes[0]["frame_cameras"][0][i] for i in selection]
+        assert reads == ["point_cloud/xyz", "point_cloud/color"] + [
+            f"{name}/{field}" for name in names for field in ("rgb", "depth", "depth_valid", "seg_class")
+        ]
+        for field, values in full.items():
+            np.testing.assert_array_equal(views[field], values[selection])
+        assert len(xyz) == len(rgb) == 3
+        capped = resized[0, seed, 5][3]
+        np.testing.assert_array_equal(capped["viewmat"], full["viewmat"])
+
+    device = torch.device("cpu")
+    with ViewCloudFrames(episodes, render_size=cfg["render_size"]) as ds:
+        indexed = [(0, seed, 2), (2, seed, 2), (1, seed, 2)]
+        batch = next(iter(cloud_loader(ds, cfg, device, indexed)))
+        assert [(items, sizes) for items, sizes, _ in batch[4]] == [((0, 2), [2, 1]), ((1,), [2])]
+        transferred = []
+        to = torch.Tensor.to
+
+        def track_move(tensor, *args, **kwargs):
+            if "non_blocking" in kwargs:
+                transferred.append(tensor)
+            return to(tensor, *args, **kwargs)
+
+        monkeypatch.setattr(torch.Tensor, "to", track_move)
+        sizes = PointCloudAutoencoder(cfg).sizes
+        targets = _batch(batch, device, sizes)
+        assert len(transferred) == 3 + 2 * 6
+        for target, index in zip(targets, indexed, strict=True):
+            for field, values in target.views.items():
+                expected = torch.from_numpy(ds[index][3][field])
+                torch.testing.assert_close(values, expected.float() / 255 if field == "rgb" else expected)
+
+        order = CloudOrder(ds.ends, cfg, cameras_per_step=2)
+        order.reset(seed, 0)
+        ordered = list(order)
+        order.reset(seed, 1)
+        assert list(order) == ordered[1:]
+        order.reset(seed + 1, 0)
+        assert all(epoch_seed == seed + 1 for _, epoch_seed, _ in order)
+        expected = [torch.from_numpy(ds[index][3]["viewmat"]) for index in order]
+        loader = cloud_loader(ds, {**cfg, "num_workers": 2}, device, order)
+        spawned = _batch(next(iter(loader)), device, sizes)
+        del loader
+        torch.testing.assert_close([target.views["viewmat"] for target in spawned], expected)
 
 
 @pytest.mark.parametrize("error_m", [0.01, -0.05])
@@ -1296,8 +1474,10 @@ def test_viewwise_backward_matches_joint_gradients_and_releases_decoder(monkeypa
     views0 = _synthetic_views(UNIT_BOUNDS, size=(16, 16), num_cams=2)
     views1 = _synthetic_views(UNIT_BOUNDS, size=(16, 16), num_cams=2, fill_rgb=0.0, fill_depth=0.0, fill_seg=0)
     views1["depth_valid"].zero_()
-    targets = [RenderTargets(xyz, rgb, model.sizes, UNIT_BOUNDS, views=views0),
-               RenderTargets(xyz[:0], rgb[:0], model.sizes, UNIT_BOUNDS, views=views1)]
+    sampled = [{key: value[selection] for key, value in views.items()}
+               for views, selection in ((views0, [1]), (views1, [0]))]
+    targets = [RenderTargets(xyz, rgb, model.sizes, UNIT_BOUNDS, views=sampled[0]),
+               RenderTargets(xyz[:0], rgb[:0], model.sizes, UNIT_BOUNDS, views=sampled[1])]
     bounds = torch.stack([target.bounds for target in targets])
     saved = []
     encoder_backward = []
@@ -1326,11 +1506,9 @@ def test_viewwise_backward_matches_joint_gradients_and_releases_decoder(monkeypa
     torch.manual_seed(23)
     latents = tuple(reference.encode_normalized(*zip(*(augmented_view(t.normalized_xyz, t.input_rgb, cfg)
                                                        for t in targets)), bounds) for _ in range(2))
-    cam_sel = [torch.randperm(len(t.views["viewmat"]))[:1] for t in targets]
-
     def reconstruction(latent):
         terms, _ = reconstruction_terms(reference.decode(perturb_latent(latent, cfg), bounds), targets, cfg,
-                                        training=True, camera_indices=cam_sel)
+                                        training=True)
         return {name: cfg["loss_weights"][name] * term for name, term in terms.items()}
 
     first_terms, second_terms = map(reconstruction, latents)
@@ -1488,7 +1666,8 @@ def test_epoch_rotation_mid_epoch_resume_and_reload(tmp_path):
     assert len({tuple(entry["identity"]) for batch in distinct.values() if len(batch) == 2 for entry in batch}) == 1
     duplicate.unlink()
     cfg = {**settings(), "data": str(data), "device": "cpu", "epochs": 6, "max_steps": 1,
-           "output": str(tmp_path / "resumed"), "latent_channels": 16, "warmup_fraction": .25}
+           "output": str(tmp_path / "resumed"), "latent_channels": 16, "warmup_fraction": .25,
+           "cameras_per_step": 1}
     first = train(cfg)
     assert first["step"] == 1 and first["epoch"] == 0
     assert Path(first["checkpoint"]).name == "last.pt"
@@ -1519,7 +1698,7 @@ def test_epoch_rotation_mid_epoch_resume_and_reload(tmp_path):
     left = torch.load(continued["checkpoint"], weights_only=True)
     right = torch.load(uninterrupted["checkpoint"], weights_only=True)
     assert left["version"] == right["version"] == 16
-    assert left["training_objective_version"] == right["training_objective_version"] == 11
+    assert left["training_objective_version"] == right["training_objective_version"] == 12
     assert left["settings"]["latent_channels"] == 16
     assert continued["step"] == uninterrupted["step"] == 12
     assert all(torch.equal(tensor, right["model"][name]) for name, tensor in left["model"].items())
@@ -1545,7 +1724,7 @@ def test_epoch_rotation_mid_epoch_resume_and_reload(tmp_path):
     assert (model.decode(torch.zeros(1, 16, 1, 1, 1), torch.tensor([bounds])).gaussians.opacity.shape
             == (1, 8, 8, 8, 2))
     previous_objective = tmp_path / "previous_objective.pt"
-    left["training_objective_version"] = 10
+    left["training_objective_version"] = 11
     torch.save(left, previous_objective)
     assert load_model(previous_objective, "cpu").decoder_input.in_channels == 16
     with pytest.raises(ValueError, match="训练目标与当前版本不兼容"):
@@ -1599,7 +1778,10 @@ def test_rotation_6d_orthonormal_so3_and_degenerate_gradients():
     )).requires_grad_()
     ortho = orthonormalize_6d(raw)
     matrices = rotation_matrix(raw)
-    torch.testing.assert_close(rotation_matrix(ortho), matrices, atol=1e-6, rtol=1e-5)
+    direct = rotation_matrix(ortho, orthonormal=True)
+    legacy = rotation_matrix(ortho)
+    torch.testing.assert_close(legacy, matrices, atol=1e-6, rtol=1e-5)
+    torch.testing.assert_close(direct, legacy, atol=1e-6, rtol=1e-5)
     torch.testing.assert_close(matrices.mT @ matrices, torch.eye(3).expand_as(matrices), atol=1e-6, rtol=1e-5)
     torch.testing.assert_close(torch.linalg.det(matrices), torch.ones(len(raw)), atol=1e-6, rtol=1e-5)
     torch.testing.assert_close(matrices[8], torch.eye(3))
@@ -1608,8 +1790,11 @@ def test_rotation_6d_orthonormal_so3_and_degenerate_gradients():
     action_6d = sample[:, :2].T.ravel()
     reconstructed = Rotation.from_matrix(np.column_stack((action_6d[:3], action_6d[3:], np.cross(action_6d[:3], action_6d[3:])))).as_matrix()
     np.testing.assert_allclose(reconstructed, sample, atol=1e-6)
-    (matrices * torch.arange(1., 10.).view(3, 3)).sum().backward()
-    assert raw.grad.isfinite().all()
+    weights = torch.arange(1., 10.).view(3, 3)
+    direct_grad, = torch.autograd.grad((direct * weights).sum(), raw, retain_graph=True)
+    legacy_grad, = torch.autograd.grad((legacy * weights).sum(), raw)
+    assert direct_grad.isfinite().all()
+    torch.testing.assert_close(direct_grad, legacy_grad, atol=1e-5, rtol=1e-5)
 
 
 def test_pool_mean_and_max_use_independent_rms_norms():
@@ -2089,6 +2274,31 @@ def test_encoder_decoder_adamw_param_groups_exempt_norms_and_biases():
     optimizer.step()
     torch.testing.assert_close(model.splat_head.bias, initial_opacity_bias, rtol=0, atol=0)
     assert model.point_input.weight.abs().sum() < initial_point_input_weight.abs().sum()
+
+
+def test_voxel_center_buffers_keep_precision_and_avoid_forward_grid_build(monkeypatch):
+    cfg = {**settings(), "grid_size": [24, 16, 8]}
+    model = PointCloudAutoencoder(cfg).eval().bfloat16().float()
+    for name, size in (("encoder", model.sizes[-1]), ("decoder", model.sizes[0])):
+        for suffix, dtype in (("fp32", torch.float32), ("fp64", torch.float64)):
+            buffer_name = f"{name}_centers_{suffix}"
+            assert buffer_name not in model.state_dict()
+            torch.testing.assert_close(getattr(model, buffer_name), voxel_centers(size, torch.empty((), dtype=dtype)),
+                                       rtol=0, atol=0)
+
+    def unexpected_build(*args):
+        pytest.fail("前向重复生成固定体素中心")
+
+    monkeypatch.setattr(encoder_model, "voxel_centers", unexpected_build)
+    points = torch.zeros(1, 3)
+    colors = torch.zeros(1, 3, dtype=torch.uint8)
+    with torch.no_grad():
+        latent = model.encode([points], [colors], [UNIT_BOUNDS])
+        expected = model.decode(latent, UNIT_BOUNDS[None])
+        model._decode_impl = torch.compile(model._decode_tensors, backend="eager", fullgraph=True)
+        actual = model.decode(latent, UNIT_BOUNDS[None])
+    assert actual.gaussians.rotation_orthonormal
+    torch.testing.assert_close(actual.gaussians.center, expected.gaussians.center, rtol=0, atol=0)
 
 
 def test_asymmetric_three_axis_grid_and_voxels_end_to_end():

@@ -69,9 +69,9 @@ def orthonormalize_6d(vectors):
     return torch.cat(_orthonormal_pair(vectors), dim=-1)
 
 
-def rotation_matrix(rotation):
-    """将 6D 朝向 [...,6] 经 Gram-Schmidt 正交化为局部轴为列的旋转矩阵 [...,3,3]。"""
-    b1, b2 = _orthonormal_pair(rotation)
+def rotation_matrix(rotation, *, orthonormal=False):
+    """将 6D 朝向 [...,6] 转为局部轴为列的旋转矩阵 [...,3,3]。"""
+    b1, b2 = rotation.split(3, dim=-1) if orthonormal else _orthonormal_pair(rotation)
     return torch.stack((b1, b2, torch.cross(b1, b2, dim=-1)), dim=-1)
 
 
@@ -90,6 +90,7 @@ def icnr_init_3d(conv, scale=2):
 
 
 def voxel_centers(size, reference):
+    """按展平体素索引顺序生成归一化中心。"""
     coord_dtype = torch.promote_types(torch.float32, reference.dtype)
     coordinates = grid_coordinates(torch.arange(math.prod(size), device=reference.device), size)
     return (coordinates.to(coord_dtype) + 0.5) * (2 / reference.new_tensor(size, dtype=coord_dtype)) - 1
@@ -123,7 +124,10 @@ def _record(device, start, name, profile):
 
 @dataclass
 class GaussianGrid:
-    """字段按 [B,X,Y,Z,K,...] 排列，中心和局部标准差以米计，旋转为世界系正交化 6D 朝向 [...,6]，color 为 SH 系数，semantic 为前景类概率。"""
+    """字段按 [B,X,Y,Z,K,...] 排列，中心和标准差以米计，旋转为世界系 6D 朝向。
+
+    color 为 SH 系数，semantic 为前景类概率。解码器用 rotation_orthonormal 标记已正交化的旋转。
+    """
 
     center: torch.Tensor
     scale: torch.Tensor
@@ -131,6 +135,7 @@ class GaussianGrid:
     opacity: torch.Tensor
     color: torch.Tensor
     semantic: torch.Tensor
+    rotation_orthonormal: bool = False
 
 
 @dataclass
@@ -183,6 +188,7 @@ class PointCloudAutoencoder(nn.Module):
                              persistent=False)
         self.register_buffer("rgb_mean", torch.tensor([0.485, 0.456, 0.406]), persistent=False)
         self.register_buffer("rgb_std", torch.tensor([0.229, 0.224, 0.225]), persistent=False)
+        self._init_voxel_centers()
         position_dim = settings["position_bands"] * 6
         self.point_input = nn.Linear(9 + position_dim + LOCAL_GEOM_DIM, 16)
         self.point_blocks = nn.ModuleList(
@@ -231,6 +237,23 @@ class PointCloudAutoencoder(nn.Module):
             self.splat_head.bias.view(-1, self.gaussian_channels)[:, 12].fill_(opacity_bias)
         self._decode_impl = self._decode_tensors
 
+    def _init_voxel_centers(self):
+        for suffix, dtype in (("fp32", torch.float32), ("fp64", torch.float64)):
+            reference = self.frequencies.new_empty((), dtype=dtype)
+            self.register_buffer(f"encoder_centers_{suffix}", voxel_centers(self.sizes[-1], reference),
+                                 persistent=False)
+            self.register_buffer(f"decoder_centers_{suffix}", voxel_centers(self.sizes[0], reference),
+                                 persistent=False)
+
+    def _apply(self, fn, recurse=True):
+        device = self.encoder_centers_fp32.device
+        super()._apply(fn, recurse=recurse)
+        # 随模型迁移时保留目标设备上的原始坐标精度，包括显式 dtype 转换。
+        if (self.encoder_centers_fp32.device != device or self.encoder_centers_fp32.dtype != torch.float32
+                or self.encoder_centers_fp64.dtype != torch.float64):
+            self._init_voxel_centers()
+        return self
+
     def _position(self, xyz):
         phase = xyz[..., None] * self.frequencies
         return torch.cat((phase.sin(), phase.cos()), dim=-1).flatten(-2)
@@ -274,7 +297,8 @@ class PointCloudAutoencoder(nn.Module):
             features = xyz.new_empty((0, self.latent.in_channels))
         size = self.sizes[-1]
         count = math.prod(size)
-        positions = self._position(voxel_centers(size, xyz))
+        centers = self.encoder_centers_fp64 if xyz.dtype == torch.float64 else self.encoder_centers_fp32
+        positions = self._position(centers)
         fill = self.fill(torch.cat((self.empty_feature.expand(count, -1), positions), dim=-1))
         dense = fill.to(features.dtype).repeat(batch_size, 1).index_copy_(0, keys, features)
         return dense.view(batch_size, *size, features.shape[1]).movedim(-1, 1)
@@ -324,7 +348,8 @@ class PointCloudAutoencoder(nn.Module):
         dtype = torch.promote_types(torch.float32, torch.promote_types(raw.dtype, bounds.dtype))
         bounds = bounds.to(device=raw.device, dtype=dtype)
         geometry = raw[..., :12].to(dtype)
-        anchor = voxel_centers(size, geometry).reshape(*size, 1, 3)
+        centers = self.decoder_centers_fp64 if dtype == torch.float64 else self.decoder_centers_fp32
+        anchor = centers.reshape(*size, 1, 3)
         offset = geometry[..., :3].tanh()
         # 避免饱和的 tanh 因体素边界取整落入两格之外。
         radius = 3 / anchor.new_tensor(size) - 4 * torch.finfo(anchor.dtype).eps
@@ -354,7 +379,8 @@ class PointCloudAutoencoder(nn.Module):
         validate_latent(latent, self.decoder_input.in_channels, self.sizes[-1])
         validate_decode_bounds(bounds, latent.shape[0])
         occupancy, center, scale, rotation, opacity, color, semantic = self._decode_impl(latent, bounds)
-        return DecoderOutput(occupancy, GaussianGrid(center, scale, rotation, opacity, color, semantic))
+        return DecoderOutput(occupancy, GaussianGrid(center, scale, rotation, opacity, color, semantic,
+                                                     rotation_orthonormal=True))
 
     def render(self, decoded, viewmats, Ks, width, height, *, item=0, near_plane=None, far_plane=None, backend="auto"):
         """从解码出的 GaussianGrid 按精确 opacity > 0 渲染多视角 RGB、期望深度与语义概率。"""
@@ -367,4 +393,5 @@ class PointCloudAutoencoder(nn.Module):
             gs.center[item], gs.scale[item], gs.rotation[item], gs.opacity[item],
             gs.color[item], gs.semantic[item], viewmats, Ks, width, height,
             sh_degree=self.sh_degree, near_plane=near, far_plane=far, backend=backend,
+            rotation_orthonormal=gs.rotation_orthonormal,
         )

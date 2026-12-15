@@ -178,6 +178,7 @@ def reconstruction_terms(decoded, targets, settings, profile=None, *, training=F
             viewmat, k_mat, width, height,
             sh_degree=sh_degree, near_plane=near, far_plane=far, backend=backend,
             recovery_voxels=target.occupied[-1] if training else None,
+            rotation_orthonormal=fields.rotation_orthonormal,
         )
 
         class_masks = cam_seg[..., None] == class_ids

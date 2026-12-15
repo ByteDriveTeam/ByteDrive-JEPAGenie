@@ -235,7 +235,7 @@ def split_view_episodes(path, validation_fraction, seed, *, frame_stride=1, came
 
 
 class ViewCloudFrames(AbstractContextManager):
-    """按冻结索引读取点云及对齐的多视角 RGB、期望深度、语义分割与相机矩阵。"""
+    """按冻结索引读取点云和对齐相机帧。整数索引读取全部相机，三元组 (索引, epoch 种子, 上限) 可抽样。"""
 
     def __init__(self, episodes, *, open_files=1, render_size=None):
         self.episodes = episodes
@@ -263,6 +263,9 @@ class ViewCloudFrames(AbstractContextManager):
     def __getitem__(self, index):
         from src.model.world3d.encoder_decoder.renderer import camera_matrices
 
+        epoch_seed, camera_limit = 0, 0
+        if isinstance(index, tuple):
+            index, epoch_seed, camera_limit = index
         if not 0 <= index < len(self):
             raise IndexError(index)
         number = bisect_right(self.ends, index)
@@ -286,19 +289,21 @@ class ViewCloudFrames(AbstractContextManager):
         rgb = archive.array(frame, RGB)
         bounds = np.array(entry["bounds"], np.float32)
         calibration = archive.metadata(frame)["calibration"]
-
-        view_rgbs, view_depths, view_valids, view_segs = [], [], [], []
-        viewmats, ks, near_fars = [], [], []
-        expected_size = self.render_size
-        for name in cameras:
-            cam_cal = calibration[name]
-            viewmat, k_mat, dst_w, dst_h = camera_matrices(cam_cal, render_size=self.render_size)
-            if expected_size is None:
-                expected_size = (dst_w, dst_h)
-            elif (dst_w, dst_h) != expected_size:
+        if self.render_size is None:
+            sizes = {(int(calibration[name]["width"]), int(calibration[name]["height"])) for name in cameras}
+            if len(sizes) > 1:
                 raise ValueError(
                     f"{entry['path']} 帧 {frame} 各相机分辨率不一致，请在配置中设置 render_size"
                 )
+        if 0 < camera_limit < len(cameras):
+            rng = np.random.default_rng([epoch_seed, index])
+            cameras = [cameras[i] for i in rng.choice(len(cameras), size=camera_limit, replace=False)]
+
+        view_rgbs, view_depths, view_valids, view_segs = [], [], [], []
+        viewmats, ks, near_fars = [], [], []
+        for name in cameras:
+            cam_cal = calibration[name]
+            viewmat, k_mat, dst_w, dst_h = camera_matrices(cam_cal, render_size=self.render_size)
             cam_rgb = archive.array(frame, f"{name}/rgb")
             cam_depth = archive.array(frame, f"{name}/depth").astype(np.float32, copy=False)
             cam_valid = np.asarray(archive.array(frame, f"{name}/depth_valid"), dtype=bool)

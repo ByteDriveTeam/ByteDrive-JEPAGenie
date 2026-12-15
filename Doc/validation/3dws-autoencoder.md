@@ -350,3 +350,9 @@ CUDA 光栅化、默认网格规模下的吞吐和真实数据长程收敛待验
 - **CPU 回归。** 项目虚拟环境执行 `pytest -q -p no:cacheprovider tests/world3d tests/test_config_loading.py -k 'not gsplat_matches_torch_reference'`，222 项通过，其中包含五个训练入口用例。CUDA 渲染对齐测试排除 1 项。语法检查、文件索引和 `git diff --check` 通过。
 
 CUDA 内核、吞吐及 BF16 跨修复版本续训的数值轨迹待在目标 GPU 验证。
+
+### 训练目标 v12 渲染与相机加载优化
+
+- **CPU 回归。** 项目虚拟环境执行 `python -B -m pytest -q -p no:cacheprovider tests/world3d tests/test_config_loading.py`，230 项通过，1 项 CUDA 对齐测试跳过，耗时 184.89 秒。覆盖 0–3 阶 SH 前向和梯度对照、退化旋转、画面边缘和全部剔除、固定体素中心及 CPU Dynamo 图捕获、相机批量传输、Windows spawn 和 CPU/Gloo 相机子集续训。gsplat 新旧投影接口使用 CPU 替身验证打包数据流。
+- **实采归档 CPU 加载。** 在 Intel Core Ultra 5 125H 上读取已录制的 OpenGL 和 Godot 叠布归档各 3 帧。原始相机尺寸为 `848×480`，重采样至 `424×240`。预热后交替重复 9 轮，每轮 6 帧。全读 5 路的中位数为 `154.25 ms/帧`，范围 `129.59–174.16`。读盘前选 2 路的中位数为 `61.87 ms/帧`，范围 `54.19–69.67`。每个选中视图的图像、深度、分割和标定与全读后索引的结果逐值一致。合成归档计数确认每帧相机数组读取由 20 次降为 8 次。
+- **验收范围。** 耗时覆盖归档读取、解压和重采样。CUDA 内核数值对齐、设备传输耗时、整步吞吐和显存峰值待在目标 GPU 实测。

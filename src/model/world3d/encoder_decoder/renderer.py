@@ -1,12 +1,15 @@
-"""将 3D Gaussian 场通过 gsplat 或等价 PyTorch 参考光栅化器渲染为多视角 RGB、期望深度与语义概率。
+"""剔除视锥外 Gaussian 后计算颜色，并渲染多视角 RGB、期望深度与语义概率。
 
 模块: src/model/world3d/encoder_decoder/renderer.py
-依赖: torch, numpy, .model（延迟导入 rotation_matrix 避免循环）, gsplat（可选 CUDA 后端）
+依赖: torch, numpy, 标准库, .model（延迟导入 rotation_matrix）, gsplat（可选 CUDA 后端）
 读取配置: —
 对外接口: RenderedViews, camera_matrices, matrix_to_quaternion, eval_sh_colors, render_gaussians
 """
 
 from dataclasses import dataclass
+from functools import cache
+from inspect import signature
+from math import ceil
 
 import numpy as np
 import torch
@@ -113,38 +116,55 @@ def matrix_to_quaternion(rotmat):
     return quat / torch.linalg.vector_norm(quat, dim=-1, keepdim=True).clamp_min(1e-12)
 
 
-def eval_sh_colors(sh_coeffs, means, cam_positions, sh_degree):
-    """按相机观察方向在 [0,1] 求值 0..3 阶球谐颜色，返回 [C,N,3]。"""
-    sh = sh_coeffs.float()
-    c0 = _SH_C0 * sh[:, 0, :]
-    result = c0.unsqueeze(0).expand(len(cam_positions), -1, -1)
+def _sh_colors(sh, directions, sh_degree):
+    result = _SH_C0 * sh[..., 0, :]
     if sh_degree >= 1:
-        dirs = F.normalize(means[None, :, :] - cam_positions[:, None, :], dim=-1, eps=1e-8)
+        dirs = F.normalize(directions, dim=-1, eps=1e-8)
         x, y, z = dirs.unbind(dim=-1)
         result = result - _SH_C1 * (
-            y[..., None] * sh[None, :, 1] - z[..., None] * sh[None, :, 2] + x[..., None] * sh[None, :, 3]
+            y[..., None] * sh[..., 1, :] - z[..., None] * sh[..., 2, :] + x[..., None] * sh[..., 3, :]
         )
         if sh_degree >= 2:
             xx, yy, zz = x * x, y * y, z * z
             xy, yz, xz = x * y, y * z, x * z
             result = result + (
-                _SH_C2[0] * xy[..., None] * sh[None, :, 4]
-                + _SH_C2[1] * yz[..., None] * sh[None, :, 5]
-                + _SH_C2[2] * (2.0 * zz - xx - yy)[..., None] * sh[None, :, 6]
-                + _SH_C2[3] * xz[..., None] * sh[None, :, 7]
-                + _SH_C2[4] * (xx - yy)[..., None] * sh[None, :, 8]
+                _SH_C2[0] * xy[..., None] * sh[..., 4, :]
+                + _SH_C2[1] * yz[..., None] * sh[..., 5, :]
+                + _SH_C2[2] * (2.0 * zz - xx - yy)[..., None] * sh[..., 6, :]
+                + _SH_C2[3] * xz[..., None] * sh[..., 7, :]
+                + _SH_C2[4] * (xx - yy)[..., None] * sh[..., 8, :]
             )
             if sh_degree >= 3:
                 result = result + (
-                    _SH_C3[0] * (y * (3.0 * xx - yy))[..., None] * sh[None, :, 9]
-                    + _SH_C3[1] * (xy * z)[..., None] * sh[None, :, 10]
-                    + _SH_C3[2] * (y * (4.0 * zz - xx - yy))[..., None] * sh[None, :, 11]
-                    + _SH_C3[3] * (z * (2.0 * zz - 3.0 * xx - 3.0 * yy))[..., None] * sh[None, :, 12]
-                    + _SH_C3[4] * (x * (4.0 * zz - xx - yy))[..., None] * sh[None, :, 13]
-                    + _SH_C3[5] * (z * (xx - yy))[..., None] * sh[None, :, 14]
-                    + _SH_C3[6] * (x * (xx - 3.0 * yy))[..., None] * sh[None, :, 15]
+                    _SH_C3[0] * (y * (3.0 * xx - yy))[..., None] * sh[..., 9, :]
+                    + _SH_C3[1] * (xy * z)[..., None] * sh[..., 10, :]
+                    + _SH_C3[2] * (y * (4.0 * zz - xx - yy))[..., None] * sh[..., 11, :]
+                    + _SH_C3[3] * (z * (2.0 * zz - 3.0 * xx - 3.0 * yy))[..., None] * sh[..., 12, :]
+                    + _SH_C3[4] * (x * (4.0 * zz - xx - yy))[..., None] * sh[..., 13, :]
+                    + _SH_C3[5] * (z * (xx - yy))[..., None] * sh[..., 14, :]
+                    + _SH_C3[6] * (x * (xx - 3.0 * yy))[..., None] * sh[..., 15, :]
                 )
     return torch.sigmoid(result)
+
+
+def eval_sh_colors(sh_coeffs, means, cam_positions, sh_degree):
+    """按相机观察方向在 [0,1] 求值 0..3 阶球谐颜色，返回 [C,N,3]。"""
+    directions = means[None, :, :] - cam_positions[:, None, :] if sh_degree >= 1 else None
+    return _sh_colors(sh_coeffs.float(), directions, sh_degree).expand(len(cam_positions), -1, -1)
+
+
+def _visible_colors(sh, means, viewmats, camera_ids, gaussian_ids, sh_degree, source_ids):
+    directions = None
+    if sh_degree >= 1:
+        positions = -(viewmats[:, :3, :3].mT @ viewmats[:, :3, 3:4]).squeeze(-1)
+        directions = means[gaussian_ids] - positions[camera_ids]
+    return _sh_colors(sh[source_ids].float(), directions, sh_degree)
+
+
+def _empty_views(shape, num_sem, *fields):
+    zero = sum(field.float().sum() * 0.0 for field in fields)
+    return RenderedViews(rgb=zero.expand(*shape, 3).clone(), depth=zero.expand(shape).clone(),
+                         semantic=zero.expand(*shape, num_sem).clone(), alpha=zero.expand(shape).clone())
 
 
 def _has_gsplat():
@@ -155,40 +175,58 @@ def _has_gsplat():
         return False
 
 
-def _rasterize_gsplat(means, quats, scales, opacities, features, viewmats, Ks, width, height,
-                      near_plane, far_plane):
-    from gsplat import rasterization
+@cache
+def _gsplat_packed_options(project, intersect):
+    """识别 gsplat 1.4 至 1.5.x 的公开参数差异。"""
+    return "opacities" in signature(project).parameters, "n_images" in signature(intersect).parameters
 
-    render_colors, render_alphas, _ = rasterization(
-        means=means,
-        quats=quats,
-        scales=scales,
-        opacities=opacities,
-        colors=features,
-        viewmats=viewmats,
-        Ks=Ks,
-        width=width,
-        height=height,
-        near_plane=near_plane,
-        far_plane=far_plane,
-        eps2d=_EPS2D,
-        sh_degree=None,
-        render_mode="RGB+ED",
-        packed=True,
+
+def _rasterize_gsplat(means, quats, scales, opacities, active, sh, semantic, viewmats, Ks, width, height,
+                      near_plane, far_plane, sh_degree):
+    from gsplat import fully_fused_projection, isect_offset_encode, isect_tiles, rasterize_to_pixels
+
+    opacity_bounds, image_ids = _gsplat_packed_options(fully_fused_projection, isect_tiles)
+    projection = fully_fused_projection(
+        means, None, quats, scales, viewmats, Ks, width, height, eps2d=_EPS2D,
+        near_plane=near_plane, far_plane=far_plane, packed=True,
+        **({"opacities": opacities} if opacity_bounds else {}),
     )
-    rgb = render_colors[..., :3]
-    semantic = render_colors[..., 3:-1]
-    depth = render_colors[..., -1]
-    alpha = render_alphas[..., 0]
-    return RenderedViews(rgb=rgb, depth=depth, semantic=semantic, alpha=alpha)
+    # 单场景投影，较新 gsplat 在相机索引前额外返回 batch_ids。
+    camera_ids, gaussian_ids, radii, means2d, depths, conics, _ = projection[-7:]
+    cams = len(viewmats)
+    if not gaussian_ids.numel():
+        return _empty_views((cams, height, width), semantic.shape[-1], means, scales, quats, opacities, sh, semantic)
+
+    tile_size = 16
+    tile_width, tile_height = ceil(width / tile_size), ceil(height / tile_size)
+    camera_args = ({"n_images": cams, "image_ids": camera_ids} if image_ids
+                   else {"n_cameras": cams, "camera_ids": camera_ids})
+    _, intersections, flatten_ids = isect_tiles(
+        means2d, radii, depths, tile_size, tile_width, tile_height, packed=True, gaussian_ids=gaussian_ids,
+        **camera_args,
+    )
+    offsets = isect_offset_encode(intersections, cams, tile_width, tile_height)
+    source_ids = active[gaussian_ids]
+    rgb = _visible_colors(sh, means, viewmats, camera_ids, gaussian_ids, sh_degree, source_ids)
+    features = torch.cat((rgb, semantic[source_ids].float(), depths[:, None]), dim=-1)
+    visible_opacities = opacities[gaussian_ids]
+    rendered = [rasterize_to_pixels(
+        means2d, conics, channels, visible_opacities, width, height, tile_size, offsets, flatten_ids, packed=True,
+    ) for channels in features.split(32, dim=-1)]
+    pixels, alphas = rendered[0]
+    if len(rendered) > 1:
+        pixels = torch.cat([images for images, _ in rendered], dim=-1)
+    alpha = alphas[..., 0]
+    return RenderedViews(rgb=pixels[..., :3], depth=pixels[..., -1] / alpha.clamp_min(1e-10),
+                         semantic=pixels[..., 3:-1], alpha=alpha)
 
 
-def _rasterize_torch(means, rotmats, scales, opacities, features, viewmats, Ks, width, height,
-                     near_plane, far_plane, chunk_size=128):
+def _rasterize_torch(means, rotmats, scales, opacities, active, sh, semantic, viewmats, Ks, width, height,
+                     near_plane, far_plane, sh_degree, chunk_size=128):
     """纯 PyTorch 可微 EWA 3DGS 参考光栅化器，用于 CPU 单元测试与无 CUDA 环境对照。"""
     device = means.device
     num_cams = viewmats.shape[0]
-    num_feats = features.shape[-1]
+    num_feats = 3 + semantic.shape[-1]
 
     r_w2c = viewmats[:, :3, :3]
     t_w2c = viewmats[:, :3, 3]
@@ -253,15 +291,17 @@ def _rasterize_torch(means, rotmats, scales, opacities, features, viewmats, Ks, 
     order = torch.argsort(depth_sort_key, dim=-1)
     max_valid = int(on_screen.sum(dim=-1).max().item())
     if max_valid == 0:
-        zero = means.sum() * 0.0 + features.sum() * 0.0 + opacities.sum() * 0.0
-        return RenderedViews(
-            rgb=zero.expand(num_cams, height, width, 3).clone(),
-            depth=zero.expand(num_cams, height, width).clone(),
-            semantic=zero.expand(num_cams, height, width, num_feats - 3).clone(),
-            alpha=zero.expand(num_cams, height, width).clone(),
-        )
+        return _empty_views((num_cams, height, width), num_feats - 3, means, scales, rotmats, opacities, sh, semantic)
     order = order[:, :max_valid]
     cam_ids = torch.arange(num_cams, device=device)[:, None]
+    visible_cameras, visible_columns = on_screen[cam_ids, order].nonzero(as_tuple=True)
+    visible_gaussians = order[visible_cameras, visible_columns]
+    source_ids = active[visible_gaussians]
+    rgb = _visible_colors(sh, means, viewmats, visible_cameras, visible_gaussians, sh_degree, source_ids)
+    features = F.pad(torch.cat((rgb, semantic[source_ids].float()), dim=-1), (0, 0, 1, 0))
+    # 索引 0 对应透射率批处理中的填充槽。
+    feature_indices = torch.zeros_like(order)
+    feature_indices[visible_cameras, visible_columns] = torch.arange(1, len(features), device=device)
 
     t_running = torch.ones((num_cams, height, width), device=device, dtype=means.dtype)
     acc_feat = torch.zeros((num_cams, height, width, num_feats), device=device, dtype=means.dtype)
@@ -289,7 +329,7 @@ def _rasterize_torch(means, rotmats, scales, opacities, features, viewmats, Ks, 
         else:
             t_excl = torch.ones_like(one_minus)
         weights = t_running[..., None] * t_excl * alpha_g
-        feat_c = features[cam_ids, idx]
+        feat_c = features[feature_indices[:, start:start + chunk_size]]
         z_c = z[cam_ids, idx][:, None, None, :]
         acc_feat = acc_feat + torch.einsum("chwg,cgf->chwf", weights, feat_c)
         acc_depth = acc_depth + (weights * z_c).sum(dim=-1)
@@ -306,8 +346,12 @@ def _rasterize_torch(means, rotmats, scales, opacities, features, viewmats, Ks, 
 
 
 def render_gaussians(center, scale, rotation, opacity, color, semantic, viewmats, Ks, width, height,
-                     *, sh_degree, near_plane=0.01, far_plane=3.0, backend="auto", recovery_voxels=None):
-    """过滤零不透明度 Gaussian 并渲染多视角。训练可传入布尔占用网格 [X,Y,Z] 恢复重建梯度。"""
+                     *, sh_degree, near_plane=0.01, far_plane=3.0, backend="auto", recovery_voxels=None,
+                     rotation_orthonormal=False):
+    """渲染活跃 Gaussian。rotation_orthonormal 要求 6D 旋转已由两根正交单位轴组成。
+
+    训练可用布尔占用网格 recovery_voxels [X,Y,Z] 恢复重建梯度。
+    """
     from .model import rotation_matrix
 
     device_type = center.device.type
@@ -327,42 +371,19 @@ def render_gaussians(center, scale, rotation, opacity, color, semantic, viewmats
             color = color.flatten(0, -3)
             semantic = semantic.flatten(0, -2)
 
-        center = center.float()
-        scale = scale.float()
-        rotation = rotation.float()
         opacity = opacity.flatten()
-        color = color.float()
-        semantic = semantic.float()
         viewmats = viewmats.float()
         Ks = Ks.float()
 
-        num_cams = viewmats.shape[0]
-        num_sem = semantic.shape[-1]
-        active = opacity > 0.0
-        if not active.any():
-            zero = (
-                center.sum() * 0.0
-                + scale.sum() * 0.0
-                + rotation.sum() * 0.0
-                + opacity.sum() * 0.0
-                + color.sum() * 0.0
-                + semantic.sum() * 0.0
-            )
-            return RenderedViews(
-                rgb=zero.expand(num_cams, height, width, 3).clone(),
-                depth=zero.expand(num_cams, height, width).clone(),
-                semantic=zero.expand(num_cams, height, width, num_sem).clone(),
-                alpha=zero.expand(num_cams, height, width).clone(),
-            )
+        active = (opacity > 0.0).nonzero(as_tuple=True)[0]
+        if not active.numel():
+            return _empty_views((len(viewmats), height, width), semantic.shape[-1],
+                                center, scale, rotation, opacity, color, semantic)
 
-        means_a = center[active]
-        scales_a = scale[active]
+        means_a = center[active].float()
+        scales_a = scale[active].float()
         opacities_a = opacity[active]
-        rotmats_a = rotation_matrix(rotation[active])
-        cam_positions = -(viewmats[:, :3, :3].mT @ viewmats[:, :3, 3:4]).squeeze(-1)
-        rgb_per_cam = eval_sh_colors(color[active], means_a, cam_positions, sh_degree)
-        sem_per_cam = semantic[active][None].expand(num_cams, -1, -1)
-        features = torch.cat((rgb_per_cam, sem_per_cam), dim=-1)
+        rotmats_a = rotation_matrix(rotation[active].float(), orthonormal=rotation_orthonormal)
 
         chosen = backend
         if chosen == "auto":
@@ -375,12 +396,12 @@ def render_gaussians(center, scale, rotation, opacity, color, semantic, viewmats
         if chosen == "gsplat":
             quats_a = matrix_to_quaternion(rotmats_a)
             return _rasterize_gsplat(
-                means_a, quats_a, scales_a, opacities_a, features,
-                viewmats, Ks, width, height, near_plane, far_plane,
+                means_a, quats_a, scales_a, opacities_a, active, color, semantic,
+                viewmats, Ks, width, height, near_plane, far_plane, sh_degree,
             )
         if chosen == "torch":
             return _rasterize_torch(
-                means_a, rotmats_a, scales_a, opacities_a, features,
-                viewmats, Ks, width, height, near_plane, far_plane,
+                means_a, rotmats_a, scales_a, opacities_a, active, color, semantic,
+                viewmats, Ks, width, height, near_plane, far_plane, sh_degree,
             )
         raise ValueError(f"不支持的 3DGS 渲染后端: {backend}")
