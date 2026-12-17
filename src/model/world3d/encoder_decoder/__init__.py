@@ -1,4 +1,4 @@
-"""导出 3DWS 点云自编码器、3DGS 渲染器及稠密解码结果。"""
+"""导出 3DWS 点云自编码器、3DGS 渲染器及稀疏解码结果。"""
 
 from .model import (DecoderOutput, GaussianGrid, PointCloudAutoencoder, gaussian_channels, normalize_latent,
                     orthonormalize_6d, rotation_matrix, unit_vectors)

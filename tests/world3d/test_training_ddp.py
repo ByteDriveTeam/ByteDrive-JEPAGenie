@@ -112,27 +112,19 @@ def _worker(rank, encoder, predictor, store):
     dist.init_process_group("gloo", init_method=store, rank=rank, world_size=2,
                             timeout=timedelta(seconds=60))
     try:
-        diagnostics = encoder_engine._opacity_diagnostics
-        diagnostics_count = 0
         phases = []
         last_backward = LocalBackward.last_backward
-
-        def count_diagnostics(*args, **kwargs):
-            nonlocal diagnostics_count
-            diagnostics_count += 1
-            return diagnostics(*args, **kwargs)
 
         def capture_phase(forward, group=None):
             phases.append(group)
             return last_backward(forward, group)
 
         with pytest.MonkeyPatch.context() as patch:
-            patch.setattr(encoder_engine, "_opacity_diagnostics", count_diagnostics)
             patch.setattr(LocalBackward, "last_backward", capture_phase)
             first = train_encoder({**encoder, "max_steps": 1})
         assert phases == [0, 1]
-        assert diagnostics_count == int(rank == 0)
         assert (first["grad_norms"] is not None) == (rank == 0)
+        assert first["train"]["generated_voxels"] > 0
         train_encoder(encoder, resume="latest")
         train_encoder({**encoder, "output": encoder["output"] + "-baseline", "grad_norm_log_every": 0})
         previous = predictor["previous"]
@@ -154,6 +146,7 @@ def _worker(rank, encoder, predictor, store):
 def _encoder_archive(root, archive):
     root.mkdir()
     validation = np.random.default_rng(0).permutation(2)[0]
+    empty_first_rank_one = set(np.random.default_rng(0).permutation(5)[1:4:2])
     cal = {
         "overhead": {
             "K": [[16.0, 0.0, 7.5], [0.0, 16.0, 7.5], [0.0, 0.0, 1.0]],
@@ -176,6 +169,8 @@ def _encoder_archive(root, archive):
         with ArrayArchiveWriter(root / f"{seed}.h5", archive, description, attributes) as writer:
             for frame in range(1 if seed == validation else 5):
                 points = np.array([[.1, .1, .1], [.13, .14, .15], [.52, .52, .52]], np.float32)
+                if seed != validation and frame in empty_first_rank_one:
+                    points = points[:0]
                 colors = np.full_like(points, 20 + frame * 40, dtype=np.uint8)
                 rgb = np.full((16, 16, 3), 20 + frame * 40, dtype=np.uint8)
                 depth = np.full((16, 16), 1.4, dtype=np.float32)

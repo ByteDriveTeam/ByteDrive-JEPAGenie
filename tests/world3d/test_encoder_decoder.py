@@ -506,7 +506,10 @@ def test_point_layout_learned_empty_feature_and_full_decode():
     torch.testing.assert_close(empty_cells, empty_cells[2:3].expand_as(empty_cells), rtol=0, atol=0)
     raw = projections[0]
     torch.testing.assert_close(latent, raw / (raw.square().mean(dim=1, keepdim=True) + 1e-5).sqrt())
-    decoded = model.decode(torch.zeros_like(latent), bounds.expand(3, -1, -1))
+    selected = torch.zeros(3, *model.sizes[0], dtype=torch.bool)
+    selected[0, 0, 0, 0] = True
+    selected[2, :2, 0, 0] = True
+    decoded = model.decode(torch.zeros_like(latent), bounds.expand(3, -1, -1), gt_occupancy=selected)
     with pytest.raises(ValueError, match=r"\[B,96,2,2,2\]"):
         model.decode(torch.zeros(1, 8, 2, 2, 2), bounds[None])
     with pytest.raises(ValueError, match=r"\[3,2,3\]"):
@@ -520,12 +523,13 @@ def test_point_layout_learned_empty_feature_and_full_decode():
     with pytest.raises(ValueError, match="latent_channels"):
         load_config(overrides={"world3d_encoder_decoder": {"latent_channels": 0}})
     assert [value.shape[-3:] for value in decoded.occupancy] == list(reversed(model.sizes))
-    gs = decoded.gaussians
-    assert gs.color.shape == (3, 16, 16, 16, 2, 4, 3)
-    assert gs.semantic.shape == (3, 16, 16, 16, 2, 4)
+    assert [len(gs.opacity) for gs in decoded.gaussians] == [1, 0, 2]
+    gs = decoded.gaussians[2]
+    assert gs.color.shape == (2, 2, 4, 3)
+    assert gs.semantic.shape == (2, 2, 4)
     torch.testing.assert_close(gs.semantic.sum(dim=-1), torch.ones_like(gs.opacity))
     assert (gs.scale > 0).all()
-    assert gs.rotation.shape == (3, 16, 16, 16, 2, 6)
+    assert gs.rotation.shape == (2, 2, 6)
     b1, b2 = gs.rotation.split(3, dim=-1)
     torch.testing.assert_close(b1.norm(dim=-1), torch.ones_like(gs.opacity))
     torch.testing.assert_close(b2.norm(dim=-1), torch.ones_like(gs.opacity))
@@ -680,14 +684,16 @@ def test_gaussian_axes_sh_and_semantic_are_in_world_meters():
         [np.cos(theta), 0., -np.sin(theta), 0., 1., 0.],
     ])
     geometry[:, 3:6] = torch.tensor([0.0, 0.0, -2.0])
-    geometry[:, 12] = math.log(((0.05 + 0.05) / 1.1) / (1.0 - (0.05 + 0.05) / 1.1))
+    geometry[:, 12] = math.log(.04 / .96)
 
     other = 2 * bounds + torch.tensor([.25, .125, -.25])
     latent = torch.zeros(2, model.decoder_input.in_channels, *model.sizes[-1])
-    fields = model.decode(latent, torch.stack((bounds, other))).gaussians
+    selected = torch.zeros(2, *model.sizes[0], dtype=torch.bool)
+    selected[:, 0, 0, 0] = True
+    fields = model.decode(latent, torch.stack((bounds, other)), gt_occupancy=selected).gaussians
     centers, scale, rotation, opacity, color, semantic = (
-        value[:, 0, 0, 0]
-        for value in (fields.center, fields.scale, fields.rotation, fields.opacity, fields.color, fields.semantic)
+        torch.stack([getattr(gs, name)[0] for gs in fields])
+        for name in ("center", "scale", "rotation", "opacity", "color", "semantic")
     )
     anchor = 0.5 / torch.tensor(model.sizes[0])
     expected_centers = torch.stack([box[0] + (box[1] - box[0]) * anchor for box in (bounds, other)])
@@ -696,7 +702,7 @@ def test_gaussian_axes_sh_and_semantic_are_in_world_meters():
     expected_scale = edge * torch.tensor([.4, .4, .05 + .70 / (1 + np.exp(2.))], dtype=scale.dtype)
     torch.testing.assert_close(scale[0], expected_scale.expand_as(scale[0]))
     torch.testing.assert_close(scale[1], 2 * scale[0])
-    torch.testing.assert_close(opacity, torch.full_like(opacity, 0.05))
+    torch.testing.assert_close(opacity, torch.full_like(opacity, 0.52))
     assert color.shape == (2, 2, 4, 3) and semantic.shape == (2, 2, 4)
     torch.testing.assert_close(semantic, torch.full_like(semantic, 0.25))
     axes = rotation_matrix(rotation[0])
@@ -705,75 +711,53 @@ def test_gaussian_axes_sh_and_semantic_are_in_world_meters():
     torch.testing.assert_close(covariance @ axes, axes * scale[0, :, None, :].square(), atol=1e-11, rtol=1e-5)
 
 
-def test_opacity_shift_scale_clamp_and_initialization():
-    cfg = settings()
+def test_splat_slots_initialize_in_octants_and_opacity_penalty_survives_saturation():
+    cfg = {**settings(), "gaussians_per_voxel": 8}
     model = PointCloudAutoencoder(cfg)
     latent = torch.zeros(1, cfg["latent_channels"], 1, 1, 1)
+    selected = torch.zeros(1, *model.sizes[0], dtype=torch.bool)
+    selected[0, 3, 3, 3] = True
+    output = model.decode(latent, UNIT_BOUNDS[None], gt_occupancy=selected).gaussians[0]
+    torch.testing.assert_close(output.opacity, torch.full_like(output.opacity, cfg["opacity_init"]))
+    anchor = UNIT_BOUNDS[0] + (UNIT_BOUNDS[1] - UNIT_BOUNDS[0]) * (3.5 / 8)
+    assert len((output.center[0] - anchor).sign().unique(dim=0)) == 8
     with torch.no_grad():
-        init_opacity = model.decode(latent, UNIT_BOUNDS[None]).gaussians.opacity
-    # 验证偏置初始化对应 cfg["opacity_init"]（默认 0.05），同时权重非零输出位于有效开区间附近。
-    model_zero = PointCloudAutoencoder(cfg)
-    with torch.no_grad():
-        model_zero.splat_head.weight.zero_()
-        bias_opacity = model_zero.decode(latent, UNIT_BOUNDS[None]).gaussians.opacity
-    torch.testing.assert_close(bias_opacity, torch.full_like(bias_opacity, cfg["opacity_init"]))
-    assert (init_opacity >= 0.0).all() and (init_opacity <= 1.0).all()
-
-    # 训练与验证前向都保留精确端点，训练反向通过截断。
-    with torch.no_grad():
-        channels = model_zero.gaussian_channels
-        bias = model_zero.splat_head.bias.view(cfg["gaussians_per_voxel"], channels)
-        bias[0, 12] = -6.0
-        bias[1, 12] = 6.0
-    out = model_zero.decode(latent.requires_grad_(), UNIT_BOUNDS[None]).gaussians.opacity
-    assert (out[..., 0] == 0.0).all()
-    assert (out[..., 1] == 1.0).all()
-    bias_param = model_zero.splat_head.bias
-    grad = torch.autograd.grad(out.sum(), bias_param)[0].view(cfg["gaussians_per_voxel"], channels)
-    prob = bias_param.detach().view(-1, channels)[:, 12].sigmoid()
-    expected = math.prod(model_zero.sizes[0]) * (1 + 2 * cfg["opacity_margin"]) * prob * (1 - prob)
-    torch.testing.assert_close(grad[:, 12], expected)
-    model_zero.eval()
-    evaluated = model_zero.decode(latent, UNIT_BOUNDS[None]).gaussians.opacity
-    torch.testing.assert_close(evaluated, out, atol=0, rtol=0)
-    assert not torch.autograd.grad(evaluated.sum(), bias_param)[0].any()
+        model.splat_head.bias.view(8, model.gaussian_channels)[:2, 12] = torch.tensor([-100., 100.])
+    output = model.decode(latent, UNIT_BOUNDS[None], gt_occupancy=selected).gaussians[0]
+    torch.testing.assert_close(output.opacity, 0.5 + 0.5 * output.opacity_logits.sigmoid())
+    penalty = losses._opacity_bound_loss(output.opacity_logits, cfg["opacity_bounds"])
+    gradient = torch.autograd.grad(penalty, model.splat_head.bias)[0].view(8, model.gaussian_channels)
+    assert gradient[0, 12] < 0 < gradient[1, 12]
+    assert not gradient[2:, 12].any()
 
 
-@pytest.mark.parametrize("low_positive", [False, True])
-def test_occupied_voxel_opacity_recovers_through_rendering(low_positive):
-    cfg = {**settings(), "random_background": False, "ssim_weight": 0.0}
-    model = PointCloudAutoencoder(cfg)
-    point = torch.full((1, 3), 0.125)
-    target = RenderTargets(point, torch.full((1, 3), 128, dtype=torch.uint8), model.sizes, UNIT_BOUNDS,
-                           views=_synthetic_views(num_cams=1))
-    parameter = model.splat_head.bias
-    margin = cfg["opacity_margin"]
-    probability = (margin + (0.001 if low_positive else 0.0)) / (1 + 2 * margin)
-    logit = math.log(probability / (1 - probability))
+def test_sparse_selection_passes_every_slot_to_projection(monkeypatch):
+    from src.model.world3d.encoder_decoder import renderer
+
+    cfg = {**settings(), "gaussians_per_voxel": 8}
+    model = PointCloudAutoencoder(cfg).eval()
+    selected = torch.zeros(2, *model.sizes[0], dtype=torch.bool)
+    selected[:, 1, 2, 3] = True
+    latent = torch.zeros(2, cfg["latent_channels"], 1, 1, 1)
     with torch.no_grad():
-        model.splat_head.weight.zero_()
-        parameter.view(-1, model.gaussian_channels)[:, 12].fill_(logit if low_positive else logit - 0.005)
-    latent = torch.zeros(1, cfg["latent_channels"], *model.sizes[-1])
-    optimizer = torch.optim.AdamW([parameter], lr=0.01, weight_decay=0.0)
-    decoded = model.decode(latent, UNIT_BOUNDS[None])
-    opacity = decoded.gaussians.opacity
-    torch.testing.assert_close(opacity, torch.full_like(opacity, 0.001 if low_positive else 0.0))
-    terms, metrics = reconstruction_terms(decoded, [target], cfg, training=True, backend="torch")
-    evaluated, _ = reconstruction_terms(decoded, [target], cfg, backend="torch")
-    assert terms["rgb"] < evaluated["rgb"]
-    assert terms["depth"] > 0 and evaluated["depth"] == 0
-    occ = target.occupied[-1]
-    opacity_grad = torch.autograd.grad(terms["rgb"], opacity, retain_graph=True)[0][0]
-    assert (opacity_grad[occ] < 0).all() and not opacity_grad[~occ].any()
-    assert metrics["active_gaussian_fraction"] == float(low_positive)
-    if not low_positive:
-        assert not torch.autograd.grad(terms["opacity"], parameter, retain_graph=True)[0].any()
-    terms["rgb"].backward()
-    assert (parameter.grad.view(-1, model.gaussian_channels)[:, 12] < 0).all()
-    optimizer.step()
-    model.eval()
-    recovered = model.decode(latent, UNIT_BOUNDS[None]).gaussians.opacity
-    assert (recovered > opacity.detach()).all()
+        model.occupancy[-1].weight.zero_()
+        model.occupancy[-1].bias.fill_(-1)
+    output = model.decode(latent, UNIT_BOUNDS.expand(2, -1, -1), gt_occupancy=selected,
+                          use_predicted=torch.tensor([False, True]))
+    assert [gs.opacity.numel() for gs in output.gaussians] == [8, 0]
+    seen = []
+
+    def project(means, rotations, scales, opacities, active, sh, semantic, views, ks, width, height, *args):
+        assert active is None
+        seen.append(len(means))
+        return renderer._empty_views((len(views), height, width), semantic.shape[-1], means)
+
+    monkeypatch.setattr(renderer, "_rasterize_torch", project)
+    views = _synthetic_views()
+    for item in range(2):
+        result = model.render(output, views["viewmat"], views["K"], 16, 16, item=item)
+        assert not result.depth.any()
+    assert seen == [8]
 
 
 def test_camera_matrices_match_depth_cloud_unprojection():
@@ -1055,7 +1039,7 @@ def test_multiview_3dgs_synthetic_convergence():
         "render_size": [16, 16],
         "ssim_weight": 0.0,
         "random_background": False,
-        "loss_weights": {"rgb": 1.0, "depth": 0.5, "seg": 0.5, "occupancy": 0.2, "opacity": 0.05, "consistency": 0.1},
+        "loss_weights": {"rgb": 1.0, "depth": 0.5, "coverage": 0.05, "seg": 0.5, "occupancy": 0.2, "opacity_bounds": 0.001, "consistency": 0.1},
     }
     bounds = torch.tensor([[-0.5, -0.5, -0.2], [0.5, 0.5, 0.4]])
     # 构造一个小方块前景点云并用固定参考高斯生成对齐的真值多视角图像
@@ -1105,7 +1089,8 @@ def test_multiview_3dgs_synthetic_convergence():
     for _ in range(18):
         opt.zero_grad()
         opacity = (1.1 * raw_opacity.sigmoid() - 0.05).clamp(0.0, 1.0)
-        decoded = DecoderOutput(occ, GaussianGrid(center, scale, rotation, opacity, raw_sh, F.softmax(raw_sem, dim=-1)))
+        fields = (center, scale, rotation, opacity, raw_sh, F.softmax(raw_sem, dim=-1))
+        decoded = DecoderOutput(occ, (GaussianGrid(*(value[0].flatten(0, 2) for value in fields)),))
         terms, metrics = reconstruction_terms(decoded, [target], cfg, training=False, backend="torch")
         loss = sum(cfg["loss_weights"][k] * terms[k] for k in terms)
         loss.backward()
@@ -1114,7 +1099,7 @@ def test_multiview_3dgs_synthetic_convergence():
 
     assert metrics_history[-1]["rgb_psnr"] > metrics_history[0]["rgb_psnr"]
     assert metrics_history[-1]["seg_acc"] >= metrics_history[0]["seg_acc"]
-    assert metrics_history[-1]["active_gaussian_fraction"] < 0.85
+    assert metrics_history[-1]["generated_gaussians"] == 8 * 8 * 8 * 2
 
 
 def test_view_archive_loading_semantic_remapping_and_resizing(tmp_path):
@@ -1249,11 +1234,65 @@ def test_empty_cloud_with_views_supervision():
     views = _synthetic_views(UNIT_BOUNDS, size=(16, 16), num_cams=2, fill_rgb=0.0, fill_depth=0.0, fill_seg=0)
     views["depth_valid"].zero_()
     target = RenderTargets(torch.empty(0, 3), torch.empty(0, 3, dtype=torch.uint8), model.sizes, UNIT_BOUNDS, views=views)
-    outputs = model.decode(torch.zeros(1, cfg["latent_channels"], 1, 1, 1), UNIT_BOUNDS[None])
-    terms, metrics = reconstruction_terms(outputs, [target], cfg)
+    outputs = model.decode(torch.zeros(1, cfg["latent_channels"], 1, 1, 1), UNIT_BOUNDS[None],
+                           gt_occupancy=target.occupied[-1][None])
+    terms, metrics = reconstruction_terms(outputs, [target], cfg, training=True)
     assert all(torch.isfinite(v) and v.dtype == torch.float32 for v in terms.values())
-    assert terms["occupancy"] > 0 and terms["opacity"] > 0
+    assert terms["occupancy"] > 0 and terms["opacity_bounds"] == 0
+    assert terms["coverage"] == 0 and metrics["generated_gaussians"] == 0
     assert terms["depth"] == 0.0 and metrics["depth_mae_mm"] == 0.0
+
+
+def test_coverage_penalizes_missing_foreground_and_excess_background(monkeypatch):
+    cfg = {**settings(), "ssim_weight": 0.0}
+    model = PointCloudAutoencoder(cfg)
+    views = _synthetic_views(UNIT_BOUNDS, size=(3, 1), num_cams=1, fill_depth=1.0)
+    views["seg"] = torch.tensor([[[0, 4, 4]]])
+    points = torch.zeros(1, 3)
+    target = RenderTargets(points, torch.zeros(1, 3, dtype=torch.uint8), model.sizes, UNIT_BOUNDS, views=views)
+    outputs = model.decode(torch.zeros(1, cfg["latent_channels"], 1, 1, 1), UNIT_BOUNDS[None],
+                           gt_occupancy=target.occupied[-1][None])
+    alpha = torch.tensor([[[0.4, 0.0, 0.8]]], requires_grad=True)
+    depth = torch.tensor([[[1.0, 0.0, 1.1]]])
+    monkeypatch.setattr(losses, "render_gaussians", lambda *a, **k: RenderedViews(
+        torch.zeros(1, 1, 3, 3), depth, torch.zeros(1, 1, 3, 4), alpha))
+    terms, metrics = reconstruction_terms(outputs, [target], cfg)
+    torch.testing.assert_close(terms["coverage"], torch.tensor(0.5))
+    (gradient,) = torch.autograd.grad(terms["coverage"], alpha)
+    torch.testing.assert_close(gradient, torch.tensor([[[0.5, -0.25, -0.25]]]))
+    report = _summarize_metrics([{name: value.item() for name, value in metrics.items()}], 1)
+    assert report["depth_coverage_object"] == report["depth_coverage"] == 0.5
+    assert report["depth_hit_mae_mm_object"] == pytest.approx(100.0, abs=1e-3)
+    assert report["depth_coverage_left_arm"] is None
+    with torch.no_grad():
+        alpha.zero_()
+    _, metrics = reconstruction_terms(outputs, [target], cfg)
+    report = _summarize_metrics([{name: value.item() for name, value in metrics.items()}], 1)
+    assert report["depth_coverage_object"] == 0.0 and report["depth_hit_mae_mm_object"] is None
+
+
+def test_grid_schedule_shares_sampling_between_augmented_views():
+    from src.training.world3d.encoder_decoder.engine import _predicted_grid_probability
+
+    cfg = settings()
+    assert [_predicted_grid_probability(cfg, step, 100) for step in (0, 10, 25, 40, 99)] == pytest.approx(
+        [0, 0, 0.5, 1, 1])
+    model = PointCloudAutoencoder(cfg)
+    target = RenderTargets(torch.zeros(1, 3), torch.zeros(1, 3, dtype=torch.uint8),
+                           model.sizes, UNIT_BOUNDS, _synthetic_views(num_cams=1))
+    choices = []
+
+    def forward(method, *args, **kwargs):
+        if method == "decode":
+            choices.append(kwargs)
+        return getattr(model, method)(*args, **kwargs)
+
+    _step(model, [target], cfg, sample_weight=1.0, forward=forward, predicted_grid_probability=0.5)
+    assert choices[0]["use_predicted"] is choices[1]["use_predicted"]
+    assert choices[0]["gt_occupancy"] is choices[1]["gt_occupancy"]
+    choices.clear()
+    _step(model, [target], cfg, forward=forward)
+    assert choices == [{}]
 
 
 def test_nonblack_background_seg_masking_consistency():
@@ -1263,14 +1302,8 @@ def test_nonblack_background_seg_masking_consistency():
     views = _synthetic_views(UNIT_BOUNDS, size=(16, 16), num_cams=2, fill_rgb=0.85, fill_depth=2.5, fill_seg=0)
     target = RenderTargets(torch.empty(0, 3), torch.empty(0, 3, dtype=torch.uint8), model.sizes, UNIT_BOUNDS, views=views)
     latent = torch.zeros(1, cfg["latent_channels"], 1, 1, 1)
-    outputs = model.decode(latent, UNIT_BOUNDS[None])
-    # 构造精确零不透明度输出，确保与 seg==0 完美一致
-    zero_gs = outputs.gaussians.__class__(
-        outputs.gaussians.center, outputs.gaussians.scale, outputs.gaussians.rotation,
-        torch.zeros_like(outputs.gaussians.opacity), outputs.gaussians.color, outputs.gaussians.semantic,
-    )
-    zero_out = outputs.__class__(outputs.occupancy, zero_gs)
-    terms, metrics = reconstruction_terms(zero_out, [target], cfg, training=False, backend="torch")
+    outputs = model.decode(latent, UNIT_BOUNDS[None], gt_occupancy=target.occupied[-1][None])
+    terms, metrics = reconstruction_terms(outputs, [target], cfg, backend="torch")
     assert terms["rgb"].item() == pytest.approx(0.0, abs=1e-6)
     assert terms["depth"].item() == pytest.approx(0.0, abs=1e-6)
     assert metrics["seg_acc"].item() == pytest.approx(1.0, abs=1e-6)
@@ -1483,14 +1516,14 @@ def test_viewwise_backward_matches_joint_gradients_and_releases_decoder(monkeypa
         saved.append(weakref.ref(packed))
         return packed
 
-    def observe(latent, workspace):
+    def observe(latent, workspace, **kwargs):
         assert latent.requires_grad
         assert latent.is_leaf == (latent_noise_max == 0.0)
         assert not encoder_backward
         assert all(item() is None for item in saved)
         decoded.append(True)
         with torch.autograd.graph.saved_tensors_hooks(pack, lambda tensor: tensor):
-            return decode(latent, workspace)
+            return decode(latent, workspace, **kwargs)
 
     monkeypatch.setattr(model, "decode", observe)
     model.latent.weight.register_hook(lambda grad: encoder_backward.append(grad))
@@ -1501,8 +1534,9 @@ def test_viewwise_backward_matches_joint_gradients_and_releases_decoder(monkeypa
     latents = tuple(reference.encode_normalized(*zip(*(augmented_view(t.normalized_xyz, t.input_rgb, cfg)
                                                        for t in targets)), bounds) for _ in range(2))
     def reconstruction(latent):
-        terms, _ = reconstruction_terms(reference.decode(perturb_latent(latent, cfg), bounds), targets, cfg,
-                                        training=True)
+        occupied = torch.stack([target.occupied[-1] for target in targets])
+        output = reference.decode(perturb_latent(latent, cfg), bounds, gt_occupancy=occupied)
+        terms, _ = reconstruction_terms(output, targets, cfg, training=True)
         return {name: cfg["loss_weights"][name] * term for name, term in terms.items()}
 
     first_terms, second_terms = map(reconstruction, latents)
@@ -1573,7 +1607,7 @@ def test_bf16_geometry_and_supervision_stay_fp32(empty, monkeypatch):
     observed = []
 
     def supervise(outputs, targets, config, profile=None, **kwargs):
-        gaussians = outputs.gaussians
+        gaussians = outputs.gaussians[0]
         assert all(t.dtype == torch.float32 for t in (targets[0].normalized_xyz, gaussians.center,
                                                       gaussians.scale, gaussians.rotation,
                                                       gaussians.opacity, gaussians.color,
@@ -1685,8 +1719,8 @@ def test_epoch_rotation_mid_epoch_resume_and_reload(tmp_path):
     uninterrupted = train({**cfg, "max_steps": 0, "output": str(tmp_path / "baseline")})
     left = torch.load(continued["checkpoint"], weights_only=True)
     right = torch.load(uninterrupted["checkpoint"], weights_only=True)
-    assert left["version"] == right["version"] == 16
-    assert left["training_objective_version"] == right["training_objective_version"] == 13
+    assert left["version"] == right["version"] == 17
+    assert left["training_objective_version"] == right["training_objective_version"] == 14
     assert left["settings"]["latent_channels"] == 16
     assert continued["step"] == uninterrupted["step"] == 12
     assert all(torch.equal(tensor, right["model"][name]) for name, tensor in left["model"].items())
@@ -1722,8 +1756,8 @@ def test_epoch_rotation_mid_epoch_resume_and_reload(tmp_path):
                                DistributedRun(device))
             assert report == metrics["validation"]
     model = load_model(continued["checkpoint"], "cpu")
-    assert (model.decode(torch.zeros(1, 16, 1, 1, 1), torch.tensor([bounds])).gaussians.opacity.shape
-            == (1, 8, 8, 8, 2))
+    decoded = model.decode(torch.zeros(1, 16, 1, 1, 1), torch.tensor([bounds]))
+    assert decoded.gaussians[0].opacity.shape[1:] == (2,)
     previous_objective = tmp_path / "previous_objective.pt"
     left["training_objective_version"] = 12
     torch.save(left, previous_objective)
@@ -1756,10 +1790,10 @@ def test_epoch_rotation_mid_epoch_resume_and_reload(tmp_path):
     assert torch.equal(resumed_state["ranks"][0]["cpu_rng"], baseline_state["ranks"][0]["cpu_rng"])
     assert all(torch.equal(value, baseline_state["model"][key]) for key, value in resumed_state["model"].items())
     legacy = tmp_path / "legacy.pt"
-    torch.save({"kind": "world3d_encoder_decoder", "version": 15}, legacy)
-    with pytest.raises(ValueError, match="版本 15.*当前版本为 v16"):
+    torch.save({"kind": "world3d_encoder_decoder", "version": 16}, legacy)
+    with pytest.raises(ValueError, match="版本 16.*当前版本为 v17"):
         train(cfg, resume=legacy)
-    with pytest.raises(ValueError, match="版本 15.*当前版本为 v16"):
+    with pytest.raises(ValueError, match="版本 16.*当前版本为 v17"):
         load_model(legacy, "cpu")
 
 
@@ -1850,8 +1884,8 @@ def test_fp32_gradient_flow_across_all_normalized_stages():
     model = PointCloudAutoencoder(cfg)
     assert model.latent.out_channels == model.decoder_input.in_channels == 96
     assert [head.in_channels for head in model.occupancy] == [256, 256, 128, 128]
-    assert model.splat_hidden.in_channels == model.splat_hidden.out_channels == model.splat_head.in_channels == 128
-    assert model.splat_hidden.kernel_size == model.splat_head.kernel_size == (1, 1, 1)
+    assert model.splat_hidden.in_features == model.splat_hidden.out_features == model.splat_head.in_features == 128
+    assert isinstance(model.splat_hidden, torch.nn.Linear) and isinstance(model.splat_head, torch.nn.Linear)
     optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3)
     xyz = torch.tensor([
         [-.9, -.9, -.9], [-.85, -.88, -.87], [-.2, .1, .3], [-.18, .12, .29], [.6, .5, .4],
@@ -1965,7 +1999,7 @@ def test_frame_stride_periodic_validation_and_compile_decode(tmp_path, monkeypat
     assert compile_calls == [True]
     assert list(model.state_dict().keys()) == before_keys
     actual = model.decode(latent, UNIT_BOUNDS[None])
-    torch.testing.assert_close(actual.gaussians.center, expected.gaussians.center)
+    torch.testing.assert_close(actual.gaussians[0].center, expected.gaussians[0].center)
     rendered = model.render(actual, _synthetic_views()["viewmat"], _synthetic_views()["K"], 16, 16)
     assert rendered.rgb.shape == (2, 16, 16, 3)
 
@@ -1983,8 +2017,9 @@ def test_frame_stride_periodic_validation_and_compile_decode(tmp_path, monkeypat
     ("sh_degree", 4),
     ("semantic_classes", 0),
     ("cameras_per_step", -1),
-    ("opacity_margin", 0.0),
-    ("opacity_margin", 0.5),
+    ("opacity_bounds", [0.5, 0.999]),
+    ("opacity_bounds", [0.9, 0.8]),
+    ("gs_grid_schedule", {"warmup_fraction": 0.8, "full_prediction_fraction": 0.4}),
     ("opacity_init", 0.0),
     ("opacity_init", 1.0),
     ("ssim_weight", 1.5),
@@ -2011,7 +2046,7 @@ def test_frame_stride_periodic_validation_and_compile_decode(tmp_path, monkeypat
     ("latent_noise_prob", float("nan")),
     ("latent_noise_prob", float("inf")),
     ("loss_weights", {"extra": 1.0}),
-    ("loss_weights", {"rgb": -0.1, "depth": 0.5, "seg": 0.5, "occupancy": 0.2, "opacity": 0.01, "consistency": 0.1}),
+    ("loss_weights", {"rgb": -0.1, "depth": 0.5, "coverage": 0.05, "seg": 0.5, "occupancy": 0.2, "opacity_bounds": 0.001, "consistency": 0.1}),
     ("loss_curriculum", {"ramp_fraction": 1.5, "start_scales": {}}),
     ("loss_curriculum", {"ramp_fraction": 0.2, "start_scales": {"unknown": 1.0}}),
 ])
@@ -2075,15 +2110,15 @@ def test_occupancy_focal_and_dice():
 def test_loss_curriculum_and_stationary_validation(tmp_path, monkeypatch):
     defaults = settings()
     assert scheduled_loss_weights(defaults, 0, 100) == pytest.approx(
-        {"rgb": 0.5, "depth": 0.0125, "seg": 0.025, "occupancy": 0.1125, "opacity": 0.0, "consistency": 0.1}
+        {"rgb": 0.5, "depth": 0.0125, "coverage": 0.05, "seg": 0.025, "occupancy": 0.1125, "opacity_bounds": 0.001, "consistency": 0.1}
     )
-    assert scheduled_loss_weights(defaults, 10, 100)["opacity"] == pytest.approx(0.005)
+    assert scheduled_loss_weights(defaults, 10, 100)["opacity_bounds"] == pytest.approx(0.001)
     assert scheduled_loss_weights(defaults, 20, 100) == pytest.approx(
-        {"rgb": 1.0, "depth": 0.10, "seg": 0.05, "occupancy": 0.15, "opacity": 0.01, "consistency": 0.1}
+        {"rgb": 1.0, "depth": 0.10, "coverage": 0.05, "seg": 0.05, "occupancy": 0.15, "opacity_bounds": 0.001, "consistency": 0.1}
     )
     cfg = {
         **settings(),
-        "loss_weights": {"rgb": 1.0, "depth": 0.5, "seg": 0.5, "occupancy": 0.2, "opacity": 0.01, "consistency": 0.1},
+        "loss_weights": {"rgb": 1.0, "depth": 0.5, "coverage": 0.05, "seg": 0.5, "occupancy": 0.2, "opacity_bounds": 0.001, "consistency": 0.1},
         "loss_curriculum": {"ramp_fraction": 0.5, "start_scales": {"occupancy": 2.0, "rgb": 0.5, "depth": 0.5}},
     }
     w0 = scheduled_loss_weights(cfg, 0, 8)
@@ -2112,12 +2147,12 @@ def test_loss_curriculum_and_stationary_validation(tmp_path, monkeypatch):
     orig_step = engine._step
 
     def spy_step(model, targets, s, profile=None, *, sample_weight=None, precision="fp32", forward=None,
-                 loss_weights=None, overlap=False, opacity_diagnostics_out=None):
+                 loss_weights=None, overlap=False, predicted_grid_probability=0.0):
         if sample_weight is None:
             seen_eval_weights.append(s["loss_weights"] if loss_weights is None else loss_weights)
         return orig_step(model, targets, s, profile, sample_weight=sample_weight, precision=precision,
                          forward=forward, loss_weights=loss_weights, overlap=overlap,
-                         opacity_diagnostics_out=opacity_diagnostics_out)
+                         predicted_grid_probability=predicted_grid_probability)
 
     monkeypatch.setattr(engine, "_step", spy_step)
     train({**cfg, "data": str(data), "device": "cpu", "epochs": 2, "max_steps": 1,
@@ -2168,15 +2203,8 @@ def test_grad_norm_logging_reuses_pre_clip_gradients(tmp_path, monkeypatch):
     rows = [json.loads(line) for line in (Path(base_cfg["data"]).parent / "probed" / "metrics.jsonl").read_text().splitlines()]
     assert rows[-1]["grad_norms"] == probed["grad_norms"]
     assert rows[-1]["loss_weights"] == probed["loss_weights"]
-    assert silent["opacity_diagnostics"] is None
-    opacity = probed["opacity_diagnostics"]
-    assert opacity == rows[-1]["opacity_diagnostics"] and opacity["step"] == 2
-    hist = opacity["active_gaussians_per_voxel"]
-    assert len(hist) == base_cfg["gaussians_per_voxel"] + 1
-    assert sum(hist) == math.prod(base_cfg["grid_size"])
-    assert sum(rows[0]["opacity_diagnostics"]["active_gaussians_per_voxel"]) == sum(hist)
-    quantiles = list(opacity["opacity_bias_quantiles"].values())
-    assert len(quantiles) == 5 and all(map(math.isfinite, quantiles)) and quantiles == sorted(quantiles)
+    for row in rows:
+        assert row["train"]["generated_gaussians"] == row["train"]["generated_voxels"] * base_cfg["gaussians_per_voxel"]
 
 
 def test_reconstruction_terms_batched_matches_per_sample_values_and_gradients():
@@ -2211,40 +2239,24 @@ def test_reconstruction_terms_batched_matches_per_sample_values_and_gradients():
     bounds = torch.stack(bounds_list)
     latent = torch.randn(len(targets), cfg["latent_channels"], *model.sizes[-1])
     with torch.no_grad():
-        base = model.decode(latent, bounds)
+        base = model.decode(latent, bounds, gt_occupancy=torch.stack([target.occupied[-1] for target in targets]))
     occupancy = tuple(torch.randn_like(level, requires_grad=True) for level in base.occupancy)
-    fields = replace(
-        base.gaussians,
-        center=(base.gaussians.center + 0.01 * torch.randn_like(base.gaussians.center)).detach().requires_grad_(),
-        scale=base.gaussians.scale.detach().requires_grad_(),
-        rotation=base.gaussians.rotation.detach().requires_grad_(),
-        opacity=base.gaussians.opacity.detach().requires_grad_(),
-        color=base.gaussians.color.detach().requires_grad_(),
-        semantic=base.gaussians.semantic.detach().requires_grad_(),
-    )
+    names = ("center", "scale", "rotation", "opacity", "color", "semantic")
+    fields = tuple(replace(gs, **{name: getattr(gs, name).detach().requires_grad_() for name in names})
+                   for gs in base.gaussians)
     decoded = replace(base, occupancy=occupancy, gaussians=fields)
 
     batched_terms, batched_metrics = reconstruction_terms(decoded, targets, cfg)
     assert all(not value.requires_grad for value in batched_metrics.values())
     batched_loss = sum(cfg["loss_weights"][k] * v for k, v in batched_terms.items())
-    leaf_inputs = (*occupancy, fields.center, fields.scale, fields.rotation, fields.opacity,
-                   fields.color, fields.semantic)
+    leaf_inputs = (*occupancy, *(getattr(gs, name) for gs in fields for name in names))
     batched_grads = torch.autograd.grad(batched_loss, leaf_inputs)
 
     per_terms, per_metrics = {}, {}
     per_losses = []
     for index, target in enumerate(targets):
         single_occ = tuple(level[index:index + 1] for level in occupancy)
-        single_fields = replace(
-            fields,
-            center=fields.center[index:index + 1],
-            scale=fields.scale[index:index + 1],
-            rotation=fields.rotation[index:index + 1],
-            opacity=fields.opacity[index:index + 1],
-            color=fields.color[index:index + 1],
-            semantic=fields.semantic[index:index + 1],
-        )
-        t_item, m_item = reconstruction_terms(replace(base, occupancy=single_occ, gaussians=single_fields),
+        t_item, m_item = reconstruction_terms(replace(base, occupancy=single_occ, gaussians=(fields[index],)),
                                               [target], cfg)
         for k, v in t_item.items():
             per_terms[k] = per_terms.get(k, 0) + v / len(targets)
@@ -2336,8 +2348,8 @@ def test_voxel_center_buffers_keep_precision_and_avoid_forward_grid_build(monkey
         expected = model.decode(latent, UNIT_BOUNDS[None])
         model._decode_impl = torch.compile(model._decode_tensors, backend="eager", fullgraph=True)
         actual = model.decode(latent, UNIT_BOUNDS[None])
-    assert actual.gaussians.rotation_orthonormal
-    torch.testing.assert_close(actual.gaussians.center, expected.gaussians.center, rtol=0, atol=0)
+    assert actual.gaussians[0].rotation_orthonormal
+    torch.testing.assert_close(actual.gaussians[0].center, expected.gaussians[0].center, rtol=0, atol=0)
 
 
 def test_asymmetric_three_axis_grid_and_voxels_end_to_end():
@@ -2427,30 +2439,31 @@ def test_asymmetric_three_axis_grid_and_voxels_end_to_end():
     with torch.no_grad():
         model.splat_head.weight.zero_()
         model.splat_head.bias.zero_()
-        zero_decoded = model.decode(torch.zeros_like(latent), bounds[None])
-        gs_zero = zero_decoded.gaussians
-        for ix, iy, iz in ((0, 0, 0), (5, 11, 6), (23, 15, 7)):
-            expected_center = bounds[0] + (torch.tensor([ix, iy, iz], dtype=torch.float32) + 0.5) * edges
-            torch.testing.assert_close(gs_zero.center[0, ix, iy, iz, 0], expected_center, atol=1e-6, rtol=1e-5)
+        coords = torch.tensor([[0, 0, 0], [5, 11, 6], [23, 15, 7]])
+        selected = torch.zeros(1, *shape, dtype=torch.bool)
+        selected[0, coords[:, 0], coords[:, 1], coords[:, 2]] = True
+        gs_zero = model.decode(torch.zeros_like(latent), bounds[None], gt_occupancy=selected).gaussians[0]
+        expected_centers = bounds[0] + (coords + 0.5) * edges
+        torch.testing.assert_close(gs_zero.center[:, 0], expected_centers, atol=1e-6, rtol=1e-5)
         expected_scale = (0.05 + 0.70 * 0.5) * shortest_edge
         torch.testing.assert_close(gs_zero.scale, torch.full_like(gs_zero.scale, expected_scale.item()))
 
         bias_view = model.splat_head.bias.view(cfg["gaussians_per_voxel"], model.gaussian_channels)
         bias_view[0, :3] = -50.0
         bias_view[1, :3] = 50.0
-        sat_decoded = model.decode(torch.zeros_like(latent), bounds[None])
-        sat_center = sat_decoded.gaussians.center[0]
+        sat_decoded = model.decode(torch.zeros_like(latent), bounds[None], gt_occupancy=selected)
+        sat_center = sat_decoded.gaussians[0].center
         assert (sat_center >= bounds[0] - 1e-6).all() and (sat_center <= bounds[1] + 1e-6).all()
-        torch.testing.assert_close(sat_center[0, 0, 0, 0], bounds[0], atol=1e-5, rtol=0)
-        torch.testing.assert_close(sat_center[23, 15, 7, 1], bounds[1], atol=1e-5, rtol=0)
+        torch.testing.assert_close(sat_center[0, 0], bounds[0], atol=1e-5, rtol=0)
+        torch.testing.assert_close(sat_center[-1, 1], bounds[1], atol=1e-5, rtol=0)
 
-        owner_coords = grid_coords.view(*shape, 1, 3).expand(*shape, 2, 3)
+        owner_coords = coords[:, None]
         mapped_coords = voxel_coordinates(normalize_xyz(sat_center, bounds), shape)
         assert (mapped_coords - owner_coords).abs().max().item() <= 1
 
     model.train()
     latent_var = latent.detach().requires_grad_()
-    decoded = model.decode(latent_var, bounds[None])
+    decoded = model.decode(latent_var, bounds[None], gt_occupancy=target.occupied[-1][None])
     terms, metrics = reconstruction_terms(decoded, [target], cfg, training=True, backend="torch")
     loss = sum(cfg["loss_weights"][k] * v for k, v in terms.items())
     assert torch.isfinite(loss) and all(torch.isfinite(v) for v in metrics.values())
@@ -2725,7 +2738,8 @@ def test_step_and_depth_loss_avoid_per_microbatch_syncs_and_check_finite_at_boun
         train_report = _step(model, targets, cfg, sample_weight=1.0)
         eval_report = _step(model, targets, cfg)
 
-    assert syncs == {"any": 0, "item": 0, "tolist": 0, "isfinite": 0, "bool_index": 0}
+    # 每个变长解码只读取一次各帧的体素数，两份增强加一次验证。
+    assert syncs == {"any": 0, "item": 0, "tolist": 3, "isfinite": 0, "bool_index": 0}
     assert all(isinstance(value, torch.Tensor) and value.ndim == 0 and not value.requires_grad
                for value in (*train_report.values(), *eval_report.values()))
 

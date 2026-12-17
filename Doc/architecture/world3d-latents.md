@@ -16,7 +16,7 @@
 
 一个预测 `H` 步的训练窗口读出 `8+H` 帧 latent 和 `H` 组动作条件，从末个历史帧的命令开始。观测须连续等间隔，构造预测条件的相邻命令须有效。终止观测可作为监督目标。窗口索引保留全部有效起点，每条记录的长度字段截到 16 步。读取时按同一回合中连续有效起点的数量恢复完整长度，以支持超过 16 步的第 4 阶段。缓存身份包含源回合、Encoder 权重摘要、网格、通道、编码设备及 PyTorch 版本。manifest 按固定阈值保存窗口计数，准备命令另按本次配置报告各阶段可用窗口数。
 
-v16 自编码器生成的缓存身份含 `encoding_revision: 5`，文件格式仍为 v4。使用 v16 自编码器重新生成分片与 manifest 后，从第 1 阶段训练 v16 预测器。旧 manifest 由对应版本的训练链读取。同一训练链应使用同一个 manifest。相邻真实帧的逐体素权重在训练和验证时由 latent 现算。
+v17 自编码器生成的缓存身份含 `encoding_revision: 6`，文件格式仍为 v4。使用 v17 自编码器重新生成分片与 manifest 后，从第 1 阶段训练 v16 预测器。旧 manifest 由对应版本的训练链读取。同一训练链应使用同一个 manifest。相邻真实帧的逐体素权重在训练和验证时由 latent 现算。
 
 预测器训练从 `packed-v1/<manifest 名称>/`（FP32）或 `packed-v1/<manifest 名称>-<dtype>/`（BF16/FP16）读取派生缓存。准备命令或使用已有 manifest 的第一次训练逐回合解压 v4 分片，生成连续的 `latents.npy` 和 `conditions.npy`、窗口数组 `windows.npy` 以及每回合帧和窗口偏移 `index.json`。其中 `conditions.npy` 保持 FP32，`latents.npy` 按 `latent_cache_dtype`（`auto` 在 CUDA BF16 训练时解析为 `fp16`，保留 10-bit 尾数供 `dynamic_voxel_alpha` 与损失计算）存储为 `float32`、`float16` 或 `uint16`（BF16 原位字节序）。派生缓存按 manifest 与精度加锁构建并原子发布。同一 manifest 与精度的训练集、验证集和四个阶段共享一份连续缓存。原 manifest 仍是检查点中的数据身份。
 

@@ -6,7 +6,7 @@ import re
 from .training import validate_training
 
 
-LOSS_WEIGHT_KEYS = frozenset({"rgb", "depth", "seg", "occupancy", "opacity", "consistency"})
+LOSS_WEIGHT_KEYS = frozenset({"rgb", "depth", "coverage", "seg", "occupancy", "opacity_bounds", "consistency"})
 
 
 def _finite_number(value, path):
@@ -34,7 +34,7 @@ def validate_encoder_decoder(settings):
     if settings["shuffle_mode"] not in ("episode_blocks", "global"):
         raise ValueError(f"{prefix}.shuffle_mode: 需要 episode_blocks 或 global")
     for key in ("validation_fraction", "mask_fraction", "noise_std", "latent_noise_max", "latent_noise_prob",
-                "opacity_margin", "opacity_init", "ssim_weight", "depth_near_m", "depth_far_m",
+                "opacity_init", "ssim_weight", "depth_near_m", "depth_far_m",
                 "occupancy_focal_gamma", "occupancy_dice_weight", "learning_rate", "weight_decay", "clip_grad"):
         value = _finite_number(settings[key], f"{prefix}.{key}")
         if value < 0:
@@ -45,10 +45,20 @@ def validate_encoder_decoder(settings):
         raise ValueError(f"{prefix}.latent_noise_max: 必须在 [0, 1] 内")
     if settings["latent_noise_prob"] > 1:
         raise ValueError(f"{prefix}.latent_noise_prob: 必须在 [0, 1] 内")
-    if not 0 < settings["opacity_margin"] < 0.5:
-        raise ValueError(f"{prefix}.opacity_margin: 必须在 (0, 0.5) 内")
-    if not 0 < settings["opacity_init"] < 1:
-        raise ValueError(f"{prefix}.opacity_init: 必须在 (0, 1) 内")
+    bounds = settings["opacity_bounds"]
+    if (not isinstance(bounds, list) or len(bounds) != 2
+            or any(type(value) not in (int, float) or not math.isfinite(value) for value in bounds)
+            or not 0.5 < bounds[0] < bounds[1] < 1):
+        raise ValueError(f"{prefix}.opacity_bounds: 需要 (0.5, 1) 内的递增软边界")
+    if not bounds[0] <= settings["opacity_init"] <= bounds[1]:
+        raise ValueError(f"{prefix}.opacity_init: 必须位于 opacity_bounds 内")
+    schedule = settings["gs_grid_schedule"]
+    if not isinstance(schedule, dict) or set(schedule) != {"warmup_fraction", "full_prediction_fraction"}:
+        raise ValueError(f"{prefix}.gs_grid_schedule: 需要 warmup_fraction 与 full_prediction_fraction")
+    warmup = _finite_number(schedule["warmup_fraction"], f"{prefix}.gs_grid_schedule.warmup_fraction")
+    full = _finite_number(schedule["full_prediction_fraction"], f"{prefix}.gs_grid_schedule.full_prediction_fraction")
+    if not 0 <= warmup < full <= 1:
+        raise ValueError(f"{prefix}.gs_grid_schedule: 要求 0 <= warmup_fraction < full_prediction_fraction <= 1")
     if settings["ssim_weight"] > 1:
         raise ValueError(f"{prefix}.ssim_weight: 必须在 [0, 1] 内")
     if not 0 < settings["depth_near_m"] < settings["depth_far_m"]:

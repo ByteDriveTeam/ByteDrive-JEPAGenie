@@ -8,13 +8,14 @@
 
 from dataclasses import dataclass
 import math
+from itertools import product
 from time import perf_counter
 
 import torch
 from torch import nn
 from torch.nn import functional as F
 
-from .checks import validate_bounds, validate_cloud, validate_decode_bounds, validate_latent
+from .checks import validate_bounds, validate_cloud, validate_decode_bounds, validate_latent, validate_occupancy_selection
 from .sparse import (LOCAL_GEOM_DIM, RMSNorm, SerializedPointBlock, SparseBlock, SparseDownsample, flat_index,
                      grid_coordinates, local_geometry_features, max_by_index, mean_by_index, serialize_points,
                      voxel_coordinates)
@@ -124,7 +125,7 @@ def _record(device, start, name, profile):
 
 @dataclass
 class GaussianGrid:
-    """字段按 [B,X,Y,Z,K,...] 排列，中心和标准差以米计，旋转为世界系 6D 朝向。
+    """单帧字段按 [选中体素数,K,...] 排列，中心和标准差以米计，旋转为世界系 6D 朝向。
 
     color 为 SH 系数，semantic 为前景类概率。解码器用 rotation_orthonormal 标记已正交化的旋转。
     """
@@ -136,6 +137,7 @@ class GaussianGrid:
     color: torch.Tensor
     semantic: torch.Tensor
     rotation_orthonormal: bool = False
+    opacity_logits: torch.Tensor | None = None
 
 
 @dataclass
@@ -143,7 +145,7 @@ class DecoderOutput:
     """占用 logits 从最粗到最细排列，形状为 [B,X,Y,Z]。"""
 
     occupancy: tuple
-    gaussians: GaussianGrid
+    gaussians: tuple[GaussianGrid, ...]
 
 
 class FuseBlock(nn.Module):
@@ -178,7 +180,7 @@ class PointCloudAutoencoder(nn.Module):
     """仅用 RGB 点云学习逐体素 RMS 归一化的稠密 latent。"""
 
     # 离线缓存按推理编码实现区分分片。
-    encoding_revision = 5
+    encoding_revision = 6
 
     def __init__(self, settings):
         super().__init__()
@@ -225,16 +227,22 @@ class PointCloudAutoencoder(nn.Module):
         self.occupancy = nn.ModuleList(nn.Conv3d(c, 1, 1) for c in channels)
         self.sh_degree = settings["sh_degree"]
         self.semantic_classes = settings["semantic_classes"]
-        self.opacity_margin = settings["opacity_margin"]
+        self.gaussians_per_voxel = settings["gaussians_per_voxel"]
         self.gaussian_channels = gaussian_channels(self.sh_degree, self.semantic_classes)
-        self.splat_hidden = nn.Conv3d(channels[-1], channels[-1], 1)
-        self.splat_head = nn.Conv3d(channels[-1], settings["gaussians_per_voxel"] * self.gaussian_channels, 1)
-        # 偏置初始化为低正不透明度，防止冷启动时全量不透明墙遮挡梯度或被 gsplat 直接剔除。
-        opacity_prob = (settings["opacity_init"] + self.opacity_margin) / (1.0 + 2.0 * self.opacity_margin)
+        self.splat_hidden = nn.Linear(channels[-1], channels[-1])
+        self.splat_head = nn.Linear(channels[-1], self.gaussians_per_voxel * self.gaussian_channels)
+        opacity_prob = 2 * settings["opacity_init"] - 1
         opacity_bias = math.log(opacity_prob / (1.0 - opacity_prob))
         with torch.no_grad():
-            self.splat_head.bias.zero_()
-            self.splat_head.bias.view(-1, self.gaussian_channels)[:, 12].fill_(opacity_bias)
+            bias = self.splat_head.bias.view(self.gaussians_per_voxel, self.gaussian_channels)
+            weight = self.splat_head.weight.view(self.gaussians_per_voxel, self.gaussian_channels, -1)
+            bias.zero_()
+            bias[:, 12].fill_(opacity_bias)
+            weight[:, 12].zero_()
+            if self.gaussians_per_voxel == 8:
+                # 在体素的八个八分区初始化，减少冷启动时的投影重叠。
+                bias[:, :3] = bias.new_tensor(list(product((-1, 1), repeat=3))) * math.atanh(1 / 6)
+                weight[:, :3].zero_()
         self._decode_impl = self._decode_tensors
 
     def _init_voxel_centers(self):
@@ -331,7 +339,7 @@ class PointCloudAutoencoder(nn.Module):
 
         self._decode_impl = compile_callable(self._decode_tensors, dynamic=dynamic)
 
-    def _decode_tensors(self, latent, bounds):
+    def _decode_tensors(self, latent):
         features = F.gelu(self.decoder_input(latent))
         occupancy = []
         for level, (refine, norm, head) in enumerate(zip(self.refine, self.decoder_norm, self.occupancy)):
@@ -340,16 +348,25 @@ class PointCloudAutoencoder(nn.Module):
             features = refine(features)
             features = norm(features.movedim(1, -1)).movedim(-1, 1)
             occupancy.append(head(features)[:, 0].to(head.weight.dtype))
+        return tuple(occupancy), features
+
+    def _decode_gaussians(self, features, bounds, selected):
         size = self.sizes[0]
+        voxel_count = math.prod(size)
+        keys = selected.flatten().nonzero(as_tuple=True)[0]
+        batch_ids, voxel_ids = keys // voxel_count, keys % voxel_count
+        offsets = torch.searchsorted(keys, torch.arange(len(bounds) + 1, device=keys.device) * voxel_count)
+        counts = offsets.diff().tolist()
         with torch.autocast(features.device.type, enabled=False):
+            features = features.flatten(2).transpose(1, 2)[batch_ids, voxel_ids]
             features = features.to(self.splat_head.weight.dtype)
             hidden = F.gelu(self.splat_hidden(features))
-            raw = self.splat_head(hidden).movedim(1, -1).unflatten(-1, (-1, self.gaussian_channels))
+            raw = self.splat_head(hidden).unflatten(-1, (self.gaussians_per_voxel, self.gaussian_channels))
         dtype = torch.promote_types(torch.float32, torch.promote_types(raw.dtype, bounds.dtype))
         bounds = bounds.to(device=raw.device, dtype=dtype)
         geometry = raw[..., :12].to(dtype)
         centers = self.decoder_centers_fp64 if dtype == torch.float64 else self.decoder_centers_fp32
-        anchor = centers.reshape(*size, 1, 3)
+        anchor = centers[voxel_ids, None]
         offset = geometry[..., :3].tanh()
         # 避免饱和的 tanh 因体素边界取整落入两格之外。
         radius = 3 / anchor.new_tensor(size) - 4 * torch.finfo(anchor.dtype).eps
@@ -358,40 +375,42 @@ class PointCloudAutoencoder(nn.Module):
         right = (1 - anchor).minimum(radius)
         fractions = (anchor + offset * torch.where(offset < 0, left, right) + 1) * 0.5
         lower, upper = bounds.unbind(dim=1)
-        center = torch.lerp(lower[:, None, None, None, None], upper[:, None, None, None, None], fractions)
-        edge = shortest_voxel_edge(upper - lower, size).reshape(-1, 1, 1, 1, 1, 1)
+        center = torch.lerp(lower[batch_ids, None], upper[batch_ids, None], fractions)
+        edge = shortest_voxel_edge(upper - lower, size)[batch_ids, None, None]
         scale = 0.05 * edge + 0.70 * edge * geometry[..., 3:6].sigmoid()
         rotation = orthonormalize_6d(geometry[..., 6:12])
-        margin = self.opacity_margin
-        shifted_opacity = (1.0 + 2.0 * margin) * raw[..., 12].to(dtype).sigmoid() - margin
-        opacity = shifted_opacity.clamp(0.0, 1.0)
-        if self.training:
-            # 截断只影响前向，反向沿用未截断 sigmoid 的导数。
-            opacity = opacity.detach() + (shifted_opacity - shifted_opacity.detach())
+        opacity_logits = raw[..., 12].float()
+        opacity = 0.5 + 0.5 * opacity_logits.sigmoid()
         sh_count = (self.sh_degree + 1) ** 2
         sh_dim = 3 * sh_count
         color = raw[..., 13:13 + sh_dim].to(dtype).unflatten(-1, (sh_count, 3))
         semantic = F.softmax(raw[..., 13 + sh_dim:].to(dtype), dim=-1)
-        return tuple(occupancy), center, scale, rotation, opacity, color, semantic
+        fields = (center, scale, rotation, opacity, color, semantic, opacity_logits)
+        return tuple(GaussianGrid(*values[:6], rotation_orthonormal=True, opacity_logits=values[6])
+                     for values in zip(*(field.split(counts) for field in fields), strict=True))
 
-    def decode(self, latent, bounds):
-        """给定米制工作区 [B,2,3]，解码米制 3DGS 字段及四级占用 logits。"""
+    def decode(self, latent, bounds, *, gt_occupancy=None, use_predicted=None):
+        """解码四级占用及变长 3DGS 字段，训练时可按帧选择提供的真值网格。"""
         validate_latent(latent, self.decoder_input.in_channels, self.sizes[-1])
         validate_decode_bounds(bounds, latent.shape[0])
-        occupancy, center, scale, rotation, opacity, color, semantic = self._decode_impl(latent, bounds)
-        return DecoderOutput(occupancy, GaussianGrid(center, scale, rotation, opacity, color, semantic,
-                                                     rotation_orthonormal=True))
+        validate_occupancy_selection(latent, self.sizes[0], gt_occupancy, use_predicted)
+        occupancy, features = self._decode_impl(latent)
+        selected = occupancy[-1].detach() > 0
+        if gt_occupancy is not None:
+            selected = (gt_occupancy if use_predicted is None else
+                        torch.where(use_predicted[:, None, None, None], selected, gt_occupancy))
+        return DecoderOutput(occupancy, self._decode_gaussians(features, bounds, selected))
 
     def render(self, decoded, viewmats, Ks, width, height, *, item=0, near_plane=None, far_plane=None, backend="auto"):
-        """从解码出的 GaussianGrid 按精确 opacity > 0 渲染多视角 RGB、期望深度与语义概率。"""
+        """把选中帧的全部 GS 提交相机投影，渲染 RGB、期望深度与语义概率。"""
         from .renderer import render_gaussians
 
-        gs = decoded.gaussians
+        gs = decoded.gaussians[item]
         near = self.settings["depth_near_m"] if near_plane is None else near_plane
         far = self.settings["depth_far_m"] if far_plane is None else far_plane
         return render_gaussians(
-            gs.center[item], gs.scale[item], gs.rotation[item], gs.opacity[item],
-            gs.color[item], gs.semantic[item], viewmats, Ks, width, height,
+            gs.center, gs.scale, gs.rotation, gs.opacity,
+            gs.color, gs.semantic, viewmats, Ks, width, height,
             sh_degree=self.sh_degree, near_plane=near, far_plane=far, backend=backend,
-            rotation_orthonormal=gs.rotation_orthonormal,
+            rotation_orthonormal=gs.rotation_orthonormal, all_active=True,
         )

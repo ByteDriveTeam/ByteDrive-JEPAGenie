@@ -9,18 +9,18 @@ world3d:
   frame_hz: 10  # 记录物理状态和 robot/ 数组的频率
   record_robot_arrays: true  # 归档双臂动作、末端状态与指腹接触力
   limits:
-    cloth: {duration_s: 30.0}  # 单回合仿真时长上限，提前成功时结束
+    cloth: {duration_s: 60.0}  # 单回合仿真时长上限，提前成功时结束
   point_cloud:
     mode: depth  # 反投影五路临时 RGB-D，保存 XYZ 与逐点 RGB
     depth_every: 1  # 每个状态帧采样一次，即 10 Hz，末帧补采
     cameras: [overhead, front_left, front_right, wrist_left, wrist_right]
   # 2 Hz 归档五路 RGB、深度与语义分割（与 4 小时训练预设 frame_stride: 5 对齐）。
   cameras:
-    overhead: {modalities: [rgb, depth, seg_semantic], every: 5}
-    front_left: {modalities: [rgb, depth, seg_semantic], every: 5}
-    front_right: {modalities: [rgb, depth, seg_semantic], every: 5}
-    wrist_left: {modalities: [rgb, depth, seg_semantic], every: 5}
-    wrist_right: {modalities: [rgb, depth, seg_semantic], every: 5}
+    overhead: {modalities: [rgb, depth, seg_semantic], every: 1}
+    front_left: {modalities: [rgb, depth, seg_semantic], every: 1}
+    front_right: {modalities: [rgb, depth, seg_semantic], every: 1}
+    wrist_left: {modalities: [rgb, depth, seg_semantic], every: 1}
+    wrist_right: {modalities: [rgb, depth, seg_semantic], every: 1}
   quotas:
     expert: 1
     expert_seconds: 6300

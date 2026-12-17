@@ -413,11 +413,12 @@ world3d_encoder_decoder:
   grid_size: [48, 48, 24]
   latent_channels: 96
   position_bands: 4
-  gaussians_per_voxel: 32
+  gaussians_per_voxel: 8  # 每个被选中的最细体素生成的 GS 数
   sh_degree: 1  # 球谐阶数（0..3），每 Gaussian 颜色通道为 3*(sh_degree+1)^2
   semantic_classes: 4  # 前景语义类别数（table/left_arm/right_arm/object）；背景由 1-alpha 给出
-  opacity_margin: 0.05  # 平移缩放 sigmoid 的界外余量，截断至 [0,1] 后可精确输出 0 与 1
-  opacity_init: 0.05  # splat_head 不透明度初始偏置对应的初始不透明度
+  opacity_init: 0.52  # 0.5 + 0.5 * sigmoid(logit) 的初值
+  opacity_bounds: [0.505, 0.999]  # 在 logit 空间惩罚超出软边界的部分
+  gs_grid_schedule: {warmup_fraction: 0.10, full_prediction_fraction: 0.40}  # 逐帧从真值占用过渡到预测
   data: output/3dworldsimulator
   output: output/training/3dws-encoder-decoder
   device: auto
@@ -457,11 +458,11 @@ world3d_encoder_decoder:
   depth_smooth_l1_beta: 0.01  # 对数深度 Smooth L1 转入线性区的阈值，约 1% 相对深度误差
   occupancy_focal_gamma: 2.0  # 四级占用 Focal 调制指数；0.0 退化为类别平衡 BCE
   occupancy_dice_weight: 0.5  # 非空占用层叠加的 Soft Dice 权重；0.0 关闭
-  loss_weights: {rgb: 1.0, depth: 0.10, seg: 0.05, occupancy: 0.15, opacity: 0.01, consistency: 0.1}
+  loss_weights: {rgb: 1.0, depth: 0.10, coverage: 0.05, seg: 0.05, occupancy: 0.15, opacity_bounds: 0.001, consistency: 0.1}
   loss_curriculum:
     ramp_fraction: 0.2  # 前 20% 计划优化步由起始倍率余弦过渡至 1.0；0.0 关闭课程
-    start_scales: {occupancy: 0.75, rgb: 0.5, depth: 0.125, seg: 0.5, opacity: 0.0}  # 降低初期深度权重，逐步引入稀疏正则
-  grad_norm_log_every: 50  # 0 关闭；按优化步周期（含第 1 步）记录归约后裁剪前梯度 L2 范数和单帧不透明度
+    start_scales: {occupancy: 0.75, rgb: 0.5, depth: 0.125, seg: 0.5}  # 降低初期深度权重
+  grad_norm_log_every: 50  # 0 关闭；按优化步周期（含第 1 步）记录归约后裁剪前梯度 L2 范数
 
 # 3DWS 预测器。离线编码和训练分别指定 Encoder 权重与缓存 manifest。
 world3d_world_model:

@@ -136,17 +136,17 @@
 - `data/world3d/__init__.py` — 导出 3DWS 回合划分、点云帧读取与多视角渲染帧读取接口。
 - `data/world3d/point_clouds.py` — 发现并划分完整点云与多视角回合，按训练索引选相机后读取、重映射语义及重采样对齐视图。
 - `src/model/world3d/__init__.py` — 标识 3DWS 模型包。
-- `src/model/world3d/encoder_decoder/__init__.py` — 导出点云自编码器、3DGS 渲染器及稠密解码结果。
+- `src/model/world3d/encoder_decoder/__init__.py` — 导出点云自编码器、3DGS 渲染器及稀疏解码结果。
 - `src/model/world3d/encoder_decoder/checks/__init__.py` — 校验点云、latent 与编解码工作区输入。
 - `src/model/world3d/encoder_decoder/sparse.py` — 实现双序 3D 莫顿序列化、10 维无特征分解局部几何特征、序列化局部注意力块、可复用稀疏规则表及体素池化和降采样。
-- `src/model/world3d/encoder_decoder/model.py` — 打包编码变长点云、使用可学习空体素填充并生成逐体素 RMSNorm latent，经四级占用解码与逐体素 MLP 输出具正交 6D 旋转、STE 不透明度、SH 颜色与语义概率的 3DGS 场，并缓存最粗及最细体素中心。
-- `src/model/world3d/encoder_decoder/renderer.py` — 按需恢复训练不透明度，投影剔除后求值 SH，并用 gsplat 或纯 PyTorch EWA 渲染 RGB、统一低覆盖掩码的期望深度与语义概率。
-- `src/model/world3d/encoder_decoder/losses.py` — 计算 3DGS 逐类等权 RGB、alpha 调制的前景逐类深度与无饱和截断的语义损失、辅助损失、前景 PSNR 与逐类 IoU 统计，以及解码前潜空间去噪扰动。
+- `src/model/world3d/encoder_decoder/model.py` — 打包编码变长点云并生成逐体素 RMSNorm latent，经四级占用解码选择最细体素并生成稀疏 3DGS。
+- `src/model/world3d/encoder_decoder/renderer.py` — 投影选中的 GS，用 gsplat 或纯 PyTorch EWA 渲染 RGB、期望深度与语义概率。
+- `src/model/world3d/encoder_decoder/losses.py` — 计算逐类 RGB、深度、语义、覆盖和不透明度软边界监督，汇总渲染指标并提供解码前潜空间扰动。
 - `src/training/world3d/__init__.py` — 标识 3DWS 训练组件包。
 - `src/training/world3d/encoder_decoder/__init__.py` — 导出点云自编码器训练、设备选择和检查点加载接口。
 - `src/training/world3d/encoder_decoder/cloud_batches.py` — 管理点云分块混洗和分布式采样，为预取提供相机选择索引并按分辨率打包监督张量。
-- `src/training/world3d/encoder_decoder/engine.py` — 管理相机监督、分视图反传和归约、训练精度、rank 0 裁剪前梯度诊断、评估指标及游标恢复。
-- `tests/world3d/test_encoder_decoder.py` — 验证 3DWS 编解码、可见配对 SH、期望深度低覆盖掩码、相机选择与批量传输、逐类深度/RGB/语义监督、饱和梯度保留、分视图反传、精度策略、梯度诊断及 v13 确定性 CPU 续训。
+- `src/training/world3d/encoder_decoder/engine.py` — 管理真值到预测的网格过渡、相机监督、分视图反传、分布式归约、精度策略及游标恢复。
+- `tests/world3d/test_encoder_decoder.py` — 验证稀疏 GS、网格过渡、深度覆盖与双侧覆盖梯度、分视图反传、精度策略及 v14 精确续训。
 
 ## 3DWS 动作条件预测器
 
@@ -209,7 +209,7 @@
 
 - `Doc/models/meanflow-architecture.md` — 说明 MeanFlow v3 的骨干、局部编码、遮蔽、采样和训练损失。
 - `Doc/models/meanflow-training.md` — 说明训练窗口、离线标准化、精度退火、检查点与验证命令。
-- `Doc/models/3dws-autoencoder-reference.md` — 记录 v16 自编码器的 96 通道 latent、GS 解码与投影剔除、相机预读抽样、训练目标 v12 及评估契约。
+- `Doc/models/3dws-autoencoder-reference.md` — 记录 v17 自编码器的 latent、稀疏 GS 解码、网格过渡、训练目标 v14 与评估契约。
 - `Doc/models/3dws-predictor-reference.md` — 记录预测器的全时空注意力、架构配置、两级记忆、帧差加权和流式训练契约。
 
 ## 性能报告技术文档

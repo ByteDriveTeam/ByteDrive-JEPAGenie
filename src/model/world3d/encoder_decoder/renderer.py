@@ -17,7 +17,6 @@ from torch.nn import functional as F
 
 
 _ALPHA_THRESHOLD = 1.0 / 255.0
-_OPACITY_RECOVERY_FLOOR = 2.5 * _ALPHA_THRESHOLD  # 给投影到像素中心时的衰减留余量
 _MAX_ALPHA = 0.999
 _EPS2D = 0.3
 _DEPTH_ALPHA_MIN = 1e-6
@@ -212,7 +211,7 @@ def _rasterize_gsplat(means, quats, scales, opacities, active, sh, semantic, vie
         **camera_args,
     )
     offsets = isect_offset_encode(intersections, cams, tile_width, tile_height)
-    source_ids = active[gaussian_ids]
+    source_ids = gaussian_ids if active is None else active[gaussian_ids]
     rgb = _visible_colors(sh, means, viewmats, camera_ids, gaussian_ids, sh_degree, source_ids)
     features = torch.cat((rgb, semantic[source_ids].float(), depths[:, None]), dim=-1)
     visible_opacities = opacities[gaussian_ids]
@@ -302,7 +301,7 @@ def _rasterize_torch(means, rotmats, scales, opacities, active, sh, semantic, vi
     cam_ids = torch.arange(num_cams, device=device)[:, None]
     visible_cameras, visible_columns = on_screen[cam_ids, order].nonzero(as_tuple=True)
     visible_gaussians = order[visible_cameras, visible_columns]
-    source_ids = active[visible_gaussians]
+    source_ids = visible_gaussians if active is None else active[visible_gaussians]
     rgb = _visible_colors(sh, means, viewmats, visible_cameras, visible_gaussians, sh_degree, source_ids)
     features = F.pad(torch.cat((rgb, semantic[source_ids].float()), dim=-1), (0, 0, 1, 0))
     # 索引 0 对应透射率批处理中的填充槽。
@@ -352,24 +351,14 @@ def _rasterize_torch(means, rotmats, scales, opacities, active, sh, semantic, vi
 
 
 def render_gaussians(center, scale, rotation, opacity, color, semantic, viewmats, Ks, width, height,
-                     *, sh_degree, near_plane=0.01, far_plane=3.0, backend="auto", recovery_voxels=None,
+                     *, sh_degree, near_plane=0.01, far_plane=3.0, backend="auto", all_active=False,
                      rotation_orthonormal=False):
-    """渲染活跃 Gaussian。rotation_orthonormal 要求 6D 旋转已由两根正交单位轴组成。
-
-    训练可用布尔占用网格 recovery_voxels [X,Y,Z] 恢复重建梯度。
-    """
+    """渲染 Gaussian。解码器保证 all_active 路径只传入已选中的槽位。"""
     from .model import rotation_matrix
 
     device_type = center.device.type
     with torch.autocast(device_type, enabled=False):
         opacity = opacity.float()
-        if recovery_voxels is not None:
-            if opacity.ndim != 4 or recovery_voxels.shape != opacity.shape[:-1] or recovery_voxels.dtype != torch.bool:
-                raise ValueError("recovery_voxels 必须是与 opacity [X,Y,Z,K] 对齐的布尔占用网格")
-            # 训练前向只提升占用体素，反向保留对原始解码不透明度的梯度。
-            original = opacity.detach()
-            floored = torch.where(recovery_voxels[..., None], original.clamp_min(_OPACITY_RECOVERY_FLOOR), original)
-            opacity = floored + (opacity - original)
         if center.ndim > 2:
             center = center.flatten(0, -2)
             scale = scale.flatten(0, -2)
@@ -381,15 +370,17 @@ def render_gaussians(center, scale, rotation, opacity, color, semantic, viewmats
         viewmats = viewmats.float()
         Ks = Ks.float()
 
-        active = (opacity > 0.0).nonzero(as_tuple=True)[0]
-        if not active.numel():
+        active = None if all_active else (opacity > 0.0).nonzero(as_tuple=True)[0]
+        if not opacity.numel() or (active is not None and not active.numel()):
             return _empty_views((len(viewmats), height, width), semantic.shape[-1],
                                 center, scale, rotation, opacity, color, semantic)
 
-        means_a = center[active].float()
-        scales_a = scale[active].float()
-        opacities_a = opacity[active]
-        rotmats_a = rotation_matrix(rotation[active].float(), orthonormal=rotation_orthonormal)
+        if active is not None:
+            center, scale, opacity, rotation = (field[active] for field in (center, scale, opacity, rotation))
+        means_a = center.float()
+        scales_a = scale.float()
+        opacities_a = opacity
+        rotmats_a = rotation_matrix(rotation.float(), orthonormal=rotation_orthonormal)
 
         chosen = backend
         if chosen == "auto":

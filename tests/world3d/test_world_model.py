@@ -874,7 +874,7 @@ def test_prepare_cache_and_train_four_stages(tmp_path, monkeypatch):
     assert reused["windows_by_stage"] == [26, 26, 26, 8]
     path, manifest = load_manifest(prepared["manifest"])
     assert manifest["version"] == 4 and manifest["encoder"]["latent_channels"] == 96
-    assert manifest["encoder"]["encoding_revision"] == 5
+    assert manifest["encoder"]["encoding_revision"] == 6
     assert legacy_entry["shard"] not in {entry["shard"] for entry in manifest["episodes"]}
     _, legacy_manifest = load_manifest(legacy_path)
     with LatentWindows(root, legacy_manifest["episodes"], 1, latent_shape) as windows:
@@ -899,7 +899,7 @@ def test_prepare_cache_and_train_four_stages(tmp_path, monkeypatch):
         assert len(windows) == 4 and frames.shape[0] == 25 and actions.shape[0] == 17
         np.testing.assert_allclose(actions[-1], action_conditions(_command(25), _command(26), bounds))
     settings.update(manifest=prepared["manifest"], output=str(tmp_path / "stage1"), max_steps=1)
-    with pytest.raises(ValueError, match="encoding_revision: 5.*prepare-3dws-world-model"):
+    with pytest.raises(ValueError, match="encoding_revision: 6.*prepare-3dws-world-model"):
         train({**settings, "manifest": str(legacy_path)}, 1)
     Path(prepared["packed_cache"]).rename(tmp_path / "packed-before-training")
     first = train(settings, 1)

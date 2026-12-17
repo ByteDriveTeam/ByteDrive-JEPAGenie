@@ -32,9 +32,9 @@ from src.training.schedule import warmup_cosine
 from .cloud_batches import SAMPLING_KEYS, CloudOrder, cloud_loader
 
 
-VERSION = 16
+VERSION = 17
 INFERENCE_VERSIONS = (VERSION,)
-TRAINING_OBJECTIVE_VERSION = 13
+TRAINING_OBJECTIVE_VERSION = 14
 
 
 def select_device(name):
@@ -111,19 +111,14 @@ def _elapsed(device, start, name, profile):
         profile[name] = profile.get(name, 0.0) + perf_counter() - start
 
 
-@torch.no_grad()
-def _opacity_diagnostics(opacity, bias, gaussian_channels):
-    """统计解码场每体素的活跃数及所有槽位的不透明度偏置分位数。"""
-    counts = (opacity > 0).sum(dim=-1).flatten()
-    hist = torch.bincount(counts, minlength=opacity.shape[-1] + 1).tolist()
-    logits = bias.reshape(-1, gaussian_channels)[:, 12].float()
-    quantiles = torch.quantile(logits, logits.new_tensor([0.0, 0.1, 0.5, 0.9, 1.0])).tolist()
-    return {"active_gaussians_per_voxel": hist,
-            "opacity_bias_quantiles": dict(zip(("p0", "p10", "p50", "p90", "p100"), quantiles))}
+def _predicted_grid_probability(settings, step, total_steps):
+    schedule = settings["gs_grid_schedule"]
+    start, end = schedule["warmup_fraction"], schedule["full_prediction_fraction"]
+    return min(1.0, max(0.0, (step / total_steps - start) / (end - start)))
 
 
 def _step(model, targets, settings, profile=None, *, sample_weight=None, precision="fp32", forward=None,
-          loss_weights=None, overlap=False, opacity_diagnostics_out=None):
+          loss_weights=None, overlap=False, predicted_grid_probability=0.0):
     training = sample_weight is not None
     device = targets[0].xyz.device
     if forward is None:
@@ -133,6 +128,12 @@ def _step(model, targets, settings, profile=None, *, sample_weight=None, precisi
     start = perf_counter()
     inputs = [(target.normalized_xyz, target.input_rgb) for target in targets]
     bounds = torch.stack([target.bounds for target in targets])
+    grid_kwargs = {}
+    if training and predicted_grid_probability < 1.0:
+        grid_kwargs["gt_occupancy"] = torch.stack([target.occupied[-1] for target in targets])
+        if predicted_grid_probability > 0.0:
+            # 两份增强使用相同的逐帧网格来源。
+            grid_kwargs["use_predicted"] = torch.rand(len(targets), device=device) < predicted_grid_probability
     views = []
     for _ in range(2 if training else 1):
         clouds = [augmented_view(*data, settings) for data in inputs] if training else inputs
@@ -148,7 +149,7 @@ def _step(model, targets, settings, profile=None, *, sample_weight=None, precisi
         base_latent = latent.detach().requires_grad_(True) if training else latent
         decoder_latent = perturb_latent(base_latent, settings) if training else base_latent
         with torch.autocast(device.type, dtype=torch.bfloat16, enabled=precision == "bf16"):
-            outputs = forward("decode", decoder_latent, bounds)
+            outputs = forward("decode", decoder_latent, bounds, **grid_kwargs)
         _elapsed(device, start, "decode", profile)
         start = perf_counter()
         terms, metrics = reconstruction_terms(outputs, targets, settings, profile=profile, training=training)
@@ -156,10 +157,6 @@ def _step(model, targets, settings, profile=None, *, sample_weight=None, precisi
         _elapsed(device, start, "supervision", profile)
         start = perf_counter()
         if training:
-            if view_index == 0 and opacity_diagnostics_out is not None:
-                opacity_diagnostics_out.update(_opacity_diagnostics(
-                    outputs.gaussians.opacity[0], model.splat_head.bias, model.gaussian_channels
-                ))
             with forward.last_backward(0) if overlap and view_index == view_count - 1 else nullcontext():
                 (loss * (sample_weight / view_count)).backward()
             latent_grads.append(base_latent.grad)
@@ -325,7 +322,7 @@ def _train(settings, resume, run, lock, *, precision):
     optimizer = torch.optim.AdamW(adamw_param_groups(model, settings["weight_decay"]),
                                   lr=settings["learning_rate"])
     progress = {"epoch": 0, "cursor": 0, "step": 0, "totals": {}, "history": [], "elapsed": 0.0,
-                "partial_validation": None, "loss_weights": None, "grad_norms": None, "opacity_diagnostics": None}
+                "partial_validation": None, "loss_weights": None, "grad_norms": None}
     checkpoint_path = path if same_output else output / "last.pt"
     profile = {}
     limit = settings["max_steps"]
@@ -388,12 +385,12 @@ def _train(settings, resume, run, lock, *, precision):
                     group_count = min(effective, len(training) - progress["cursor"])
                     local_count = len(range(run.rank, group_count, run.size))
                     step_weights = scheduled_loss_weights(settings, progress["step"], total_steps)
+                    predicted_grid_probability = _predicted_grid_probability(settings, progress["step"], total_steps)
                     grad_log_every = settings["grad_norm_log_every"]
                     log_diagnostics = bool(
                         run.rank == 0 and grad_log_every
                         and (progress["step"] == 0 or (progress["step"] + 1) % grad_log_every == 0)
                     )
-                    step_opacity = {} if log_diagnostics else None
                     step_totals = {}
                     microbatches = ceil(local_count / batch_size)
                     optimizer.zero_grad(set_to_none=True)
@@ -406,7 +403,7 @@ def _train(settings, resume, run, lock, *, precision):
                                 sample_weight=len(targets) / group_count, precision=precision, forward=forward,
                                 loss_weights=step_weights,
                                 overlap=run.size > 1 and group_count == effective and micro_index + 1 == microbatches,
-                                opacity_diagnostics_out=step_opacity if micro_index == 0 else None,
+                                predicted_grid_probability=predicted_grid_probability,
                             )
                             _accumulate(step_totals, report, len(targets))
                             data_clock = perf_counter()
@@ -429,8 +426,6 @@ def _train(settings, resume, run, lock, *, precision):
                     scheduler.step()
                     optimizer.zero_grad(set_to_none=True)
                     progress.update(learning_rate=learning_rate, precision=precision, loss_weights=step_weights)
-                    if step_opacity:
-                        progress["opacity_diagnostics"] = {"step": progress["step"] + 1, **step_opacity}
                     progress["cursor"] += group_count
                     progress["step"] += 1
                     progress["elapsed"] += perf_counter() - clock
@@ -444,7 +439,8 @@ def _train(settings, resume, run, lock, *, precision):
                         totals, count = (progress["totals"], len(training)) if finished else (step_totals, group_count)
                         row = {"epoch": progress["epoch"] + 1, "step": progress["step"],
                                "learning_rate": learning_rate, "precision": precision, "loss_weights": step_weights,
-                               "grad_norms": progress["grad_norms"], "opacity_diagnostics": progress["opacity_diagnostics"],
+                               "grad_norms": progress["grad_norms"],
+                               "predicted_grid_probability": predicted_grid_probability,
                                "train": _global_metrics(totals, count, run), "validation": val}
                         archive_epoch = None
                         if finished:
@@ -482,7 +478,7 @@ def _train(settings, resume, run, lock, *, precision):
               "best_checkpoint": str(output / "best.pt") if (output / "best.pt").is_file() else None,
               "device": str(device), "world_size": run.size, "train": report, "validation": val,
               "loss_weights": progress.get("loss_weights"), "grad_norms": progress.get("grad_norms"),
-              "opacity_diagnostics": progress.get("opacity_diagnostics"),
+              "predicted_grid_probability": row.get("predicted_grid_probability"),
               "seconds": profile, "sampling": sampling, "compiled": compile_enabled}
     if device.type == "cuda":
         result.update(peak_allocated_bytes=torch.cuda.max_memory_allocated(device),

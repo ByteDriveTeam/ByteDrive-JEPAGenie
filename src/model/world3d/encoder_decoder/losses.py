@@ -36,6 +36,13 @@ def _safe_nll(prob, eps=_SEG_PROB_FLOOR):
     return torch.where(prob > eps, -safe.log(), -math.log(eps) + (eps - prob) / eps)
 
 
+def _opacity_bound_loss(logits, bounds):
+    """在 logit 上惩罚越界，保留 sigmoid 饱和时的梯度。"""
+    lower, upper = (math.log((value - 0.5) / (1 - value)) for value in bounds)
+    penalty = (lower - logits).relu().square() + (logits - upper).relu().square()
+    return penalty.sum() / max(1, logits.numel())
+
+
 class RenderTargets:
     """保存干净点云的四级占用标签及对齐的多视角渲染监督真值。"""
 
@@ -134,7 +141,6 @@ def reconstruction_terms(decoded, targets, settings, profile=None, *, training=F
                          camera_indices=None):
     """计算多视角损失及逐帧平均统计，带下划线的统计量用于跨批次汇总。"""
     del profile
-    fields = decoded.gaussians
     gamma = settings["occupancy_focal_gamma"]
     dice_weight = settings["occupancy_dice_weight"]
     metrics = {}
@@ -160,13 +166,14 @@ def reconstruction_terms(decoded, targets, settings, profile=None, *, training=F
     ssim_w = float(settings["ssim_weight"])
     sh_degree = int(settings["sh_degree"])
 
-    rgb_losses, depth_losses, seg_losses = [], [], []
+    rgb_losses, depth_losses, seg_losses, coverage_losses, opacity_losses = [], [], [], [], []
     psnrs, depth_maes, seg_accs = [], [], []
+    depth_stats = []
     foreground_errors, foreground_values = [], []
     seg_intersections, seg_unions = [], []
-    class_ids = torch.arange(len(_SEMANTIC_NAMES), device=fields.opacity.device)
+    class_ids = torch.arange(len(_SEMANTIC_NAMES), device=decoded.occupancy[-1].device)
 
-    for item, target in enumerate(targets):
+    for item, (target, fields) in enumerate(zip(targets, decoded.gaussians, strict=True)):
         views = target.views
         if views is None:
             raise ValueError("3DGS 渲染监督需要 RenderTargets.views")
@@ -187,12 +194,11 @@ def reconstruction_terms(decoded, targets, settings, profile=None, *, training=F
 
         num_cams, height, width, _ = cam_rgb.shape
         rendered = render_gaussians(
-            fields.center[item], fields.scale[item], fields.rotation[item],
-            fields.opacity[item], fields.color[item], fields.semantic[item],
+            fields.center, fields.scale, fields.rotation,
+            fields.opacity, fields.color, fields.semantic,
             viewmat, k_mat, width, height,
             sh_degree=sh_degree, near_plane=near, far_plane=far, backend=backend,
-            recovery_voxels=target.occupied[-1] if training else None,
-            rotation_orthonormal=fields.rotation_orthonormal,
+            rotation_orthonormal=fields.rotation_orthonormal, all_active=True,
         )
 
         class_masks = cam_seg[..., None] == class_ids
@@ -214,11 +220,21 @@ def reconstruction_terms(decoded, targets, settings, profile=None, *, training=F
             rgb_loss = (1.0 - ssim_w) * rgb_loss + ssim_w * ssim
         rgb_losses.append(rgb_loss)
 
+        foreground_depth = cam_valid & (cam_seg > 0)
+        coverage_mask = foreground_depth | (cam_seg == 0)
+        reference_masks = class_masks[..., 1:] & foreground_depth[..., None]
+        reference_counts = reference_masks.sum(dim=(0, 1, 2))
+        coverage_counts = torch.cat(((cam_seg == 0).sum().reshape(1), reference_counts))
+        coverage_weights = _class_weights(coverage_counts)[cam_seg] * coverage_mask
+        coverage_error = (foreground_depth.to(rendered.alpha.dtype) - rendered.alpha).abs()
+        coverage_losses.append((coverage_error * coverage_weights).sum())
+
         depth_mask = (
-            cam_valid & (cam_seg > 0) & (rendered.alpha.detach() > _DEPTH_ALPHA_THRESHOLD)
+            foreground_depth & (rendered.alpha.detach() > _DEPTH_ALPHA_THRESHOLD)
             & (rendered.depth.detach() > 0.0)
         )
-        depth_counts = (class_masks[..., 1:] & depth_mask[..., None]).sum(dim=(0, 1, 2))
+        hit_masks = class_masks[..., 1:] & depth_mask[..., None]
+        depth_counts = hit_masks.sum(dim=(0, 1, 2))
         depth_class_weights = F.pad(_class_weights(depth_counts), (1, 0))
         depth_mask_f = depth_mask.to(rendered.depth.dtype)
         # 乘以分离的 alpha 权重精确抵消 expected_depth = acc_depth / alpha 反传中的 1/alpha 放大；
@@ -242,6 +258,10 @@ def reconstruction_terms(decoded, targets, settings, profile=None, *, training=F
         probs = torch.cat((bg_prob, rendered.semantic), dim=-1)
         target_prob = probs.gather(-1, cam_seg[..., None]).squeeze(-1)
         seg_losses.append((_safe_nll(target_prob) * pixel_weights).sum())
+        if training:
+            logits = fields.opacity_logits
+            opacity_losses.append(_opacity_bound_loss(logits, settings["opacity_bounds"])
+                                  if logits is not None else fields.opacity.sum() * 0.0)
 
         with torch.no_grad():
             squared_error = (rendered.rgb - scene_rgb).square()
@@ -252,6 +272,8 @@ def reconstruction_terms(decoded, targets, settings, profile=None, *, training=F
             foreground_values.append(foreground.sum() * squared_error.shape[-1])
             depth_diff = torch.where(depth_mask, (rendered.depth - cam_depth).abs(), rendered.depth.new_zeros(()))
             depth_maes.append(depth_diff.sum() / depth_mask.sum().clamp_min(1) * 1000.0)
+            depth_errors_mm = (depth_diff[..., None] * hit_masks).sum(dim=(0, 1, 2)).double() * 1000
+            depth_stats.append(torch.stack((reference_counts, depth_counts, depth_errors_mm)))
             predicted_seg = probs.argmax(-1)
             seg_accs.append((predicted_seg == cam_seg).float().mean())
             predicted_masks = predicted_seg[..., None] == class_ids
@@ -261,15 +283,28 @@ def reconstruction_terms(decoded, targets, settings, profile=None, *, training=F
     totals = {
         "rgb": torch.stack(rgb_losses).mean(),
         "depth": torch.stack(depth_losses).mean(),
+        "coverage": torch.stack(coverage_losses).mean(),
         "seg": torch.stack(seg_losses).mean(),
         "occupancy": torch.stack(occupancies).mean(),
-        "opacity": fields.opacity.float().abs().mean(),
     }
+    if training:
+        totals["opacity_bounds"] = torch.stack(opacity_losses).mean()
     with torch.no_grad():
-        metrics["active_gaussian_fraction"] = (fields.opacity > 0.0).float().mean()
+        metrics["generated_voxels"] = class_ids.new_tensor(
+            sum(fields.opacity.shape[0] for fields in decoded.gaussians), dtype=torch.float64
+        ) / batch_size
+        metrics["generated_gaussians"] = class_ids.new_tensor(
+            sum(fields.opacity.numel() for fields in decoded.gaussians), dtype=torch.float64
+        ) / batch_size
         metrics["rgb_psnr"] = sum(psnrs) / batch_size
         metrics["depth_mae_mm"] = sum(depth_maes) / batch_size
         metrics["seg_acc"] = sum(seg_accs) / batch_size
+        depth_sums = torch.stack(depth_stats).mean(dim=0)
+        depth_sums = torch.cat((depth_sums.sum(dim=1, keepdim=True), depth_sums), dim=1)
+        for index, name in enumerate(("all", *FOREGROUND_SEMANTIC_NAMES)):
+            metrics[f"_depth_reference_{name}"], metrics[f"_depth_hits_{name}"], metrics[f"_depth_error_mm_{name}"] = (
+                depth_sums[:, index].unbind()
+            )
         metrics["_foreground_squared_error"] = sum(foreground_errors) / batch_size
         metrics["_foreground_rgb_values"] = sum(foreground_values).double() / batch_size
         intersections = sum(seg_intersections).double() / batch_size
@@ -281,7 +316,7 @@ def reconstruction_terms(decoded, targets, settings, profile=None, *, training=F
 
 
 def summarize_render_metrics(report):
-    """就地将已汇总的渲染统计转换为前景 PSNR 和逐类 IoU，零分母返回 None。"""
+    """从全局累计量计算前景 PSNR、逐类 IoU 与深度覆盖和命中误差。"""
     error = report.pop("_foreground_squared_error")
     rgb_values = report.pop("_foreground_rgb_values")
     report["rgb_psnr_foreground"] = -10.0 * math.log10(max(error / rgb_values, 1e-8)) if rgb_values else None
@@ -289,6 +324,13 @@ def summarize_render_metrics(report):
         intersection = report.pop(f"_seg_intersection_{name}")
         union = report.pop(f"_seg_union_{name}")
         report[f"seg_iou_{name}"] = intersection / union if union else None
+    for name in ("all", *FOREGROUND_SEMANTIC_NAMES):
+        reference = report.pop(f"_depth_reference_{name}")
+        hits = report.pop(f"_depth_hits_{name}")
+        error_mm = report.pop(f"_depth_error_mm_{name}")
+        suffix = "" if name == "all" else f"_{name}"
+        report[f"depth_coverage{suffix}"] = hits / reference if reference else None
+        report[f"depth_hit_mae_mm{suffix}"] = error_mm / hits if hits else None
     return report
 
 

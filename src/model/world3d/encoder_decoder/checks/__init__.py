@@ -44,3 +44,16 @@ def validate_bounds(bounds, batch_size, name="工作区"):
 def validate_decode_bounds(bounds, batch_size):
     """Decoder 为每个样本接收一组有效的米制工作区边界。"""
     validate_bounds(bounds, batch_size, "Decoder 工作区")
+
+
+def validate_occupancy_selection(latent, size, gt_occupancy, use_predicted):
+    """校验同设备的逐帧选网格掩码。"""
+    batch = latent.shape[0]
+    if gt_occupancy is not None and (
+            gt_occupancy.shape != (batch, *size) or gt_occupancy.dtype != torch.bool
+            or gt_occupancy.device != latent.device):
+        raise ValueError("gt_occupancy 须为与 latent 同设备的布尔张量 [B,X,Y,Z]")
+    if use_predicted is not None and (
+            gt_occupancy is None or use_predicted.shape != (batch,) or use_predicted.dtype != torch.bool
+            or use_predicted.device != latent.device):
+        raise ValueError("use_predicted 需要 gt_occupancy 及与 latent 同设备的布尔张量 [B]")
