@@ -414,6 +414,7 @@ def test_memory_gate_bias_spans_timescales_and_retains_long_horizon():
     settings = {**load_config()["world3d_world_model"], "layers": 2}
     dim = settings["dim"]
     memory = WorldModel(settings, 8, (1, 1, 1)).blocks[1].memory
+    assert HIGH_MEMORY_TIMESCALE == (8.0, 64.0)
     torch.testing.assert_close(memory.low_gate.bias, _memory_gate_bias(dim, LOW_MEMORY_TIMESCALE))
     torch.testing.assert_close(memory.high_gate.bias, _memory_gate_bias(dim, HIGH_MEMORY_TIMESCALE))
     assert (memory.low_gate.bias[:-1] > memory.low_gate.bias[1:]).all()
@@ -427,17 +428,15 @@ def test_memory_gate_bias_spans_timescales_and_retains_long_horizon():
     torch.testing.assert_close(low_retained[0, -1, 0], (-7.0 / low_tau).exp(), atol=1e-5, rtol=1e-5)
     assert low_retained[0, -1, 0, -1].item() > 0.40
 
-    high_logits = memory.high_gate.bias.view(1, 1, 1, dim).expand(1, 300, 1, dim)
+    high_logits = memory.high_gate.bias.view(1, 1, 1, dim).expand(1, 64, 1, dim)
     high_retained = _memory_scan(high_logits, torch.zeros_like(high_logits), torch.ones(1, 1, dim))
     high_tau = torch.linspace(torch.tensor(HIGH_MEMORY_TIMESCALE[0]).log(),
                                torch.tensor(HIGH_MEMORY_TIMESCALE[1]).log(), dim).exp()
-    for step in (8, 30, 100, 300):
+    for step in (8, 16, 32, 64):
         torch.testing.assert_close(high_retained[0, step - 1, 0], (-float(step) / high_tau).exp(),
                                    atol=1e-4, rtol=1e-4)
     assert high_retained[0, 7, 0, 0].item() == pytest.approx(float(torch.tensor(-1.0).exp()), rel=1e-4)
-    assert high_retained[0, 29, 0, -1].item() > 0.90
-    assert high_retained[0, 99, 0, -1].item() > 0.70
-    assert high_retained[0, 299, 0, -1].item() == pytest.approx(float(torch.tensor(-1.0).exp()), rel=1e-4)
+    assert high_retained[0, 63, 0, -1].item() == pytest.approx(float(torch.tensor(-1.0).exp()), rel=1e-4)
 
 
 def test_rejects_prior_action_layout(tmp_path):
