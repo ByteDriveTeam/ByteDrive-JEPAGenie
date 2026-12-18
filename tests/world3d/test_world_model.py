@@ -690,16 +690,48 @@ def test_four_chunk_stream_matches_continuous_rollout_then_resets_at_tail_and_ga
         torch.testing.assert_close(torch.cat([losses[block] for block in blocks], dim=1), expected)
 
 
+@pytest.mark.parametrize("horizon", (8, 16))
+def test_training_streams_overlap_and_keep_separate_rollout_state(horizon):
+    dataset = _SyntheticStream([(0, 0, 70), (0, 90, 17)])
+    schedule = StreamSchedule(dataset.runs, horizon, 2, chunks_per_stream=4,
+                              start_stride=engine.TRAINING_START_STRIDE)
+    device = torch.device("cpu")
+    model = _StreamPredictor()
+    active, start_steps = {}, {}
+    for group in schedule.groups(7):
+        _, active = stream_group(model, dataset, group, active, 1, device, "fp32", 8,
+                                 teacher_forcing=False, dynamic_voxel_alpha=4.0)
+        for lane, chunk in group.items():
+            if not chunk.age:
+                start_steps[chunk.start] = chunk.steps
+            if chunk.continues:
+                memory, _, baseline, _ = active[lane]
+                assert memory[0].item() == chunk.age + chunk.steps
+                assert baseline.item() == chunk.start - chunk.age + 7
+    assert sorted(start_steps) == [*range(0, 70, 4), *range(90, 107, 4)]
+    assert [start_steps[start] for start in (0, 4, 8)] == [horizon] * 3
+    assert start_steps[68] == 2 and start_steps[106] == 1
+    assert active == {}
+    assert all(start + steps <= (70 if start < 90 else 107) for _, start, steps, _ in dataset.reads)
+    histories = [start for _, start, _, include_history in dataset.reads if include_history]
+    assert sorted(histories) == sorted(start_steps)
+    for start in (0, 4, 8):
+        frames, actions = dataset.read_chunk(0, start, horizon)
+        np.testing.assert_array_equal(frames[:9].reshape(-1), np.arange(start, start + 9))
+        np.testing.assert_array_equal(actions[:, 0, 0], np.arange(start + 7, start + 7 + horizon))
+
+
 def test_long_evaluation_reports_only_available_contiguous_steps():
-    dataset = _SyntheticStream([(0, 0, 305), (0, 320, 282), (1, 0, 110), (2, 0, 97)])
+    dataset = _SyntheticStream([(0, 0, 70), (0, 90, 55), (1, 0, 32), (2, 0, 16), (3, 0, 15)])
     settings = load_config()["world3d_world_model"]
     model = _StreamPredictor()
     metrics = _evaluate_long(model, dataset, 2, torch.device("cpu"), "fp32", settings)
-    assert {step: row["count"] for step, row in metrics.items()} == {"100": 2, "200": 1, "300": 1}
+    assert {step: row["count"] for step, row in metrics.items()} == {"16": 3, "32": 2, "64": 1}
     for step, row in metrics.items():
         assert row["copy_last"] == .5 * int(step) ** 2
         assert np.isfinite(row["loss"])
-    assert not any(start >= 320 or episode == 2 for episode, start, *_ in dataset.reads)
+    assert not any(start >= 90 or episode == 3 for episode, start, *_ in dataset.reads)
+    assert sum(steps for episode, _, steps, _ in dataset.reads if episode == 0) == 64
 
 
 def test_stage2_open_loop_sampling_and_feedback():
@@ -904,21 +936,33 @@ def test_prepare_cache_and_train_four_stages(tmp_path, monkeypatch):
     Path(prepared["packed_cache"]).rename(tmp_path / "packed-before-training")
     first = train(settings, 1)
     assert not first["latent_io"]["reused"]
+    assert first["train_windows"] == 9
     assert first["validation_windows"] == 3 and len(first["validation"]["per_step"]) == 8
     assert first["validation"]["per_step_counts"] == [3] * 4 + [2] * 4
+
+    old_schedule_checkpoint = tmp_path / "old-schedule.pt"
+    old_schedule = torch.load(first["checkpoint"], weights_only=True)
+    assert old_schedule.pop("training_start_stride") == 4
+    torch.save(old_schedule, old_schedule_checkpoint)
+    assert load_model(old_schedule_checkpoint, "cpu").encoder_sha256 == manifest["encoder"]["sha256"]
+    with pytest.raises(ValueError, match="训练流起点步长"):
+        train(settings, 1, resume=old_schedule_checkpoint)
+
     second = {**settings, "output": str(tmp_path / "stage2"), "max_steps": 2}
     with pytest.raises(ValueError, match="阶段迁移要求.*同架构"):
         train({**second, "no_rope_heads": 1}, 2, init_from=first["checkpoint"])
     interrupted = train({**second, "latent_residency": "mmap"}, 2, init_from=first["checkpoint"])
+    assert interrupted["train_windows"] == 9
     assert interrupted["latent_io"]["residency"] == "mmap"
     state = torch.load(interrupted["checkpoint"], weights_only=True)
-    assert state["ranks"][0]["streams"] and state["ranks"][0]["streams"][0][1:] == (None, None, None)
+    streams = state["ranks"][0]["streams"]
+    assert streams and all(stream[1:] == (None, None, None) for stream in streams.values())
     with pytest.raises(ValueError, match="续训要求.*模型"):
         train({**second, "no_rope_heads": 1}, 2, resume="latest")
     continued = train({**second, "max_steps": 4}, 2, resume="latest")
     assert continued["latent_io"]["residency"] == "ram"
     baseline = train({**second, "output": str(tmp_path / "baseline"), "max_steps": 4},
-                     2, init_from=first["checkpoint"])
+                     2, init_from=old_schedule_checkpoint)
     a, b = (torch.load(run["checkpoint"], weights_only=True) for run in (continued, baseline))
     assert a["version"] == b["version"] == 16
     assert {key: a["settings"][key] for key in architecture} == architecture
@@ -928,7 +972,7 @@ def test_prepare_cache_and_train_four_stages(tmp_path, monkeypatch):
     assert all(torch.equal(a["model"][key], b["model"][key]) for key in a["model"])
     assert all(torch.equal(a["online_model"][key], b["online_model"][key]) for key in a["online_model"])
     assert a["scheduler"] == b["scheduler"]
-    assert {int(value["step"]) for value in a["optimizer"]["state"].values()} == {3}
+    assert {int(value["step"]) for value in a["optimizer"]["state"].values()} == {4}
 
     legacy_checkpoint = tmp_path / "legacy-v15.pt"
     legacy_state = torch.load(first["checkpoint"], weights_only=True)
@@ -950,11 +994,14 @@ def test_prepare_cache_and_train_four_stages(tmp_path, monkeypatch):
         train({**second, "output": str(tmp_path / "resume-single-group")}, 2, resume=legacy_single_group)
     third_settings = {**settings, "output": str(tmp_path / "stage3")}
     partial = train(third_settings, 3, init_from=continued["checkpoint"])
+    assert partial["train_windows"] == 9
     state = torch.load(partial["checkpoint"], weights_only=True)
-    _, history, baseline, previous_target = state["ranks"][0]["streams"][0]
-    assert history.shape == (8, *latent_shape)
-    assert baseline.shape == previous_target.shape == latent_shape
-    assert not torch.equal(previous_target, baseline)
+    streams = state["ranks"][0]["streams"]
+    assert streams
+    for _, history, baseline, previous_target in streams.values():
+        assert history.shape == (8, *latent_shape)
+        assert baseline.shape == previous_target.shape == latent_shape
+        assert not torch.equal(previous_target, baseline)
     assert state["optimizer"]["param_groups"][0]["initial_lr"] == pytest.approx(1.5e-4)
     third = train({**third_settings, "max_steps": 0}, 3, resume="latest")
     third_baseline = train({**third_settings, "output": str(tmp_path / "stage3-baseline"), "max_steps": 0},
@@ -977,13 +1024,14 @@ def test_prepare_cache_and_train_four_stages(tmp_path, monkeypatch):
 
     with monkeypatch.context() as patch:
         patch.setattr(engine.EMA, "update", track_ema)
-        interrupted = train({**fourth_settings, "max_steps": 3}, 4, init_from=third["checkpoint"])
-        assert interrupted["epoch"] == 1 and caps == [1.0, 1.0, .2]
+        interrupted = train({**fourth_settings, "max_steps": 4}, 4, init_from=third["checkpoint"])
+        assert interrupted["train_windows"] == 6
+        assert interrupted["epoch"] == 1 and caps == [1.0, 1.0, 1.0, .2]
         for override in ({"min_lr_ratio": 0.0}, {"fp32_ema_decay": .3}, {"dynamic_voxel_alpha": 0.0}):
             with pytest.raises(ValueError, match="续训要求.*训练日程"):
                 train({**fourth_settings, **override}, 4, resume="latest")
         fourth = train({**fourth_settings, "max_steps": 0}, 4, resume="latest")
-        assert caps == [1.0, 1.0, .2, .2]
+        assert caps == [1.0, 1.0, 1.0, .2, .2, .2]
 
     fourth_baseline = train({**fourth_settings, "output": str(tmp_path / "stage4-baseline"), "max_steps": 0},
                             4, init_from=third["checkpoint"])
@@ -994,7 +1042,7 @@ def test_prepare_cache_and_train_four_stages(tmp_path, monkeypatch):
     completed_rows = [row for row in state["progress"]["history"] if not row.get("partial")]
     assert completed_rows == baseline["progress"]["history"]
     assert len(completed_rows) == 2
-    assert all(row["long_validation"].keys() == {"100", "200", "300"} for row in completed_rows)
+    assert all(row["long_validation"].keys() == {"16", "32", "64"} for row in completed_rows)
     assert state["optimizer"]["param_groups"][0]["initial_lr"] == pytest.approx(7.5e-5)
     assert state["optimizer"]["param_groups"][0]["lr"] == pytest.approx(3.75e-6)
     assert state["settings"]["min_lr_ratio"] == .05 and state["settings"]["fp32_ema_decay"] == .2

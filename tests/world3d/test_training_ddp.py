@@ -252,7 +252,7 @@ def test_distributed_ema_and_exact_resume(tmp_path):
             history = state["progress"]["history"]
             assert history[0]["partial"] and history[0]["step"] == 1
             assert [row for row in history if not row.get("partial")] == baseline["progress"]["history"]
-            assert state["progress"]["step"] == 6
+            assert state["progress"]["step"] == 18
             assert all(row["validation"]["per_step_counts"] == [2] * 8 for row in history)
 
             key = "validation_open_loop" if stage == 2 else "validation"

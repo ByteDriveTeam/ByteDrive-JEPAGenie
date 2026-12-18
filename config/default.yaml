@@ -487,7 +487,7 @@ world3d_world_model:
   latent_cache_dtype: auto  # auto 在 CUDA BF16 训练下以 FP16 存储/驻留，FP32 验证与退火回退精确 FP32 分片；也可设为 fp32/bf16/fp16
   latent_residency: auto  # auto 优先 CUDA，其次 RAM 和 mmap；host 从 RAM 开始；mmap 直接映射
   latent_ram_fraction: 0.5  # 可用于常驻 latent 的可用物理内存比例
-  stream_non_overlapping: false  # true 时流间跳过历史帧，使含 8 帧历史的完整流窗口严格非重叠
+  stream_non_overlapping: false  # 常规验证中，true 使包含 8 帧历史的完整流窗口互不重叠
   seed: 0
   epochs: 100  # 当前手动选择阶段的轮数
   batch_size: 2

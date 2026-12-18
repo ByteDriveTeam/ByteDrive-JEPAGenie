@@ -33,12 +33,14 @@ class Chunk(NamedTuple):
 class StreamSchedule:
     """平衡各批位置的块数，按种子重排每个位置内的独立流。"""
 
-    def __init__(self, runs, horizon, lanes, chunks_per_stream=None, *, non_overlapping=False):
+    def __init__(self, runs, horizon, lanes, chunks_per_stream=None, *, non_overlapping=False, start_stride=None):
         self.horizon = horizon
         segments = []
         for episode, start, length in runs:
             limit = length if chunks_per_stream is None else horizon * chunks_per_stream
             step = limit + HISTORY_FRAMES if (non_overlapping and chunks_per_stream is not None) else limit
+            if start_stride is not None:
+                step = start_stride
             for age in range(0, length, step):
                 segments.append((episode, start + age, min(limit, length - age)))
         self.lanes = [[] for _ in range(min(lanes, len(segments)))]

@@ -13,7 +13,7 @@ world3d_encoder_decoder:
 world3d_world_model:
   data: datasets_output/world3d-cloth-4h
   latent_cache_dtype: auto  # CUDA BF16 训练下以 FP16 存储与驻留，FP32 验证与尾部退火读取精确 FP32 分片
-  stream_non_overlapping: true  # 流间跳过 8 帧历史，使完整窗口严格非重叠
+  stream_non_overlapping: true  # 常规验证的完整流窗口互不重叠
   epochs: 20
   batch_size: 4
   accumulation_steps: 4

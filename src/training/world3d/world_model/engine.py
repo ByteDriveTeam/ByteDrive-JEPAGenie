@@ -39,9 +39,10 @@ VERSION = 16
 INFERENCE_VERSIONS = (15, VERSION)
 KIND = "world3d_world_model"
 MODEL_SETTINGS = ("layers", "rope_base", "dim", "heads", "ffn_mult", "film_hidden", "no_rope_heads")
+TRAINING_START_STRIDE = 4
 STAGE2_VALIDATION_STEPS = 16
 STAGE2_VALIDATION_WINDOWS = 32
-LONG_VALIDATION_STEPS = (100, 200, 300)
+LONG_VALIDATION_STEPS = (16, 32, 64)
 LONG_VALIDATION_EPISODES = 8
 
 
@@ -259,6 +260,7 @@ def _resume_contract(settings, stage, horizon, path, manifest, splits, run):
     if settings["fp32_epochs"][stage - 1] and settings["fp32_ema_decay"] < settings["ema_decay"]:
         runtime += ("fp32_ema_decay",)
     contract = {"settings": {key: settings[key] for key in (*MODEL_SETTINGS, *runtime)}, "stage": stage, "horizon": horizon,
+                "training_start_stride": TRAINING_START_STRIDE,
                 "encoder": manifest["encoder"], "manifest": path.stem, "device": run.device.type, "world_size": run.size,
                 "split": {name: [entry["shard"] for entry in episodes] for name, episodes in splits.items()}}
     if stage == 2:
@@ -279,6 +281,8 @@ def _restore(checkpoint, resume, contract, model, optimizer, scheduler, run):
     if resume is not None:
         if "online_model" not in state:
             raise ValueError(f"精确续训需要完整训练检查点，请使用 --resume latest 或 last.pt: {checkpoint}")
+        if state.get("training_start_stride") != contract["training_start_stride"]:
+            raise ValueError(f"续训检查点的训练流起点步长与当前调度不兼容: {checkpoint}")
         if any(state.get(key) != value for key, value in contract.items()):
             raise ValueError("续训要求同一阶段、步数、设备类型、模型、训练日程、选优规则、world size、缓存及划分")
         if len(state["optimizer"]["param_groups"]) != len(optimizer.param_groups):
@@ -400,7 +404,7 @@ def _train(settings, stage, resume, init_from, run):
           ExitStack() as lock):
         non_overlapping = settings["stream_non_overlapping"]
         schedule = StreamSchedule(training.runs, horizon, effective, settings["stream_chunks"],
-                                  non_overlapping=non_overlapping)
+                                  start_stride=TRAINING_START_STRIDE)
         validation_schedule = StreamSchedule(validation.runs, horizon, effective, settings["stream_chunks"],
                                              non_overlapping=non_overlapping)
         open_loop_schedule = _stage2_validation_schedule(validation, settings, run) if stage == 2 else None
