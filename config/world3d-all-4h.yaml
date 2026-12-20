@@ -1,0 +1,32 @@
+# 六项任务各采 4 个仿真小时。全量采集的目标合计为 24 个仿真小时。
+simulation:
+  physics_hz: 450
+
+world3d:
+  output: datasets_output/world3d-all-4h
+  tasks: [assembly, cloth, pusht, box, rope, marker]
+  rgb_backend: godot
+  frame_hz: 10  # 状态、双臂动作、末端状态与指腹力
+  record_robot_arrays: true
+  limits:
+    cloth: {duration_s: 60.0}  # 沿用叠布 4 小时预设，其余任务继承各自默认上限
+  point_cloud:
+    mode: depth
+    depth_every: 1  # 逐帧保存五路融合的彩色点云
+    cameras: [overhead, front_left, front_right, wrist_left, wrist_right]
+  # 五路 RGB、Depth、Seg 逐帧归档，模态和标定继承默认配置。
+  cameras:
+    overhead: {every: 1}
+    front_left: {every: 1}
+    front_right: {every: 1}
+    wrist_left: {every: 1}
+    wrist_right: {every: 1}
+  quotas:
+    expert: 1
+    expert_seconds: 6300
+    expert_mixed: 1
+    expert_mixed_seconds: 7200
+    expert_random: 1
+    expert_random_seconds: 900
+    random: 0
+    failure_limit: 0

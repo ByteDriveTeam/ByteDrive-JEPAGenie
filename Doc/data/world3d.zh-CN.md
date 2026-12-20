@@ -83,13 +83,18 @@ world3d:
 
 3D 任务的末端姿态支持俯仰、偏航和绕工具前向轴的横滚。随机段为两臂分别采样横滚目标。`world3d.max_rotation_rad_s` 限制三轴合成角速度，`world3d.max_joint_target_speed_rad_s` 限制关节位置指令的变化率。关盖用两臂末端的球头接触盒盖，随实测铰链角度扶推。
 
-## 四小时叠布预设
+## 四小时采集预设
 
-预设归档原始物理状态、彩色点云、双臂动作、末端状态与指腹接触力。物理步进为 450 Hz，物理状态、`robot/` 数组和彩色点云均以 10 Hz 记录。五路相机临时生成 Godot RGB 和 MuJoCo 深度供点云使用，独立图像存档已关闭。每个回合最多 30 个仿真秒。
+两个预设都以 450 Hz 推进物理仿真，以 10 Hz 归档物理状态、彩色点云、双臂动作、末端状态、指腹接触力和五路 RGB、深度、语义分割图像。RGB 由 Godot 渲染，深度和分割由 MuJoCo 生成。
 
-目标总量为 4 个仿真小时，其中纯专家成功轨迹 105 分钟、混合专家归档轨迹 120 分钟、专家＋随机归档轨迹 15 分钟。采集结果写入 `datasets_output/world3d-cloth-4h/` 下的运行目录。[叠布采集预设](../../config/world3d-cloth-4h.yaml)
+每项所选任务的目标为 4 个仿真小时，其中纯专家成功轨迹 105 分钟、混合专家归档轨迹 120 分钟、专家＋随机归档轨迹 15 分钟。装配、叠布、推 T、关盒盖、穿绳和插笔的单回合上限分别为 45、60、30、40、60、50 个仿真秒。
+
+- 全任务预设默认采集六项任务，目标合计 24 个仿真小时，运行目录位于 `datasets_output/world3d-all-4h/`。可用 `--tasks` 指定单项或以逗号分隔的多项任务。 [全任务预设](../../config/world3d-all-4h.yaml)
+- 叠布预设只采集叠布，运行目录位于 `datasets_output/world3d-cloth-4h/`。 [叠布预设](../../config/world3d-cloth-4h.yaml)
 
 ```powershell
+.\.venv\Scripts\python.exe -B -m src.cli collect-3d --config config/world3d-all-4h.yaml
+.\.venv\Scripts\python.exe -B -m src.cli collect-3d --config config/world3d-all-4h.yaml --tasks assembly,rope
 .\.venv\Scripts\python.exe -B -m src.cli collect-3d --config config/world3d-cloth-4h.yaml
 ```
 

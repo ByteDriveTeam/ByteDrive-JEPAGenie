@@ -79,13 +79,18 @@ All six tasks move objects through joint actuation, collisions, and friction. `e
 
 End-effector orientation commands support pitch, yaw, and roll about the tool's forward axis. Random segments sample roll independently for each arm. `world3d.max_rotation_rad_s` limits the combined angular speed, and `world3d.max_joint_target_speed_rad_s` limits the rate of change of joint position targets. For box closing, spherical tips on both end effectors support and push the lid based on the measured hinge angle.
 
-## Four-hour cloth preset
+## Four-hour collection presets
 
-The preset archives raw physics, colored point clouds, both arms' actions and end-effector states, and finger-pad contact forces. Physics steps at 450 Hz. State, `robot/` arrays, and colored point clouds are all recorded at 10 Hz. The five cameras render temporary Godot RGB and MuJoCo depth for the point cloud with image archiving disabled. Each episode runs for up to 30 simulated seconds.
+Both presets step physics at 450 Hz and record physical state, colored point clouds, actions and end-effector states for both arms, and finger-pad contact forces at 10 Hz. They also archive RGB, depth, and semantic segmentation from all five cameras at 10 Hz. Godot renders RGB and MuJoCo supplies depth and segmentation.
 
-The target is 4 simulated hours across three policy groups. Successful expert trajectories contribute 105 minutes, mixed expert trajectories 120 minutes, and expert plus random trajectories 15 minutes. Runs are written under `datasets_output/world3d-cloth-4h/`. [Cloth collection preset](../../config/world3d-cloth-4h.yaml)
+Each selected task has a target of 4 simulated hours. Successful expert trajectories contribute 105 minutes, mixed expert trajectories 120 minutes, and expert plus random trajectories 15 minutes. The episode limits for assembly, cloth, Push T, box closing, rope threading, and marker insertion are 45, 60, 30, 40, 60, and 50 simulated seconds, respectively.
+
+- The all-task preset selects all six tasks for a combined target of 24 simulated hours. Runs go under `datasets_output/world3d-all-4h/`. Use `--tasks` to select one task or a comma-separated subset. [All-task preset](../../config/world3d-all-4h.yaml)
+- The cloth preset selects only cloth folding and writes runs under `datasets_output/world3d-cloth-4h/`. [Cloth preset](../../config/world3d-cloth-4h.yaml)
 
 ```powershell
+.\.venv\Scripts\python.exe -B -m src.cli collect-3d --config config/world3d-all-4h.yaml
+.\.venv\Scripts\python.exe -B -m src.cli collect-3d --config config/world3d-all-4h.yaml --tasks assembly,rope
 .\.venv\Scripts\python.exe -B -m src.cli collect-3d --config config/world3d-cloth-4h.yaml
 ```
 

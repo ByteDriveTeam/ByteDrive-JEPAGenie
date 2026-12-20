@@ -14,7 +14,7 @@ world3d:
     mode: depth  # 反投影五路临时 RGB-D，保存 XYZ 与逐点 RGB
     depth_every: 1  # 每个状态帧采样一次，即 10 Hz，末帧补采
     cameras: [overhead, front_left, front_right, wrist_left, wrist_right]
-  # 2 Hz 归档五路 RGB、深度与语义分割（与 4 小时训练预设 frame_stride: 5 对齐）。
+  # 五路 RGB、深度与语义分割均以 10 Hz 归档，4 小时训练预设可按 frame_stride 抽帧。
   cameras:
     overhead: {modalities: [rgb, depth, seg_semantic], every: 1}
     front_left: {modalities: [rgb, depth, seg_semantic], every: 1}
