@@ -63,7 +63,7 @@
 - `data/__init__.py` — 导出回合、资产、紧凑数值包、标准化与训练数据接口。
 - `data/storage.py` — 适配紧凑采集与延迟物理读取，支持自包含资产、共享资产发布和旧版兼容。
 - `data/hdf5_io.py` — 将完整内存 HDF5 镜像单次写为新磁盘文件并拒绝覆盖。
-- `data/array_codec.py` — 编解码 RGB/深度/光流及无损数组，复用一次量化整数并校验载荷。
+- `data/array_codec.py` — 编解码 RGB、深度、光流与无损数组，并提供包头检查和载荷校验。
 - `data/array_archive.py` — 统一紧凑读写、采集期间有界内存编码、延迟视图和载荷复用。
 - `data/checks/__init__.py` — 导出输出帧数据契约检查。
 - `data/checks/frame_checks.py` — 检查物理数组的维度、精度和有限性。
@@ -135,7 +135,8 @@
 
 - `config/checks/world3d_encoder_decoder.py` — 校验点云自编码器的网格、3DGS 渲染头、潜空间去噪、相机采样、对数深度阈值、损失权重与训练设置。
 - `data/world3d/__init__.py` — 导出 3DWS 回合划分、点云帧读取与多视角渲染帧读取接口。
-- `data/world3d/point_clouds.py` — 发现并划分完整点云与多视角回合，按训练索引选相机后读取、重映射语义及重采样对齐视图。
+- `data/world3d/point_clouds.py` — 划分点云与多视角回合，按训练索引读取原图与对齐监督。
+- `data/world3d/view_index.py` — 校验 3DWS 多视角归档的标定及编码包头，并维护逐归档索引。
 - `src/model/world3d/__init__.py` — 标识 3DWS 模型包。
 - `src/model/world3d/encoder_decoder/__init__.py` — 导出点云自编码器、3DGS 渲染器及稀疏解码结果。
 - `src/model/world3d/encoder_decoder/checks/__init__.py` — 校验点云、latent 与编解码工作区输入。

@@ -125,9 +125,9 @@ def _record(device, start, name, profile):
 
 @dataclass
 class GaussianGrid:
-    """单帧字段按 [选中体素数,K,...] 排列，中心和标准差以米计，旋转为世界系 6D 朝向。
+    """单帧字段按 [选中体素数,K,...] 排列，中心与缩放前的标准差以米计。
 
-    color 为 SH 系数，semantic 为前景类概率。解码器用 rotation_orthonormal 标记已正交化的旋转。
+    world_stretch 按世界 XYZ 缩放旋转后的高斯，可在每个体素内广播到全部槽位。
     """
 
     center: torch.Tensor
@@ -138,6 +138,7 @@ class GaussianGrid:
     semantic: torch.Tensor
     rotation_orthonormal: bool = False
     opacity_logits: torch.Tensor | None = None
+    world_stretch: torch.Tensor | None = None
 
 
 @dataclass
@@ -182,8 +183,9 @@ class PointCloudAutoencoder(nn.Module):
     # 离线缓存按推理编码实现区分分片。
     encoding_revision = 6
 
-    def __init__(self, settings):
+    def __init__(self, settings, *, anisotropic_voxel_scale=True):
         super().__init__()
+        self.anisotropic_voxel_scale = anisotropic_voxel_scale
         self.settings = settings
         self.sizes = [tuple(v // 2**i for v in settings["grid_size"]) for i in range(4)]
         self.register_buffer("frequencies", torch.pi * 2**torch.arange(settings["position_bands"]),
@@ -386,8 +388,12 @@ class PointCloudAutoencoder(nn.Module):
         color = raw[..., 13:13 + sh_dim].to(dtype).unflatten(-1, (sh_count, 3))
         semantic = F.softmax(raw[..., 13 + sh_dim:].to(dtype), dim=-1)
         fields = (center, scale, rotation, opacity, color, semantic, opacity_logits)
-        return tuple(GaussianGrid(*values[:6], rotation_orthonormal=True, opacity_logits=values[6])
-                     for values in zip(*(field.split(counts) for field in fields), strict=True))
+        stretch = (voxel_scales(bounds, size)[batch_ids, None].split(counts)
+                   if self.anisotropic_voxel_scale else (None,) * len(counts))
+        return tuple(GaussianGrid(*values[:6], rotation_orthonormal=True, opacity_logits=values[6],
+                                  world_stretch=world_stretch)
+                     for values, world_stretch in zip(zip(*(field.split(counts) for field in fields), strict=True),
+                                                       stretch, strict=True))
 
     def decode(self, latent, bounds, *, gt_occupancy=None, use_predicted=None):
         """解码四级占用及变长 3DGS 字段，训练时可按帧选择提供的真值网格。"""
@@ -412,5 +418,5 @@ class PointCloudAutoencoder(nn.Module):
             gs.center, gs.scale, gs.rotation, gs.opacity,
             gs.color, gs.semantic, viewmats, Ks, width, height,
             sh_degree=self.sh_degree, near_plane=near, far_plane=far, backend=backend,
-            rotation_orthonormal=gs.rotation_orthonormal, all_active=True,
+            rotation_orthonormal=gs.rotation_orthonormal, all_active=True, world_stretch=gs.world_stretch,
         )

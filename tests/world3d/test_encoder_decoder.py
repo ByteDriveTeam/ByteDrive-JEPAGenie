@@ -747,7 +747,8 @@ def test_sparse_selection_passes_every_slot_to_projection(monkeypatch):
     assert [gs.opacity.numel() for gs in output.gaussians] == [8, 0]
     seen = []
 
-    def project(means, rotations, scales, opacities, active, sh, semantic, views, ks, width, height, *args):
+    def project(means, rotations, scales, opacities, active, sh, semantic, views, ks, width, height, *args,
+                stretch=None):
         assert active is None
         seen.append(len(means))
         return renderer._empty_views((len(views), height, width), semantic.shape[-1], means)
@@ -1719,8 +1720,8 @@ def test_epoch_rotation_mid_epoch_resume_and_reload(tmp_path):
     uninterrupted = train({**cfg, "max_steps": 0, "output": str(tmp_path / "baseline")})
     left = torch.load(continued["checkpoint"], weights_only=True)
     right = torch.load(uninterrupted["checkpoint"], weights_only=True)
-    assert left["version"] == right["version"] == 17
-    assert left["training_objective_version"] == right["training_objective_version"] == 14
+    assert left["version"] == right["version"] == 18
+    assert left["training_objective_version"] == right["training_objective_version"] == 15
     assert left["settings"]["latent_channels"] == 16
     assert continued["step"] == uninterrupted["step"] == 12
     assert all(torch.equal(tensor, right["model"][name]) for name, tensor in left["model"].items())
@@ -1791,10 +1792,45 @@ def test_epoch_rotation_mid_epoch_resume_and_reload(tmp_path):
     assert all(torch.equal(value, baseline_state["model"][key]) for key, value in resumed_state["model"].items())
     legacy = tmp_path / "legacy.pt"
     torch.save({"kind": "world3d_encoder_decoder", "version": 16}, legacy)
-    with pytest.raises(ValueError, match="版本 16.*当前版本为 v17"):
+    with pytest.raises(ValueError, match="版本 16.*当前版本为 v18"):
         train(cfg, resume=legacy)
-    with pytest.raises(ValueError, match="版本 16.*当前版本为 v17"):
+    with pytest.raises(ValueError, match="版本 16.*当前版本为 v18"):
         load_model(legacy, "cpu")
+
+
+def test_world_axis_stretch_matches_rotated_covariance_and_legacy_checkpoint(tmp_path):
+    cfg = {**settings(), "grid_size": [8, 8, 8]}
+    model = PointCloudAutoencoder(cfg)
+    bounds = torch.tensor([[[0., 0., 0.], [0.4, 0.008, 0.008]]])
+    selected = torch.zeros(1, 8, 8, 8, dtype=torch.bool)
+    selected[0, 4, 4, 4] = True
+    features = torch.zeros(1, model.splat_hidden.in_features, 8, 8, 8)
+    with torch.no_grad():
+        model.splat_head.weight.zero_()
+        bias = model.splat_head.bias.view(model.gaussians_per_voxel, -1)
+        bias[:, 3:6] = torch.tensor([-0.75, 0.75, 0.])
+        bias[:, 6:12] = torch.tensor([1., 1., 0., -1., 1., 0.])
+    field, = model._decode_gaussians(features, bounds, selected)
+    stretch = torch.tensor([50., 1., 1.])
+    torch.testing.assert_close(field.world_stretch[0, 0], stretch)
+    axes = rotation_matrix(field.rotation, orthonormal=True)
+    rotation_covariance = axes @ torch.diag_embed(field.scale.square()) @ axes.mT
+    expected = torch.diag(stretch) @ rotation_covariance @ torch.diag(stretch)
+    actual = renderer.world_covariance(field.scale, axes, field.world_stretch)
+    torch.testing.assert_close(actual, expected)
+    torch.testing.assert_close(renderer.world_covariance(field.scale, axes, torch.ones_like(stretch)),
+                               rotation_covariance)
+    assert actual[0, 0, 0, 1].abs() > 0
+    assert actual[0, 0, 0, 0].sqrt() > (bounds[0, 1, 0] / 8) * 0.25
+    gradient, = torch.autograd.grad(actual.sum(), model.splat_head.bias)
+    assert torch.isfinite(gradient).all() and gradient.abs().sum() > 0
+
+    path = tmp_path / "v17.pt"
+    torch.save({"kind": "world3d_encoder_decoder", "version": 17, "settings": cfg, "model": model.state_dict()}, path)
+    legacy = load_model(path, "cpu")
+    old_field, = legacy._decode_gaussians(features, bounds, selected)
+    assert old_field.world_stretch is None
+    torch.testing.assert_close(field.scale, old_field.scale)
 
 
 def test_rotation_6d_orthonormal_so3_and_degenerate_gradients():

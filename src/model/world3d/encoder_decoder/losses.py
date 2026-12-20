@@ -198,7 +198,7 @@ def reconstruction_terms(decoded, targets, settings, profile=None, *, training=F
             fields.opacity, fields.color, fields.semantic,
             viewmat, k_mat, width, height,
             sh_degree=sh_degree, near_plane=near, far_plane=far, backend=backend,
-            rotation_orthonormal=fields.rotation_orthonormal, all_active=True,
+            rotation_orthonormal=fields.rotation_orthonormal, all_active=True, world_stretch=fields.world_stretch,
         )
 
         class_masks = cam_seg[..., None] == class_ids

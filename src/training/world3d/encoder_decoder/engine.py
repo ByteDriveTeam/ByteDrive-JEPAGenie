@@ -32,9 +32,9 @@ from src.training.schedule import warmup_cosine
 from .cloud_batches import SAMPLING_KEYS, CloudOrder, cloud_loader
 
 
-VERSION = 17
-INFERENCE_VERSIONS = (VERSION,)
-TRAINING_OBJECTIVE_VERSION = 14
+VERSION = 18
+INFERENCE_VERSIONS = (17, VERSION)
+TRAINING_OBJECTIVE_VERSION = 15
 
 
 def select_device(name):
@@ -67,7 +67,7 @@ def _load(path):
 def load_model(path, device="auto"):
     """从独立检查点恢复推理模型。"""
     state = _load(project_path(path))
-    model = PointCloudAutoencoder(state["settings"])
+    model = PointCloudAutoencoder(state["settings"], anisotropic_voxel_scale=state["version"] >= 18)
     model.load_state_dict(state["model"])
     return model.to(select_device(device)).eval()
 
@@ -276,8 +276,9 @@ def _train(settings, resume, run, lock, *, precision):
     same_output = bool(path is not None and path.parent == output)
     if same_output:
         run.primary(lock.enter_context, output_lock(output))
-    manifest = split_view_episodes(settings["data"], settings["validation_fraction"], settings["seed"],
-                                   frame_stride=settings["frame_stride"], cameras=settings["render_cameras"])
+    manifest = run.primary(split_view_episodes, settings["data"], settings["validation_fraction"], settings["seed"],
+                           frame_stride=settings["frame_stride"], cameras=settings["render_cameras"],
+                           cache_dir=project_path("output/cache/3dws-view-index"))
     sampling = {key: settings[key] for key in SAMPLING_KEYS}
     saved = None
     if resume:

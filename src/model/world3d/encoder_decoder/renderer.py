@@ -3,7 +3,8 @@
 模块: src/model/world3d/encoder_decoder/renderer.py
 依赖: torch, numpy, 标准库, .model（延迟导入 rotation_matrix）, gsplat（可选 CUDA 后端）
 读取配置: —
-对外接口: RenderedViews, camera_matrices, matrix_to_quaternion, eval_sh_colors, render_gaussians
+对外接口: RenderedViews, camera_matrices, matrix_to_quaternion, eval_sh_colors, render_gaussians,
+    world_covariance, pack_covariance
 """
 
 from dataclasses import dataclass
@@ -162,7 +163,7 @@ def _visible_colors(sh, means, viewmats, camera_ids, gaussian_ids, sh_degree, so
 
 
 def _empty_views(shape, num_sem, *fields):
-    zero = sum(field.float().sum() * 0.0 for field in fields)
+    zero = sum(field.float().sum() * 0.0 for field in fields if field is not None)
     return RenderedViews(rgb=zero.expand(*shape, 3).clone(), depth=zero.expand(shape).clone(),
                          semantic=zero.expand(*shape, num_sem).clone(), alpha=zero.expand(shape).clone())
 
@@ -170,6 +171,19 @@ def _empty_views(shape, num_sem, *fields):
 def _expected_depth(acc_depth, alpha):
     """由累计深度与累计不透明度计算期望深度，低覆盖像素置零以防边缘极值噪点。"""
     return torch.where(alpha > _DEPTH_ALPHA_MIN, acc_depth / alpha.clamp_min(_DEPTH_ALPHA_MIN), acc_depth * 0.0)
+
+
+def world_covariance(scale, rotmats, world_stretch=None):
+    """先构造旋转后的高斯，再沿世界 XYZ 轴缩放它的协方差。"""
+    basis = rotmats * scale[..., None, :]
+    if world_stretch is not None:
+        basis = basis * world_stretch[..., :, None]
+    return basis @ basis.mT
+
+
+def pack_covariance(covariance):
+    """将对称协方差打包为 gsplat 的六个上三角元素。"""
+    return covariance[..., (0, 0, 0, 1, 1, 2), (0, 1, 2, 1, 2, 2)]
 
 
 def _has_gsplat():
@@ -187,12 +201,12 @@ def _gsplat_packed_options(project, intersect):
 
 
 def _rasterize_gsplat(means, quats, scales, opacities, active, sh, semantic, viewmats, Ks, width, height,
-                      near_plane, far_plane, sh_degree):
+                      near_plane, far_plane, sh_degree, *, covars=None):
     from gsplat import fully_fused_projection, isect_offset_encode, isect_tiles, rasterize_to_pixels
 
     opacity_bounds, image_ids = _gsplat_packed_options(fully_fused_projection, isect_tiles)
     projection = fully_fused_projection(
-        means, None, quats, scales, viewmats, Ks, width, height, eps2d=_EPS2D,
+        means, covars, quats, scales, viewmats, Ks, width, height, eps2d=_EPS2D,
         near_plane=near_plane, far_plane=far_plane, packed=True,
         **({"opacities": opacities} if opacity_bounds else {}),
     )
@@ -200,7 +214,8 @@ def _rasterize_gsplat(means, quats, scales, opacities, active, sh, semantic, vie
     camera_ids, gaussian_ids, radii, means2d, depths, conics, _ = projection[-7:]
     cams = len(viewmats)
     if not gaussian_ids.numel():
-        return _empty_views((cams, height, width), semantic.shape[-1], means, scales, quats, opacities, sh, semantic)
+        return _empty_views((cams, height, width), semantic.shape[-1],
+                            means, scales, quats, opacities, sh, semantic, covars)
 
     tile_size = 16
     tile_width, tile_height = ceil(width / tile_size), ceil(height / tile_size)
@@ -227,7 +242,7 @@ def _rasterize_gsplat(means, quats, scales, opacities, active, sh, semantic, vie
 
 
 def _rasterize_torch(means, rotmats, scales, opacities, active, sh, semantic, viewmats, Ks, width, height,
-                     near_plane, far_plane, sh_degree, chunk_size=128):
+                     near_plane, far_plane, sh_degree, chunk_size=128, *, stretch=None):
     """纯 PyTorch 可微 EWA 3DGS 参考光栅化器，用于 CPU 单元测试与无 CUDA 环境对照。"""
     device = means.device
     num_cams = viewmats.shape[0]
@@ -240,8 +255,7 @@ def _rasterize_torch(means, rotmats, scales, opacities, active, sh, semantic, vi
     valid_z = (z > near_plane) & (z < far_plane)
     z_safe = torch.where(valid_z, z, z.new_ones(()))
 
-    basis = rotmats * scales[:, None, :]
-    cov_w = basis @ basis.mT
+    cov_w = world_covariance(scales, rotmats, stretch)
     cov_c = r_w2c[:, None] @ cov_w[None, :] @ r_w2c[:, None].mT
 
     fx = Ks[:, 0, 0][:, None]
@@ -296,7 +310,8 @@ def _rasterize_torch(means, rotmats, scales, opacities, active, sh, semantic, vi
     order = torch.argsort(depth_sort_key, dim=-1)
     max_valid = int(on_screen.sum(dim=-1).max().item())
     if max_valid == 0:
-        return _empty_views((num_cams, height, width), num_feats - 3, means, scales, rotmats, opacities, sh, semantic)
+        return _empty_views((num_cams, height, width), num_feats - 3,
+                            means, scales, rotmats, opacities, sh, semantic, stretch)
     order = order[:, :max_valid]
     cam_ids = torch.arange(num_cams, device=device)[:, None]
     visible_cameras, visible_columns = on_screen[cam_ids, order].nonzero(as_tuple=True)
@@ -352,13 +367,15 @@ def _rasterize_torch(means, rotmats, scales, opacities, active, sh, semantic, vi
 
 def render_gaussians(center, scale, rotation, opacity, color, semantic, viewmats, Ks, width, height,
                      *, sh_degree, near_plane=0.01, far_plane=3.0, backend="auto", all_active=False,
-                     rotation_orthonormal=False):
+                     rotation_orthonormal=False, world_stretch=None):
     """渲染 Gaussian。解码器保证 all_active 路径只传入已选中的槽位。"""
     from .model import rotation_matrix
 
     device_type = center.device.type
     with torch.autocast(device_type, enabled=False):
         opacity = opacity.float()
+        stretch = (world_stretch.expand_as(scale).reshape(-1, 3).float()
+                   if world_stretch is not None else None)
         if center.ndim > 2:
             center = center.flatten(0, -2)
             scale = scale.flatten(0, -2)
@@ -373,10 +390,12 @@ def render_gaussians(center, scale, rotation, opacity, color, semantic, viewmats
         active = None if all_active else (opacity > 0.0).nonzero(as_tuple=True)[0]
         if not opacity.numel() or (active is not None and not active.numel()):
             return _empty_views((len(viewmats), height, width), semantic.shape[-1],
-                                center, scale, rotation, opacity, color, semantic)
+                                center, scale, rotation, opacity, color, semantic, stretch)
 
         if active is not None:
             center, scale, opacity, rotation = (field[active] for field in (center, scale, opacity, rotation))
+            if stretch is not None:
+                stretch = stretch[active]
         means_a = center.float()
         scales_a = scale.float()
         opacities_a = opacity
@@ -391,14 +410,19 @@ def render_gaussians(center, scale, rotation, opacity, color, semantic, viewmats
             else:
                 chosen = "torch"
         if chosen == "gsplat":
-            quats_a = matrix_to_quaternion(rotmats_a)
+            if stretch is None:
+                quats_a = matrix_to_quaternion(rotmats_a)
+                covars = None
+            else:
+                covars = pack_covariance(world_covariance(scales_a, rotmats_a, stretch))
+                quats_a = scales_a = None
             return _rasterize_gsplat(
                 means_a, quats_a, scales_a, opacities_a, active, color, semantic,
-                viewmats, Ks, width, height, near_plane, far_plane, sh_degree,
+                viewmats, Ks, width, height, near_plane, far_plane, sh_degree, covars=covars,
             )
         if chosen == "torch":
             return _rasterize_torch(
                 means_a, rotmats_a, scales_a, opacities_a, active, color, semantic,
-                viewmats, Ks, width, height, near_plane, far_plane, sh_degree,
+                viewmats, Ks, width, height, near_plane, far_plane, sh_degree, stretch=stretch,
             )
         raise ValueError(f"不支持的 3DGS 渲染后端: {backend}")

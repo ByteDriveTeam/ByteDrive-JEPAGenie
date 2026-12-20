@@ -3,7 +3,7 @@
 模块: data/array_codec.py
 依赖: numpy, zlib, json, struct
 读取配置: 参数中的量化步长、RGB 位宽、固定编码方式和压缩等级
-对外接口: encode_array, decode_array, inspect_packet, quantize, canonical_array, prepare_array, PreparedArray
+对外接口: encode_array, decode_array, inspect_packet, inspect_packet_header, quantize, canonical_array, prepare_array, PreparedArray
 说明: 编码版本独立于原回合格式；量化越界回退无损，NaN 掩码独立保留。
 """
 
@@ -195,18 +195,37 @@ def encode_array(array, step=None, baseline=None, baseline_id=None, level=6,rgb_
                   'lengths':_shuffle(lengths.astype(index_dtype)),'values':_shuffle(selected)},level)
 
 
+def _packet_layout(prefix, length):
+    if len(prefix)<12 or prefix[:4] != b'JGA1':
+        raise ValueError('无效的数值编码包')
+    size,checksum=struct.unpack_from('<II',prefix,4)
+    if not 0<size<length-12:
+        raise ValueError('数值编码包头长度无效')
+    return 12+size,checksum
+
+
+def _packet_header(raw_header):
+    header=json.loads(raw_header)
+    if header['version'] not in (1,2):
+        raise ValueError('不支持的数值编码版本')
+    return header
+
+
+def inspect_packet_header(packet):
+    """读取可切片字节容器的包头，压缩载荷由完整读取时校验。"""
+    prefix=bytes(packet[:512])
+    offset,_=_packet_layout(prefix,len(packet))
+    header=prefix[12:offset] if offset<=len(prefix) else bytes(packet[12:offset])
+    return _packet_header(header)
+
+
 def inspect_packet(packet):
     """校验编码包并返回头及压缩载荷偏移；归档复用不需要解压数组。"""
     packet=bytes(packet)
-    if len(packet)<12 or packet[:4] != b'JGA1':
-        raise ValueError('无效的数值编码包')
-    size,checksum=struct.unpack('<II',packet[4:12])
+    offset,checksum=_packet_layout(packet,len(packet))
     if zlib.crc32(packet[12:]) != checksum:
         raise ValueError('数值编码包校验失败')
-    header=json.loads(packet[12:12+size])
-    if header['version'] not in (1,2):
-        raise ValueError('不支持的数值编码版本')
-    return header,12+size
+    return _packet_header(packet[12:offset]),offset
 
 
 def decode_array(packet, baseline_loader=None,*,prepared=False):

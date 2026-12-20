@@ -17,10 +17,10 @@ from PIL import Image
 
 from config import project_path
 from data import ArrayArchiveReader
+from .view_index import CLOUD_FIELDS, scan_view_episodes
 
 
-XYZ = "point_cloud/xyz"
-RGB = "point_cloud/color"
+XYZ, RGB = CLOUD_FIELDS
 FOREGROUND_SEMANTIC_NAMES = ("table", "left_arm", "right_arm", "object")
 
 
@@ -153,74 +153,21 @@ def _remap_semantic(raw, lookup):
     return np.where(raw_i <= 0, 0, np.where(raw_i < len(lookup), mapped, 4))
 
 
-def _frame_cameras(arrays_group, calibration, requested):
-    candidates = requested if requested else sorted(calibration)
-    selected = []
-    for name in candidates:
-        if name not in calibration:
-            if requested:
-                return None
-            continue
-        if all(f"{name}/{suffix}" in arrays_group for suffix in ("rgb", "depth", "depth_valid", "seg_class")):
-            selected.append(name)
-        elif requested:
-            return None
-    return selected if selected else None
-
-
-def view_episodes(path, cameras=()):
-    """查找同时包含对齐彩色点云与多视角 RGB/Depth/Seg/标定的完整 3DWS 回合。"""
+def view_episodes(path, cameras=(), *, cache_dir=None):
+    """查找包含彩色点云与对齐多视角监督的 3DWS 回合。"""
     root = project_path(path)
-    paths = [root] if root.is_file() else sorted(root.rglob("*.h5"))
-    requested = list(cameras)
-    episodes = []
-    for source in paths:
-        if source.name.endswith(".partial.h5"):
-            continue
-        with h5py.File(source, "r") as handle:
-            attrs = handle.attrs
-            if (attrs.get("pipeline") != "world3d" or attrs.get("array_archive_version") != 3
-                    or not attrs.get("bundle_id") or not attrs.get("completed", False)):
-                continue
-            identity = [str(attrs.get("task", "")), str(attrs.get("seed", attrs["bundle_id"]))]
-        with ArrayArchiveReader(source) as reader:
-            frames = []
-            frame_cameras = []
-            for index in reader.indices:
-                arrays_path = f"frames/{index:08d}/arrays"
-                if arrays_path not in reader.file:
-                    continue
-                arrays_group = reader.file[arrays_path]
-                has_xyz = XYZ in arrays_group
-                has_rgb = RGB in arrays_group
-                if has_xyz != has_rgb:
-                    raise ValueError(f"{source} 帧 {index} 的 XYZ 与 RGB 未成对归档")
-                if not has_xyz:
-                    continue
-                calibration = reader.metadata(index).get("calibration", {})
-                cams = _frame_cameras(arrays_group, calibration, requested)
-                if cams:
-                    frames.append(index)
-                    frame_cameras.append(cams)
-            if frames:
-                stat = source.stat()
-                episodes.append({
-                    "path": str(source),
-                    "size": stat.st_size,
-                    "mtime_ns": stat.st_mtime_ns,
-                    "identity": identity,
-                    "bounds": reader.description["task"]["workspace"],
-                    "frames": frames,
-                    "frame_cameras": frame_cameras,
-                })
+    episodes, _ = scan_view_episodes(root, cameras, cache_dir=cache_dir)
     if not episodes:
         raise FileNotFoundError(f"没有同时包含点云与对齐相机视图的完整 3DWS 回合: {root}")
+    for entry in episodes:
+        del entry["bundle_id"]
     return episodes
 
 
-def split_view_episodes(path, validation_fraction, seed, *, frame_stride=1, cameras=()):
+def split_view_episodes(path, validation_fraction, seed, *, frame_stride=1, cameras=(), cache_dir=None):
     """在展开帧号前冻结原始回合划分，可选固定步长抽帧（用于 3DGS 多视角渲染训练）。"""
-    splits = split_episode_groups(view_episodes(path, cameras=cameras), validation_fraction, seed)
+    splits = split_episode_groups(view_episodes(path, cameras=cameras, cache_dir=cache_dir),
+                                   validation_fraction, seed)
     if frame_stride <= 1:
         return splits
     return {
@@ -261,6 +208,10 @@ class ViewCloudFrames(AbstractContextManager):
         return self._nearest_grid[key]
 
     def __getitem__(self, index):
+        return self.read(index)
+
+    def read(self, index, *, native_rgb_cameras=()):
+        """读取监督帧，可同时按指定相机顺序返回原图和原始标定。"""
         from src.model.world3d.encoder_decoder.renderer import camera_matrices
 
         epoch_seed, camera_limit = 0, 0
@@ -298,9 +249,12 @@ class ViewCloudFrames(AbstractContextManager):
         if 0 < camera_limit < len(cameras):
             rng = np.random.default_rng([epoch_seed, index])
             cameras = [cameras[i] for i in rng.choice(len(cameras), size=camera_limit, replace=False)]
+        if any(name not in cameras for name in native_rgb_cameras):
+            raise ValueError(f"{entry['path']} 帧 {frame} 缺少请求的原图相机")
 
         view_rgbs, view_depths, view_valids, view_segs = [], [], [], []
         viewmats, ks, near_fars = [], [], []
+        native = {}
         for name in cameras:
             cam_cal = calibration[name]
             viewmat, k_mat, dst_w, dst_h = camera_matrices(cam_cal, render_size=self.render_size)
@@ -309,6 +263,9 @@ class ViewCloudFrames(AbstractContextManager):
             cam_valid = np.asarray(archive.array(frame, f"{name}/depth_valid"), dtype=bool)
             cam_seg = _remap_semantic(archive.array(frame, f"{name}/seg_class"), lookup)
             src_h, src_w = cam_depth.shape
+            if name in native_rgb_cameras:
+                native_k = k_mat if (src_w, src_h) == (dst_w, dst_h) else camera_matrices(cam_cal)[1]
+                native[name] = (cam_rgb, native_k)
             if (src_w, src_h) != (dst_w, dst_h):
                 cam_rgb = np.asarray(
                     Image.fromarray(cam_rgb).resize((dst_w, dst_h), Image.Resampling.BILINEAR),
@@ -338,6 +295,12 @@ class ViewCloudFrames(AbstractContextManager):
             "K": np.stack(ks),
             "near_far": np.asarray(near_fars, dtype=np.float32),
         }
+        if native_rgb_cameras:
+            images, intrinsics = zip(*(native[name] for name in native_rgb_cameras), strict=True)
+            selected = [cameras.index(name) for name in native_rgb_cameras]
+            encoder_views = {"rgb": np.stack(images), "K": np.stack(intrinsics),
+                             "viewmat": views["viewmat"][selected], "near_far": views["near_far"][selected]}
+            return xyz, rgb, bounds, views, encoder_views
         return xyz, rgb, bounds, views
 
     def close(self):

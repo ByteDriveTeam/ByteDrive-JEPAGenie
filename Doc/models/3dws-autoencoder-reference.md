@@ -18,7 +18,7 @@
 
 `decode(latent, bounds)` 接收 latent（默认形状 `[B,96,6,6,3]`）和每个样本的米制工作区边界 `[B,2,3]`，经三次应用 3D ICNR 初始化（子核 Kaiming 正态初始化并按 `repeat_interleave(8)` 复制、零偏置）的 `1×1×1` 卷积与 3D 像素洗牌预测四级占用。Decoder 的四级特征通道从粗到细为 `256→256→128→128`，各级 `DenseBlock` 精细化后执行逐体素 `LayerNorm`，将结果送入本级占用头和后续上采样层。各层 logits 依次对应 `6×6×3`、`12×12×6`、`24×24×12` 和 `48×48×24`，大于零判为占用。
 
-最细级先用布尔占用网格选体素，再收集其 128 维特征，执行两层 FP32 线性投影，中间用 GELU。每帧的 `GaussianGrid` 按 `[选中体素数,K,...]` 排列，默认 `K=8`。字段为米制中心和标准差、正交 6D 旋转、`0.5 + 0.5 * sigmoid(logit)` 不透明度、SH 颜色与四类前景语义。八个槽位的初始中心位于体素的八个八分区，不透明度初值为 `0.52`。以局部旋转 `R` 和标准差 `s` 构成米制世界系协方差 `R diag(s²) Rᵀ`。
+最细级先用布尔占用网格选体素，再收集其 128 维特征，执行两层 FP32 线性投影，中间用 GELU。每帧的 `GaussianGrid` 按 `[选中体素数,K,...]` 排列，默认 `K=8`。字段包含米制中心、缩放前的米制标准差、正交 6D 旋转、`0.5 + 0.5 * sigmoid(logit)` 不透明度、SH 颜色与四类前景语义。八个槽位的初始中心位于体素的八个八分区，不透明度初值为 `0.52`。v18 增加 `world_stretch`，各分量为体素 XYZ 边长与最短边的比值。令 `D` 为这些比值组成的对角矩阵，渲染协方差是 `D R diag(s²) Rᵀ Dᵀ`。v17 使用单位矩阵作为 `D`。
 
 设实际体素边长为 `d = (upper - lower) / grid_size`，尺度基准 `e = min(d)` 对三个局部轴共用。三轴标准差均独立在 `0.05e` 至 `0.75e` 范围内参数化，不再施加强行对称或人工厚度上限。默认工作区的三轴体素边长约为 `12.08、11.25、12.92 mm`，因此 `e = 11.25 mm`。
 
@@ -50,7 +50,7 @@ Decoder 的各级块在该级上采样之后、逐体素 `LayerNorm` 与占用�
 
 [训练命令](3dws-autoencoder.zh-CN.md#训练与检查点)支持显式 `--data`、`--output` 和 `--device cpu`。同一次训练可用 `--resume latest` 恢复。
 
-模型推理和 v4 latent 缓存（`encoding_revision: 6`）使用 **v17** 模型检查点。更早的检查点可在对应版本代码中加载，新结构从原始点云归档重新训练并生成对应 latent 缓存。当前训练目标为 **v14**，从原始归档启动新训练。精确续训接受 v14 训练检查点，并校验 `depth_smooth_l1_beta`、`loss_weights`、`loss_curriculum` 等训练配置。优化器将 2D+ 权重与免衰减参数（所有 `bias` 含 `splat_head.bias` 及 1D Norm 缩放）分离为两组 `AdamW` 参数组，并采用 EMA 预热衰减率 `min(decay, (1 + step) / (10 + step))`。v17 检查点的 `model` 是验证和推理使用的 EMA 权重，`online_model` 连同 AdamW、调度器、各 rank 随机状态、源回合清单及全局样本游标用于精确续训，续训需保持相同的训练日程、相机选择和 world size。从较早检查点恢复时指定另一个输出目录。可用 `src.training.world3d.encoder_decoder.load_model` 加载推理权重，再发布 v4 latent 缓存并[从第 1 阶段训练预测器](3dws-predictor.zh-CN.md#缓存与四阶段训练)。
+模型推理和 v4 latent 缓存（`encoding_revision: 6`）支持 **v17** 和 **v18** 检查点。训练目标 **v15** 从原始归档启动，精确续训要求 v18、v15 训练目标以及匹配的 `depth_smooth_l1_beta`、`loss_weights`、`loss_curriculum` 等训练配置。优化器将 2D+ 权重与免衰减参数（所有 `bias` 含 `splat_head.bias` 及 1D Norm 缩放）分离为两组 `AdamW` 参数组，并采用 EMA 预热衰减率 `min(decay, (1 + step) / (10 + step))`。检查点的 `model` 是验证和推理使用的 EMA 权重，`online_model` 连同 AdamW、调度器、各 rank 随机状态、源回合清单及全局样本游标用于精确续训，续训需保持相同的训练日程、相机选择和 world size。可用 `src.training.world3d.encoder_decoder.load_model` 加载推理权重，再发布 v4 latent 缓存并[从第 1 阶段训练预测器](3dws-predictor.zh-CN.md#缓存与四阶段训练)。
 
 训练使用 `view_episodes` / `split_view_episodes` 与 `ViewCloudFrames` 按回合划分验证集，同任务同种子的多个渲染版本进入同一组；相机内参由 `camera_matrices` 按标定尺寸与 `render_size` 的缩放比同步调整半像素主点，RGB 采用双线性重采样，Depth/Valid/Seg 采用像素中心对齐最近邻重采样。可通过 `frame_stride` 设置固定步长抽帧（默认 `1` 保留全部采样帧；大规模 4 小时 10 Hz 预设 [world3d-train-4h.yaml](../../config/world3d-train-4h.yaml) 设为 `5` 并设 `render_size: [424, 240]`）。帧与可用相机清单保存在完整续训点的 `manifest` 中。训练时 `cameras_per_step > 0` 以训练种子、epoch 和全局帧索引确定无放回子集，在读取和重采样相机数组前完成选择。配置为 `0`、达到可用相机数或处于验证期时，读取全部可用相机；验证加载器在非空验证集上允许使用轻量多进程预取（`min(2, num_workers)`）加速多视角读盘与缩放。组批按分辨率拼接相机轴上的六种监督张量，每组各字段只进行一次设备传输，再按相机计数还原为逐帧张量视图。
 
