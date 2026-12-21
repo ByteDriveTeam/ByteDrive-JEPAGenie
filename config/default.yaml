@@ -1,5 +1,12 @@
 # 所有可调默认值的单一来源；用户 YAML 递归覆盖本文件。
 simulation:
+  physics_backend: cpu
+  cuda:
+    device: 0
+    batch_size: 8  # 单卡同时推进的回合总数，跨任务共享
+    nconmax: null  # null 根据柔体单元数预留接触容量，刚体沿用 MJWarp 默认
+    nccdmax: null
+    njmax: null  # null 根据柔体边约束和节点数预留求解行
   physics_hz: 600
   frame_hz: 30
   duration_s: 20.0

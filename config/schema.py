@@ -31,6 +31,18 @@ def validate_config(cfg: dict, *, include_learning=True) -> None:
             raise ValueError(f"{path}: 范围无效")
 
     sim = cfg['simulation']
+    if sim.get('physics_backend','cpu') not in ('cpu','cuda'):
+        raise ValueError('simulation.physics_backend: 必须为 cpu/cuda')
+    if 'cuda' in sim:
+        cuda=sim['cuda']
+        if not isinstance(cuda,dict):
+            raise ValueError('simulation.cuda: 必须为映射')
+        for key in ('device','batch_size','nconmax','nccdmax','njmax'):
+            value=cuda[key]
+            if key in ('nconmax','nccdmax','njmax') and value is None:
+                continue
+            if type(value) is not int or value < (0 if key=='device' else 1):
+                raise ValueError(f'simulation.cuda.{key}: 整数取值无效')
     for key in ('physics_hz', 'frame_hz', 'duration_s', 'settle_s', 'episodes'):
         positive(sim[key], f'simulation.{key}')
     for key in ('physics_hz', 'frame_hz', 'episodes'):

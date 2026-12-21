@@ -11,8 +11,10 @@
 - `requirements.txt` — 声明运行依赖范围。
 - `requirements-dev.txt` — 声明开发测试依赖。
 - `requirements-lock.txt` — 固定验收环境中的精确依赖版本。
+- `requirements-cuda.txt` — 锁定可选的 MJWarp 和 Warp CUDA 采集依赖。
 - `config/default.yaml` — 集中维护仿真、场景、传感、存储、导出及模型训练默认值。
 - `config/world3d-all-4h.yaml` — 为 3DWS 六项任务分别配置 4 仿真小时配额，并以 10 Hz 归档状态、双臂数据、彩色点云和五路 RGB/Depth/Seg。
+- `config/world3d-cuda-smoke.yaml` — 配置可并行运行的六项短回合，用于目标 CUDA 主机验收。
 - `config/world3d-cloth-4h.yaml` — 使用 Godot 采集叠布的物理状态、彩色点云、10 Hz 五路 RGB/Depth/Seg、双臂动作、末端状态与指腹接触力。
 - `config/world3d-train-4h.yaml` — 面向 4 小时 10 Hz 大规模数据的 3DWS 自编码器与预测器训练预设。
 - `config/schema.py` — 校验统一配置及跨字段约束，解析双臂任务的共享和局部工作区。
@@ -26,8 +28,10 @@
 - `src/scene/clutter.py` — 按交互或清空通道布局放置具有真实碰撞的球体及方块。
 - `src/scene/checks/__init__.py` — 导出场景运行检查接口。
 - `src/scene/checks/scene_checks.py` — 检查已编译场景的实体、相机、传感面及 ALOHA 资产入口。
-- `src/physics/__init__.py` — 导出同步快照、状态布局、恢复及属性追踪接口。
+- `src/physics/__init__.py` — 导出同步快照、状态恢复、属性追踪及批量步进接口。
 - `src/physics/snapshot.py` — 生成积分状态布局，记录同一时刻的状态、加速度、实体运动与接触结果。
+- `src/physics/batch.py` — 在采样边界驱动采集协程并管理批次生命周期。
+- `src/physics/cuda.py` — 用 MJWarp 运行同构环境批次和独立 CUDA 流。
 - `src/control/__init__.py` — 导出动作、任务指标及控制器接口。
 - `src/control/policy.py` — 实现默认几何反馈、可选预测推动、持续随机 WASD 及按动作段混合探索。
 - `src/sensors/__init__.py` — 导出相机模态、联合渲染、稠密力估计和指端接触力接口。
@@ -36,9 +40,9 @@
 - `src/sensors/rendering.py` — 使用公开 OpenGL 接口联合绘制和读回 Depth/Seg，兼容独立相机模态。
 - `src/sensors/force.py` — 生成合力约束的稠密力图，包含两臂内指腹及柔体接触点核估计。
 - `src/recording/__init__.py` — 导出完整采集流程和外部记录会话。
-- `src/recording/collector.py` — 协调持续采集、目标事件、跨回合重叠/独立进程，管理物理和渲染资源。
+- `src/recording/collector.py` — 协调持续采集、目标事件、CPU 回合调度和 CUDA 批量步进。
 - `src/world3d/__init__.py` — 导出 ALOHA 双臂点云数据采集入口。
-- `src/world3d/collector.py` — 同步采集双臂轨迹、指端接触力及图像和点云，维护配额并发布紧凑回合。
+- `src/world3d/collector.py` — 调度 CPU 或 CUDA 多任务采集并按配额发布双臂、多模态回合。
 - `src/world3d/scene.py` — 组装并随机化 ALOHA 任务初态、按工作区取景的相机和环境光。
 - `src/world3d/control.py` — 解算有界双臂动作并输出关节控制，读取两个内侧指腹的接触确认抓持。
 - `src/world3d/tasks.py` — 定义任务分阶段策略、失败恢复、分段偏好随机动作及物理成功条件。
@@ -92,6 +96,7 @@
 - `tests/test_unified_episode.py` — 验证在线/离线编码一致、独立资产、稀疏帧号、旧版迁移和相机/精度覆盖。
 - `tests/test_target_visibility.py` — 验证目标隐藏贯穿采集/重建/导出/缓存与外部场景，目标仅保留元数据。
 - `tests/test_collection_pipeline.py` — 验证联合渲染精度、固定编码、回合重叠及各模态独立采集/重建/导出。
+- `tests/test_cuda_physics.py` — 验证 MJWarp 批量状态交换、越界检测和跨任务配额提交。
 - `tests/test_pipeline_completion.py` — 验证免解码/一次量化、有界按帧编码及进程回合调度的数值、布局与失败契约。
 - `tools/check_index.py` — 检查文件索引的完整性、失效项与重复项。
 - `Doc/开发规范.md` — 规定项目开发、数据契约、测试和交付要求。

@@ -39,6 +39,6 @@ Blender renders RGB from the same-frame MuJoCo state and camera calibration. MuJ
 
 `world3d.blender_gpu_backend` defaults to `auto` and also accepts `opengl` or `vulkan` for collection and offline rendering. The episode header and export manifest record the Blender graphics backend and device used.
 
-The checked 4.0.0 → 4.0.1 replay path applies to explicit 3DWS rerendering. In Python, use `EpisodeReader(..., allow_world3d_render_upgrade=True)` to read the resulting archives across those versions.
+The archive reader accepts recordings across versions. When the runtime version differs, it recompiles the embedded scene and verifies the recorded state layout before restoring a frame. 3DWS rerendering also verifies camera calibration and depth-cloud sampling coordinates.
 
 [Rendering pipeline, cache matching, and limits (Chinese)](../渲染管线.md)

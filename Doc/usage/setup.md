@@ -4,7 +4,7 @@
 
 ## Runtime dependencies
 
-Run the following from the repository root in PowerShell. The pinned environment uses Python 3.12 and MuJoCo 4.0.0. If the project virtual environment already exists, use its interpreter.
+Run the following from the repository root in PowerShell. The pinned environment uses Python 3.12 and MuJoCo 4.2.0. If the project virtual environment already exists, use its interpreter.
 
 ```powershell
 py -3.12 -m venv .venv
@@ -14,6 +14,20 @@ py -3.12 -m venv .venv
 Commands in these guides use repository-relative data, configuration, and output paths. Absolute paths are also supported. Set run-specific defaults with a YAML override passed to `--config`.
 
 [Pinned dependencies](../../requirements-lock.txt) · [Default configuration](../../config/default.yaml) · [ALOHA 2 assets and collection](../data/world3d.md) · [Rendering backends](rendering.md)
+
+## CUDA physics collection
+
+Install the optional dependencies in the project's environment. The pinned Warp wheel requires an NVIDIA Turing or newer GPU and an R580-series or newer driver. [Warp installation](https://nvidia.github.io/warp/stable/user_guide/installation.html)
+
+```powershell
+python -m pip install -r requirements-cuda.txt
+python -m src.cli collect --physics-backend cuda --batch-size 8 --episodes 8 --duration 0.5 --metadata-only --output output/pusht-cuda-smoke
+python -m src.cli collect-3d --physics-backend cuda --batch-size 8 --config config/world3d-cuda-smoke.yaml
+```
+
+The batch size limits concurrent episodes across all tasks on the device selected by `--cuda-device`. Compatible rigid scenes share a native batch. Cloth and rope retain their per-episode models on independent CUDA streams. Use one collection process and the existing camera backend. Dual-arm episodes are published in quota order after each batch. If MJWarp reports buffer overflow, tune `simulation.cuda.nconmax`, `nccdmax`, or `njmax` in the run configuration.
+
+Compare the same seeds, recording options and duration with `--physics-backend cpu`, CUDA batch 1, and CUDA batch 8. Record elapsed collection time and compare it alongside physics step counts and batch sizes. Use different output directories when comparing runs. The first CUDA run includes Warp compilation.
 
 ## Training dependencies
 

@@ -7,7 +7,9 @@
 """
 
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
+from collections import Counter, deque
+from dataclasses import dataclass
 from copy import deepcopy
 from datetime import datetime,timezone
 from functools import partial
@@ -22,7 +24,7 @@ import numpy as np
 from config import project_path
 from data import EpisodeWriter
 from src.execution import episode_map
-from src.physics import snapshot, state_attributes
+from src.physics import snapshot, state_attributes, Step, run_episodes, collection_backend
 from src.scene.checks import validate_aloha_assets
 from src.sensors import CameraSuite, ForceEstimator
 
@@ -65,6 +67,19 @@ def _advance(control,commands,count,counters):
     return finite
 
 
+def _cuda_result(control,commands,counters,stepped):
+    counters['physics_steps']+=stepped.steps
+    if stepped.reason:
+        counters['invalid_reason']=stepped.reason
+        return False
+    if commands is not None:
+        mujoco.mj_kinematics(control.model,control.data)
+        contacts=zip(*stepped.contacts,strict=True) if stepped.contacts is not None else ()
+        control.update_grips(commands,contacts)
+    mujoco.mj_fwdPosition(control.model,control.data)
+    return True
+
+
 def world_cameras(model,settings,description,entities):
     """创建兼容柔体标签和 ALOHA 视觉几何组的相机套件。"""
     task=description['name']
@@ -100,6 +115,10 @@ def _render_observation(cameras,obs,index,terminal,cloud_sources,rgb_scene=None,
 
 
 def _attempt(cfg,task,attempt_group,seed,path,failure_capacity,*,rgb_worker=None):
+    return run_episodes([_attempt_frames(cfg,task,attempt_group,seed,path,failure_capacity,rgb_worker=rgb_worker)])[0]
+
+
+def _attempt_frames(cfg,task,attempt_group,seed,path,failure_capacity,*,rgb_worker=None,backend=None):
     settings=cfg['world3d']
     simulation=cfg['simulation']
     dt=1/settings['frame_hz']
@@ -126,8 +145,17 @@ def _attempt(cfg,task,attempt_group,seed,path,failure_capacity,*,rgb_worker=None
         pad_bases=np.asarray([[pad.normal,pad.u,pad.v] for pad in spec.surfaces]).reshape(2,2,3,3)
         pad_bases[:,:,0]*=-1
     control.initialize()
-    counters={'physics_steps':0,'simulated_frames':0,'point_s':0.,'render_s':0.}
-    if not _advance(control,None,round(simulation['settle_s']*simulation['physics_hz']),counters):
+    counters={'physics_steps':0,'physics_s':0.,'simulated_frames':0,'point_s':0.,'render_s':0.}
+    settle=round(simulation['settle_s']*simulation['physics_hz'])
+    if backend is None:
+        start=time.perf_counter()
+        valid=_advance(control,None,settle,counters)
+        counters['physics_s']+=time.perf_counter()-start
+    else:
+        bounds=(np.concatenate((control.sites,control.finger_sites.ravel())),control.lower,control.upper)
+        stepped=yield Step(model,data,settle,task,seed,bounds)
+        valid=_cuda_result(control,None,counters,stepped)
+    if not valid:
         return None,dict(counters,status=counters['invalid_reason'],seed=seed)
     if model.nflex:
         # 机械臂沉降结束后设置软体起形，避免未记录的沉降提前把折痕和拱形压平。
@@ -154,6 +182,8 @@ def _attempt(cfg,task,attempt_group,seed,path,failure_capacity,*,rgb_worker=None
                                point_settings['cameras'])
     policy=TaskPolicy(control,spec.task,attempt_group,np.random.default_rng(policy_seed),settings)
     writer=EpisodeWriter(path,cfg,None,spec,seed,encode_during_capture=True)
+    if backend is not None:
+        writer.set_attributes(**backend.metadata)
     writer.set_attributes(pipeline='world3d',task=task,attempt_group=attempt_group,
                           rgb_backend=settings.get('rgb_backend','opengl'),**state_attributes(model))
     last_index=max(1,round(settings['limits'][task]['duration_s']/dt))
@@ -192,7 +222,17 @@ def _attempt(cfg,task,attempt_group,seed,path,failure_capacity,*,rgb_worker=None
                     writer.discard()
                     return None,dict(counters,status=status,seed=seed,discarded=True)
                 frame,obs=snapshot(model,data,list(spec.entities),'STOP' if terminal else 'CARTESIAN',terminal)
-                if not terminal and not _advance(control,commands,substeps,counters):
+                valid=True
+                if not terminal:
+                    if backend is None:
+                        start=time.perf_counter()
+                        valid=_advance(control,commands,substeps,counters)
+                        counters['physics_s']+=time.perf_counter()-start
+                    else:
+                        needs_contacts=any(command.closed and command.grasp is not None for command in commands)
+                        stepped=yield Step(model,data,substeps,task,seed,bounds,needs_contacts)
+                        valid=_cuda_result(control,commands,counters,stepped)
+                if not valid:
                     status=counters['invalid_reason']
                     if expert and not failure_capacity:
                         writer.discard()
@@ -274,6 +314,34 @@ def _collect_task(cfg,task,root,progress=None,executor=None):
 
 
 def _collect_task_episodes(cfg,task,root,progress,executor,attempt):
+    quota=_task_quota(cfg,task,root,progress,executor)
+    with ExitStack() as stack:
+        stack.callback(quota.close)
+        try:
+            request=next(quota)
+            while True:
+                request=quota.send(attempt(*request.job(0)))
+        except StopIteration as done:
+            return done.value
+
+
+@dataclass
+class _AttemptWindow:
+    group: str
+    index: int
+    size: int | None
+    job: object
+
+
+def _attempt_job(cfg,task,root,group,group_id,index,capacity,offset):
+    index+=offset
+    task_id=list(cfg['world3d']['limits']).index(task)
+    sequence=np.random.SeedSequence([cfg['simulation']['seed'],task_id,group_id,index])
+    seed=int(sequence.generate_state(1)[0])
+    return cfg,task,group,seed,root/task/f'{group}_{index:05d}_{seed}.h5',capacity
+
+
+def _task_quota(cfg,task,root,progress,executor):
     settings=cfg['world3d']
     targets={**settings['quotas'],**settings['limits'][task]['quotas']}
     targets.setdefault('expert_random',0)
@@ -282,6 +350,8 @@ def _collect_task_episodes(cfg,task,root,progress,executor,attempt):
                      'invalid':0,'invalid_workspace':0,'invalid_physics':0,'discarded':0}
               for group in (*GROUPS,FAILURE)}
     simulated_frames=0
+    physics_steps=0
+    physics_s=0.
     failure_saved=0
     pending=None
     unmet_seconds={}
@@ -318,15 +388,20 @@ def _collect_task_episodes(cfg,task,root,progress,executor,attempt):
                 break
             if by_duration and consecutive_failures>retries and (expert or index>=budget):
                 break
-            seed_sequence=np.random.SeedSequence([cfg['simulation']['seed'],list(settings['limits']).index(task),group_id,index])
-            seed=int(seed_sequence.generate_state(1)[0])
-            path=root/task/f'{group}_{index:05d}_{seed}.h5'
-            writer,result=attempt(cfg,task,group,seed,path,expert and failure_saved<targets['failure_limit'])
+            capacity=expert and failure_saved<targets['failure_limit']
+            job=partial(_attempt_job,cfg,task,root,group,group_id,index,capacity)
+            writer,result=yield _AttemptWindow(group,index,None if by_duration else budget-index,job)
+            if writer is not None and result['group']==FAILURE and not capacity:
+                writer.discard()
+                writer=None
+                result['discarded']=True
             bucket['attempts']+=1
             if result['status'] in INVALID_TERMINATIONS:
                 bucket['invalid']+=1
                 bucket[result['status']]+=1
             simulated_frames+=result['simulated_frames']
+            physics_steps+=result.get('physics_steps',0)
+            physics_s+=result.get('physics_s',0.)
             flush()
             counted=writer is not None and (not expert or result['quota_eligible'])
             if writer is not None:
@@ -360,7 +435,61 @@ def _collect_task_episodes(cfg,task,root,progress,executor,attempt):
     counters[FAILURE]['counted']=failure_saved
     unmet={group:targets[group]-counters[group]['counted'] for group in GROUPS if counters[group]['counted']<targets[group]}
     return {'groups':counters,'unmet':unmet|unmet_seconds,'total_frames':sum(bucket['frames'] for bucket in counters.values()),
-            'simulated_frames':simulated_frames}
+            'simulated_frames':simulated_frames,'physics_steps':physics_steps,'physics_s':physics_s}
+
+
+def _discard_open(writer):
+    if writer is not None and not writer.closed:
+        writer.discard()
+
+
+def _cuda_candidate(job,backend,resources):
+    worker=create_rgb_worker(job[0]['world3d'])
+    with worker if worker is not None else nullcontext():
+        writer,result=yield from _attempt_frames(*job,rgb_worker=worker,backend=backend)
+        resources.callback(_discard_open,writer)
+    return writer,result
+
+
+def _collect_cuda(cfg,root,progress,backend):
+    ready={}
+    reports={}
+    order=deque(cfg['world3d']['tasks'])
+    with ExitStack() as quotas:
+        coroutines={task:_task_quota(cfg,task,root,progress,None) for task in order}
+
+        def resume(task,result):
+            try:
+                ready[task]=coroutines[task].send(result)
+            except StopIteration as done:
+                ready.pop(task,None)
+                reports[task]=done.value
+
+        for task,coroutine in coroutines.items():
+            quotas.callback(coroutine.close)
+            resume(task,None)
+        while ready:
+            selected=[]
+            offsets=Counter()
+            stalled=0
+            while len(selected)<backend.batch_size and stalled<len(order):
+                task=order.popleft()
+                order.append(task)
+                request=ready.get(task)
+                offset=offsets[task]
+                if request is None or (request.size is not None and offset>=request.size):
+                    stalled+=1
+                    continue
+                selected.append((task,request.group,request.index+offset,request.job(offset)))
+                offsets[task]+=1
+                stalled=0
+            with ExitStack() as resources:
+                results=run_episodes((_cuda_candidate(job,backend,resources) for *_,job in selected),backend)
+                for (task,group,index,_),result in zip(selected,results,strict=True):
+                    request=ready.get(task)
+                    if request is not None and (request.group,request.index)==(group,index):
+                        resume(task,result)
+    return reports
 
 
 def _task_worker(job):
@@ -376,13 +505,16 @@ def collect_world3d(cfg,progress=print):
     if cfg['simulation']['physics_hz']%settings['frame_hz']:
         raise ValueError('simulation.physics_hz 必须为 world3d.frame_hz 的整数倍')
     cfg['simulation'].update(frame_hz=settings['frame_hz'],end_on_success=True)
+    backend=collection_backend(cfg)
     validate_aloha_assets(project_path(settings['robot_assets']))
     stamp=datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S%fZ')
     root=project_path(settings['output'])/f'run_{stamp}_{uuid4().hex[:6]}'
     root.mkdir(parents=True,exist_ok=False)
     workers=min(cfg['storage']['episode_workers'],len(settings['tasks']))
     reports={}
-    if workers>1:
+    if backend is not None:
+        reports=_collect_cuda(cfg,root,progress,backend)
+    elif workers>1:
         jobs=((cfg,task,root) for task in settings['tasks'])
         for index,result in episode_map(_task_worker,jobs,workers):
             task=settings['tasks'][index]
@@ -401,6 +533,10 @@ def collect_world3d(cfg,progress=print):
             'total_frames':sum(result['total_frames'] for result in reports.values()),
             'simulated_frames':sum(result['simulated_frames'] for result in reports.values()),
             'tasks':reports}
+    if backend is not None:
+        report['cuda']={'physics_s':backend.physics_s,'physics_steps':backend.physics_steps,
+                        'peak_worlds':backend.peak_worlds,'peak_groups':backend.peak_groups,
+                        'peak_native_batch':backend.peak_native_batch}
     temp=root/'summary.json.partial'
     temp.write_text(json.dumps(report,ensure_ascii=False,indent=2),encoding='utf-8')
     temp.replace(root/'summary.json')

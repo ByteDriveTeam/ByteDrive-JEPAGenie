@@ -60,7 +60,7 @@ def export_episode(path,output=None,indices=None,video=None,save_arrays=True,der
     默认用几何光流替换实例显示，保留实例数值；显式 modalities 精确选择。
     """
     rgb_requested=(cfg or {}).get('export',{}).get('world3d_rgb_backend','recorded')
-    with EpisodeReader(path,allow_world3d_render_upgrade=rgb_requested!='recorded') as reader,ExitStack() as stack:
+    with EpisodeReader(path) as reader,ExitStack() as stack:
         world3d=reader.file.attrs.get('pipeline')=='world3d'
         if rgb_requested!='recorded' and not world3d:
             raise ValueError('RGB 后端重渲染只支持 3DWS 回合')

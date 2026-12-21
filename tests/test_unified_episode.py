@@ -13,6 +13,7 @@ import shutil
 
 import h5py
 import numpy as np
+import pytest
 
 from config import load_config,merge_config
 from data import EpisodeReader,ArrayArchiveReader
@@ -56,6 +57,28 @@ def test_online_reconstruct_and_export_have_identical_layout_and_array_packets(t
                 assert a.metadata(index)['flow_pair'] == other.metadata(index)['flow_pair']
                 assert a.metadata(index)['event'] == other.metadata(index)['event']
         assert not a.array(9,'overhead/flow_valid').any()
+
+
+def test_archive_version_is_metadata_and_layout_still_guards_model_restore(tmp_path):
+    cfg=load_config(overrides={'simulation':{'duration_s':.034},'controller':{'mode':'random'},
+                              'storage':{'output':str(tmp_path)}})
+    for setting in cfg['modalities'].values():
+        setting['enabled']=False
+    path=collect(cfg,progress=None)[0]['path']
+    with h5py.File(path,'r+') as file:
+        file.attrs['mujoco_version']='4.0.0'
+    with EpisodeReader(path) as reader:
+        assert reader.mujoco_version=='4.0.0'
+        assert reader.frame(0)['time']==0.
+        assert reader.model().nq==reader.file.attrs['nq']
+    with h5py.File(path,'r+') as file:
+        layout=json.loads(file.attrs['state_layout'])
+        layout[0]['size']+=1
+        file.attrs['state_layout']=json.dumps(layout)
+    with EpisodeReader(path) as reader:
+        assert reader.frame(0)['time']==0.
+        with pytest.raises(ValueError,match='积分状态布局'):
+            reader.model()
 
 
 def test_embedded_assets_sparse_source_indices_and_flow_sampling_survive_moving_file(tmp_path):

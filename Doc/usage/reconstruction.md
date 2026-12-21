@@ -4,7 +4,7 @@
 
 ## Inspect and reconstruct Push T
 
-Use the same MuJoCo version that produced the source Push T episode. To select the latest top-level source episode from the default collection directory, run the following.
+For Push T episodes recorded with another MuJoCo version, reconstruction recompiles the embedded scene and checks the state layout before restoring physics. To select the latest top-level source episode from the default collection directory, run the following.
 
 ```powershell
 $episode = (Get-ChildItem output\datasets\*.h5 | Where-Object Name -notlike '*.derived-*' | Sort-Object LastWriteTime | Select-Object -Last 1).FullName

@@ -425,7 +425,7 @@ class FrameResolver:
 def reconstruct(path,output=None,cfg=None,names=None,indices=None,*,rgb_backend=None):
     """向独立 HDF5 派生文件写结果；参数指纹区分不同相机与估计器。"""
     requested=rgb_backend or (cfg or {}).get('export',{}).get('world3d_rgb_backend','recorded')
-    with EpisodeReader(path,allow_world3d_render_upgrade=requested!='recorded') as reader:
+    with EpisodeReader(path) as reader:
         if requested!='recorded' and reader.file.attrs.get('pipeline')!='world3d':
             raise ValueError('RGB 后端重渲染只支持 3DWS 回合')
         with FrameResolver(reader,cfg,world3d_rgb_backend=requested) as resolver:

@@ -4,7 +4,7 @@
 
 ## 检查与重建 Push T
 
-使用采集原始 Push T 回合时相同的 MuJoCo 版本。以下命令从默认采集目录选择最近的顶层原始回合。
+重建异版本的 Push T 回合时使用内嵌场景重编译模型，并在恢复物理状态前校验状态布局。以下命令从默认采集目录选择最近的顶层原始回合。
 
 ```powershell
 $episode = (Get-ChildItem output\datasets\*.h5 | Where-Object Name -notlike '*.derived-*' | Sort-Object LastWriteTime | Select-Object -Last 1).FullName

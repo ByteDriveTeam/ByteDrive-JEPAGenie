@@ -7,6 +7,7 @@
 """
 
 import argparse
+from contextlib import nullcontext, redirect_stdout
 import json
 import os
 import sys
@@ -18,6 +19,16 @@ def _indices(text):
     if text is None:
         return None
     return [int(value) for value in text.split(',')]
+
+
+def _physics_options(args):
+    simulation={}
+    if args.physics_backend is not None:
+        simulation['physics_backend']=args.physics_backend
+    cuda={key:value for key,value in (('device',args.cuda_device),('batch_size',args.batch_size)) if value is not None}
+    if cuda:
+        simulation['cuda']=cuda
+    return simulation
 
 
 def main(argv=None):
@@ -40,6 +51,10 @@ def main(argv=None):
     world_parser.add_argument('--workers',type=int,help='并行任务数，覆盖 storage.episode_workers')
     world_parser.add_argument('--tasks',help='逗号分隔的任务名')
     world_parser.add_argument('--rgb-backend',choices=['godot','opengl','blender'],help='3D RGB 渲染后端')
+    for collector in (collect_parser,world_parser):
+        collector.add_argument('--physics-backend',choices=['cpu','cuda'])
+        collector.add_argument('--batch-size',type=int,help='同一 CUDA 设备的并行回合数')
+        collector.add_argument('--cuda-device',type=int,help='CUDA 设备编号')
     for command in ('stats', 'train'):
         child = sub.add_parser(command)
         child.add_argument('--config')
@@ -164,18 +179,24 @@ def main(argv=None):
             world['output']=args.output
         if world:
             overrides['world3d']=world
+        simulation=_physics_options(args)
         if args.seed is not None:
-            overrides['simulation']={'seed':args.seed}
+            simulation['seed']=args.seed
+        if simulation:
+            overrides['simulation']=simulation
         if args.workers is not None:
             overrides['storage']={'episode_workers':args.workers}
-        report=collect_world3d(load_config(args.config,overrides),progress=lambda line:print(line,file=sys.stderr))
+        cfg=load_config(args.config,overrides)
+        with redirect_stdout(sys.stderr) if cfg['simulation']['physics_backend']=='cuda' else nullcontext():
+            report=collect_world3d(cfg,progress=lambda line:print(line,file=sys.stderr))
         print(json.dumps(report,ensure_ascii=False,indent=2))
         if not report['completed']:
             raise SystemExit(2)
     elif args.command == 'collect':
         from src.recording import collect
         overrides={}
-        simulation={key:getattr(args,key) for key in ('seed','episodes') if getattr(args,key) is not None}
+        simulation=_physics_options(args)
+        simulation.update({key:getattr(args,key) for key in ('seed','episodes') if getattr(args,key) is not None})
         if args.duration is not None:
             simulation['duration_s']=args.duration
         if simulation:
@@ -191,7 +212,10 @@ def main(argv=None):
             overrides['storage']=storage
         if args.metadata_only:
             overrides['modalities']={name:{'enabled':False} for name in ('rgb','depth','flow','seg','cube_force','table_force')}
-        print(json.dumps(collect(load_config(args.config,overrides)),ensure_ascii=False,indent=2))
+        cfg=load_config(args.config,overrides)
+        with redirect_stdout(sys.stderr) if cfg['simulation']['physics_backend']=='cuda' else nullcontext():
+            results=collect(cfg)
+        print(json.dumps(results,ensure_ascii=False,indent=2))
     elif args.command == 'inspect':
         from data import EpisodeReader
         with EpisodeReader(project_path(args.episode)) as reader:

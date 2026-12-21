@@ -8,12 +8,11 @@
 """
 
 from collections import OrderedDict
-import json
 
 import mujoco
 import numpy as np
 
-from src.physics import MODEL_FIELDS, restore, state_attributes
+from src.physics import MODEL_FIELDS, restore
 from .rendering import SceneBridge, create_rgb_worker, render_cameras
 from .points import DepthCloud
 
@@ -26,13 +25,7 @@ class RGBReplay:
         self.backend=backend
         description=reader.description
         self.worker=create_rgb_worker(settings,backend)
-        self.model=reader.world3d_render_model()
-        if reader.world3d_render_upgrade:
-            recorded=reader.file.attrs
-            actual=state_attributes(self.model)
-            if (any(recorded.get(key)!=actual[key] for key in ('state_spec','nq','nv')) or
-                    json.loads(recorded.get('state_layout','[]'))!=json.loads(actual['state_layout'])):
-                raise ValueError('旧 3DWS 回合的物理状态布局与重编译场景不一致')
+        self.model=reader.model()
         self.data=mujoco.MjData(self.model)
         self.fields={name:getattr(self.model,name).copy() for name in MODEL_FIELDS}
         self.constants_changed=False

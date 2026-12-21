@@ -39,6 +39,6 @@ Blender 使用 MuJoCo 的同帧状态和相机标定生成 RGB。深度、有效
 
 `world3d.blender_gpu_backend` 默认为 `auto`，也可在采集与离线重渲染时选用 `opengl` 或 `vulkan`。回合头和导出清单记录实际使用的 Blender 图形后端和设备。
 
-已验证的 4.0.0 → 4.0.1 重放路径用于 3DWS 的显式重渲染。Python 跨版本直接读取此类档案时，使用 `EpisodeReader(..., allow_world3d_render_upgrade=True)`。
+归档读取支持跨版本。恢复模型时，异版本回合用内嵌场景重新编译并核对状态布局。3DWS 重渲染还会核对相机标定与深度点云采样坐标。
 
 [渲染管线、缓存匹配与限制](../渲染管线.md)

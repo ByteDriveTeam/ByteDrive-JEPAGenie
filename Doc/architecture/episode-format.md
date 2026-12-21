@@ -20,7 +20,7 @@ storage.overlap_episodes 默认 true，仅多回合 episode 采集生效。Recor
 
 ## 回合头与字段布局
 
-根属性包含 schema_version=2、array_archive_version=3、bundle_id、最终 config、settings（实际编码精度）、实体/顺序、seed、MuJoCo/Python 版本、completed、committed_frames、status、metrics、state_spec 和 state_layout。config.storage.numeric_export 与实际 settings 同步保存。常规精确模型恢复要求相同 MuJoCo 版本。3DWS 显式 RGB 重渲染有受限的 [4.0.0 → 4.0.1 重放路径](../渲染管线.md#历史记录与元信息)。`ArrayArchiveReader` 可直接解码数值。文件的根结构及模态载荷相同，来源配置、采样开关、事件来源和统计值可以不同，不保证两个来源的整文件哈希相同。
+根属性包含 schema_version=2、array_archive_version=3、bundle_id、最终 config、settings（实际编码精度）、实体/顺序、seed、MuJoCo/Python 版本、completed、committed_frames、status、metrics、state_spec 和 state_layout。config.storage.numeric_export 与实际 settings 同步保存。CUDA 回合另记 physics_backend、mujoco_warp_version 和 warp_version。读取保存的帧无需加载模型。跨版本恢复模型使用归档 XML 和资产重新编译并校验积分状态布局。`ArrayArchiveReader` 可直接解码数值。文件的根结构及模态载荷相同，来源配置、采样开关、事件来源和统计值可以不同，不保证两个来源的整文件哈希相同。
 
 | 路径 | 类型与含义 |
 | --- | --- |

@@ -63,6 +63,15 @@ def _bounded_delta(delta,limit):
     return delta*min(1.0,limit/max(np.linalg.norm(delta),1.e-12))
 
 
+def _grip_contacts(model,data,pad_owners):
+    wrench=np.empty(6)
+    for index in range(data.ncon):
+        contact=data.contact[index]
+        if contact.efc_address>=0 and any(geom in pad_owners for geom in contact.geom):
+            mujoco.mj_contactForce(model,data,index,wrench)
+            yield contact.geom,contact.flex,contact.pos,contact.frame[:3],wrench[0]
+
+
 class ArmControl:
     """使用可达的增量逆解和位置执行器，通过双方指腹接触验证抓持。"""
 
@@ -138,7 +147,7 @@ class ArmControl:
         locations=np.concatenate((self.positions(),self.data.site_xpos[self.finger_sites.ravel()]))
         return bool(np.any(locations<self.lower) or np.any(locations>self.upper))
 
-    def update_grips(self,commands):
+    def update_grips(self,commands,contacts=None):
         """从刚求解的碰撞检测同一目标在两块内侧指腹间承受的夹持力。"""
         model,data=self.model,self.data
         self.grips=[None,None]
@@ -155,29 +164,26 @@ class ArmControl:
         if not targets:
             return
         normals=np.zeros((2,2))
-        wrench=np.empty(6)
-        for index in range(data.ncon):
-            contact=data.contact[index]
-            if contact.efc_address<0:
-                continue
+        if contacts is None:
+            contacts=_grip_contacts(model,data,self.pad_owners)
+        for geoms,flexes,position,normal,force in contacts:
             for side,sign in ((0,1),(1,-1)):
-                pad=int(contact.geom[side])
+                pad=int(geoms[side])
                 owner=self.pad_owners.get(pad)
                 if owner is None or owner[0] not in targets:
                     continue
                 arm,finger=owner
                 body,flex,point=targets[arm]
-                other=int(contact.geom[1-side])
+                other=int(geoms[1-side])
                 if flex>=0:
-                    if contact.flex[1-side]!=flex or np.linalg.norm(contact.pos-point)>self.servo['grasp_radius_m']:
+                    if flexes[1-side]!=flex or np.linalg.norm(position-point)>self.servo['grasp_radius_m']:
                         continue
                 elif other<0 or model.geom_bodyid[other]!=body:
                     continue
-                outward=sign*contact.frame[:3]
+                outward=sign*normal
                 if outward@data.geom_xmat[pad].reshape(3,3)[:,2]<FINGER_INNER_COSINE:
                     continue
-                mujoco.mj_contactForce(model,data,index,wrench)
-                normals[arm,finger]+=wrench[0]
+                normals[arm,finger]+=force
         for arm in targets:
             if np.min(normals[arm])>self.servo['grasp_min_normal_n']:
                 self.grips[arm]=commands[arm].grasp.body

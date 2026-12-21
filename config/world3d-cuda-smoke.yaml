@@ -1,0 +1,20 @@
+# 每种任务保留两个短回合，检查跨任务并行和刚体合批。
+simulation:
+  settle_s: 0.1
+world3d:
+  output: output/world3d-cuda-smoke
+  rgb_backend: opengl
+  quotas:
+    expert: 0
+    expert_mixed: 0
+    expert_random: 0
+    random: 2
+    retries: 0
+    failure_limit: 0
+  limits:
+    assembly: {duration_s: 0.2}
+    cloth: {duration_s: 0.2}
+    pusht: {duration_s: 0.2}
+    box: {duration_s: 0.2}
+    rope: {duration_s: 0.2}
+    marker: {duration_s: 0.2}
