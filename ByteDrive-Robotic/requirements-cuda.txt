@@ -1,0 +1,2 @@
+-r requirements.txt
+gsplat>=1.5.3,<1.6

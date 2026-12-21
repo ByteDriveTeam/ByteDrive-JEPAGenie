@@ -1,0 +1,27 @@
+"""校验视觉模型的张量接口及运行设备。"""
+
+
+def validate_inputs(rgb, K, world_to_camera, near_far, bounds):
+    """检查公开图像编码接口的批次、相机轴和设备。"""
+    if rgb.ndim != 5 or rgb.shape[1:3] != (3, 3) or min(rgb.shape) < 1 or not rgb.is_floating_point():
+        raise ValueError("RGB 应为 [B,3,3,H,W] 浮点张量，视角顺序是左腕、右腕、顶部")
+    batch = rgb.shape[0]
+    fields = ((K, (batch, 3, 3, 3)), (world_to_camera, (batch, 3, 4, 4)),
+              (near_far, (batch, 3, 2)), (bounds, (batch, 2, 3)))
+    if any(item.shape != shape or item.device != rgb.device or not item.is_floating_point()
+           for item, shape in fields):
+        raise ValueError("标定和工作区须使用与 RGB 匹配的批次、形状、设备以及浮点类型")
+
+
+def require_cuda(precision):
+    """为正式训练检查 CUDA、指定精度和 gsplat。"""
+    import torch
+
+    if not torch.cuda.is_available():
+        raise RuntimeError("正式训练与验证需要安装 CUDA 版 PyTorch 的 NVIDIA 训练机")
+    if precision == "bf16" and not torch.cuda.is_bf16_supported(including_emulation=False):
+        raise RuntimeError("当前 CUDA 设备不支持 BF16，请在配置选择 fp32")
+    try:
+        import gsplat  # noqa: F401
+    except ImportError as error:
+        raise RuntimeError("正式训练与验证需要安装 requirements-cuda.txt 中的 gsplat") from error

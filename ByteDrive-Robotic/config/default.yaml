@@ -1,0 +1,50 @@
+collector_root: ..
+data: ../datasets_output/world3d-all-4h
+output: output/training/vision
+dino_weights: model/dinov3-vits16plus-pretrain-lvd1689m
+
+model:
+  level1_size: [48, 48, 24]  # XYZ
+  channels: [128, 192, 256]  # Level 1 到 Level 3
+  offset_fraction: 0.06666666666666667  # 原图短边的最大偏移比例
+
+training:
+  seed: 0
+  epochs: 100
+  batch_size: 2  # 一次并行前向的帧数
+  accumulation_steps: 4
+  log_every: 50  # 按优化更新步，0 关闭步级日志
+  checkpoint_every: 500  # 按优化更新步，0 仅在训练阶段和 epoch 完成时保存
+  dino_cache_dir: null  # 可选的冻结 DINO 特征缓存
+  num_workers: 2
+  open_files_per_worker: 16
+  validation_fraction: 0.1
+  precision: bf16
+  render_size: [424, 240]  # GS 监督的 [宽, 高]，null 使用原始分辨率
+  learning_rate: 0.0003
+  weight_decay: 0.001
+  warmup_fraction: 0.05
+  min_lr_ratio: 0.05  # 3DWS predictor 的余弦终点比例
+  clip_grad: 1.0
+  ema_decay: 0.999
+  augmentation:
+    brightness: 0.20  # 三视角共享的对称亮度增益幅度
+    color_gain: 0.05  # 各视角、各 RGB 通道独立的增益幅度
+    wrist_dropout: 0.20  # 随机屏蔽一只腕部相机的概率
+
+# 与 3DWS 自编码器使用同一套损失定义和默认权重。
+supervision:
+  opacity_init: 0.52
+  opacity_bounds: [0.505, 0.999]
+  gs_grid_schedule: {warmup_fraction: 0.10, full_prediction_fraction: 0.40}
+  ssim_weight: 0.2
+  random_background: true
+  depth_near_m: 0.01
+  depth_far_m: 3.0
+  depth_smooth_l1_beta: 0.01
+  occupancy_focal_gamma: 2.0
+  occupancy_dice_weight: 0.5
+  loss_weights: {rgb: 1.0, depth: 0.10, coverage: 0.05, seg: 0.05, occupancy: 0.15, opacity_bounds: 0.001}
+  loss_curriculum:
+    ramp_fraction: 0.2
+    start_scales: {occupancy: 0.75, rgb: 0.5, depth: 0.125, seg: 0.5, coverage: 1.0, opacity_bounds: 1.0}
