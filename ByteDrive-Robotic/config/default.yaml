@@ -7,6 +7,7 @@ model:
   level1_size: [48, 48, 24]  # XYZ
   channels: [128, 192, 256]  # Level 1 到 Level 3
   offset_fraction: 0.06666666666666667  # 原图短边的最大偏移比例
+  attention_backend: torch  # NVIDIA GPU 可选 cuda（聚合）或 cuda_fused（采样与聚合）
 
 training:
   seed: 0
@@ -17,6 +18,10 @@ training:
   checkpoint_every: 500  # 按优化更新步，0 仅在训练阶段和 epoch 完成时保存
   dino_cache_dir: null  # 可选的冻结 DINO 特征缓存
   num_workers: 2
+  prefetch_batches: 2  # 每个训练 worker 的预取批次数
+  validation_num_workers: null  # null 沿用训练的 worker 数量
+  prefetch_validation: false  # 提前启动首轮验证 worker，增加训练期的主机预取内存
+  packed_gaussians: false  # CUDA 重建中以设备帧索引组织高斯
   open_files_per_worker: 16
   validation_fraction: 0.1
   precision: bf16
@@ -38,6 +43,8 @@ supervision:
   opacity_bounds: [0.505, 0.999]
   gs_grid_schedule: {warmup_fraction: 0.10, full_prediction_fraction: 0.40}
   ssim_weight: 0.2
+  ssim_backend: torch  # cuda 显式启用父项目的专用 CUDA 算子
+  gaussian_feature_backend: torch  # triton 启用父项目的多模态渲染特征融合
   random_background: true
   depth_near_m: 0.01
   depth_far_m: 3.0

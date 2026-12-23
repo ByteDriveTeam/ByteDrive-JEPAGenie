@@ -4,7 +4,7 @@
 依赖: torch, numpy, 标准库, .model（延迟导入 rotation_matrix）, gsplat（可选 CUDA 后端）
 读取配置: —
 对外接口: RenderedViews, camera_matrices, matrix_to_quaternion, eval_sh_colors, render_gaussians,
-    world_covariance, pack_covariance
+    render_gaussian_group, world_covariance, pack_covariance
 """
 
 from dataclasses import dataclass
@@ -15,6 +15,9 @@ from math import ceil
 import numpy as np
 import torch
 from torch.nn import functional as F
+from torch.nn.utils.rnn import pad_sequence
+
+from .checks import supports_triton_cuda
 
 
 _ALPHA_THRESHOLD = 1.0 / 255.0
@@ -162,6 +165,19 @@ def _visible_colors(sh, means, viewmats, camera_ids, gaussian_ids, sh_degree, so
     return _sh_colors(sh[source_ids].float(), directions, sh_degree)
 
 
+def _visible_features(sh, means, viewmats, camera_ids, gaussian_ids, sh_degree, source_ids, semantic, depths, opacity,
+                      *, feature_backend="torch"):
+    if (feature_backend == "triton" and sh_degree == 1 and sh.shape[1:] == (4, 3) and semantic.shape[1] == 4
+            and len(gaussian_ids) and means.dtype == depths.dtype == opacity.dtype == torch.float32
+            and supports_triton_cuda(means.device)):
+        from .gaussian_features_cuda import visible_gaussian_features
+
+        return visible_gaussian_features(sh, means, viewmats, camera_ids, gaussian_ids, source_ids,
+                                         semantic, depths, opacity)
+    rgb = _visible_colors(sh, means, viewmats, camera_ids, gaussian_ids, sh_degree, source_ids)
+    return torch.cat((rgb, semantic[source_ids].float(), depths[:, None]), dim=-1), opacity[gaussian_ids]
+
+
 def _empty_views(shape, num_sem, *fields):
     zero = sum(field.float().sum() * 0.0 for field in fields if field is not None)
     return RenderedViews(rgb=zero.expand(*shape, 3).clone(), depth=zero.expand(shape).clone(),
@@ -201,7 +217,8 @@ def _gsplat_packed_options(project, intersect):
 
 
 def _rasterize_gsplat(means, quats, scales, opacities, active, sh, semantic, viewmats, Ks, width, height,
-                      near_plane, far_plane, sh_degree, *, covars=None):
+                      near_plane, far_plane, sh_degree, *, covars=None, gaussian_frames=None, camera_frames=None,
+                      feature_backend="torch"):
     from gsplat import fully_fused_projection, isect_offset_encode, isect_tiles, rasterize_to_pixels
 
     opacity_bounds, image_ids = _gsplat_packed_options(fully_fused_projection, isect_tiles)
@@ -216,6 +233,9 @@ def _rasterize_gsplat(means, quats, scales, opacities, active, sh, semantic, vie
     if not gaussian_ids.numel():
         return _empty_views((cams, height, width), semantic.shape[-1],
                             means, scales, quats, opacities, sh, semantic, covars)
+    if gaussian_frames is not None:
+        visible = gaussian_frames[gaussian_ids] == camera_frames[camera_ids]
+        radii = torch.where(visible if radii.ndim == 1 else visible[:, None], radii, 0)
 
     tile_size = 16
     tile_width, tile_height = ceil(width / tile_size), ceil(height / tile_size)
@@ -227,9 +247,10 @@ def _rasterize_gsplat(means, quats, scales, opacities, active, sh, semantic, vie
     )
     offsets = isect_offset_encode(intersections, cams, tile_width, tile_height)
     source_ids = gaussian_ids if active is None else active[gaussian_ids]
-    rgb = _visible_colors(sh, means, viewmats, camera_ids, gaussian_ids, sh_degree, source_ids)
-    features = torch.cat((rgb, semantic[source_ids].float(), depths[:, None]), dim=-1)
-    visible_opacities = opacities[gaussian_ids]
+    features, visible_opacities = _visible_features(
+        sh, means, viewmats, camera_ids, gaussian_ids, sh_degree, source_ids, semantic, depths, opacities,
+        feature_backend=feature_backend,
+    )
     rendered = [rasterize_to_pixels(
         means2d, conics, channels, visible_opacities, width, height, tile_size, offsets, flatten_ids, packed=True,
     ) for channels in features.split(32, dim=-1)]
@@ -367,7 +388,8 @@ def _rasterize_torch(means, rotmats, scales, opacities, active, sh, semantic, vi
 
 def render_gaussians(center, scale, rotation, opacity, color, semantic, viewmats, Ks, width, height,
                      *, sh_degree, near_plane=0.01, far_plane=3.0, backend="auto", all_active=False,
-                     rotation_orthonormal=False, world_stretch=None):
+                     rotation_orthonormal=False, world_stretch=None, gaussian_frames=None, camera_frames=None,
+                     feature_backend="torch"):
     """渲染 Gaussian。解码器保证 all_active 路径只传入已选中的槽位。"""
     from .model import rotation_matrix
 
@@ -419,6 +441,8 @@ def render_gaussians(center, scale, rotation, opacity, color, semantic, viewmats
             return _rasterize_gsplat(
                 means_a, quats_a, scales_a, opacities_a, active, color, semantic,
                 viewmats, Ks, width, height, near_plane, far_plane, sh_degree, covars=covars,
+                gaussian_frames=gaussian_frames, camera_frames=camera_frames,
+                feature_backend=feature_backend,
             )
         if chosen == "torch":
             return _rasterize_torch(
@@ -426,3 +450,148 @@ def render_gaussians(center, scale, rotation, opacity, color, semantic, viewmats
                 viewmats, Ks, width, height, near_plane, far_plane, sh_degree, stretch=stretch,
             )
         raise ValueError(f"不支持的 3DGS 渲染后端: {backend}")
+
+
+def _empty_frame(field, views, height, width):
+    stretch = getattr(field, "world_stretch", None)
+    geometry = () if stretch is None else (stretch,)
+    return _empty_views((len(views["viewmat"]), height, width), field.semantic.shape[-1],
+                        field.center, field.scale, field.rotation, field.opacity,
+                        field.color, field.semantic, *geometry)
+
+
+def render_gaussian_group(fields, views, height, width, *, sh_degree, near_plane, far_plane, feature_backend="torch"):
+    """Project and rasterize an equal-resolution group; preserve empty frames and camera counts."""
+    if fields and fields[0].center.is_cuda and torch.is_grad_enabled():
+        # gsplat 1.5.3 packed projection backward groups warp lanes by scene-local IDs.
+        # Independent scene launches keep those IDs unique across the reduction domain.
+        return [
+            render_gaussians(
+                field.center, field.scale, field.rotation, field.opacity, field.color, field.semantic,
+                view["viewmat"], view["K"], width, height, sh_degree=sh_degree, near_plane=near_plane,
+                far_plane=far_plane, backend="gsplat", all_active=True,
+                rotation_orthonormal=field.rotation_orthonormal, world_stretch=field.world_stretch,
+                feature_backend=feature_backend,
+            )
+            for field, view in zip(fields, views, strict=True)
+        ]
+    active = [index for index, field in enumerate(fields) if field.opacity.numel()]
+    rendered = {}
+    if active:
+        results = _render_nonempty_group([fields[index] for index in active], [views[index] for index in active],
+                                         height, width, sh_degree, near_plane, far_plane, feature_backend=feature_backend)
+        rendered = dict(zip(active, results, strict=True))
+    # 空帧直接沿用单帧渲染的零梯度路径。
+    return [rendered[index] if index in rendered else _empty_frame(field, view, height, width)
+            for index, (field, view) in enumerate(zip(fields, views, strict=True))]
+
+
+def render_packed_gaussian_frames(gaussians, cameras, *, sh_degree, near_plane, far_plane, feature_backend="torch"):
+    """Render device-indexed scenes; associate cameras with scenes before tile intersection.
+
+    Cameras are ordered (viewmat, K, height, width) tuples, one per source frame.
+    gsplat projects against the shared arrays, then zero radii remove all cross-frame pairs.
+    """
+    groups = {}
+    for frame, (viewmats, intrinsics, height, width) in enumerate(cameras):
+        groups.setdefault((height, width), []).append((frame, viewmats, intrinsics))
+    outputs = [None] * len(cameras)
+    field = gaussians.field
+    gaussian_frames = gaussians.frame_indices.repeat_interleave(field.opacity.shape[1])
+    for (height, width), scenes in groups.items():
+        indices, views, intrinsics = zip(*scenes, strict=True)
+        counts = tuple(len(view) for view in views)
+        camera_frames = gaussian_frames.new_tensor([index for index, count in zip(indices, counts, strict=True)
+                                                    for _ in range(count)])
+        rendered = render_gaussians(
+            field.center, field.scale, field.rotation, field.opacity, field.color, field.semantic,
+            torch.cat(views), torch.cat(intrinsics), width, height, sh_degree=sh_degree,
+            near_plane=near_plane, far_plane=far_plane, backend="gsplat", all_active=True,
+            rotation_orthonormal=field.rotation_orthonormal, world_stretch=field.world_stretch,
+            gaussian_frames=gaussian_frames, camera_frames=camera_frames,
+            feature_backend=feature_backend,
+        )
+        for index, rgb, depth, semantic, alpha in zip(
+            indices, rendered.rgb.split(counts), rendered.depth.split(counts),
+            rendered.semantic.split(counts), rendered.alpha.split(counts), strict=True,
+        ):
+            outputs[index] = RenderedViews(rgb, depth, semantic, alpha)
+    return outputs
+
+
+def _render_nonempty_group(fields, views, height, width, sh_degree, near_plane, far_plane, *, feature_backend="torch"):
+    from gsplat import fully_fused_projection, isect_offset_encode, isect_tiles, rasterize_to_pixels
+
+    from .model import rotation_matrix
+
+    with torch.autocast(fields[0].center.device.type, enabled=False):
+        centers = [field.center.flatten(0, 1).float() for field in fields]
+        lengths = [len(center) for center in centers]
+        cameras = [len(view["viewmat"]) for view in views]
+        means = pad_sequence(centers, batch_first=True)
+        scales = [field.scale.flatten(0, 1).float() for field in fields]
+        rotations = [rotation_matrix(field.rotation.flatten(0, 1).float(),
+                                     orthonormal=field.rotation_orthonormal) for field in fields]
+        valid = torch.arange(means.shape[1], device=means.device) < means.new_tensor(lengths, dtype=torch.long)[:, None]
+        stretches = [getattr(field, "world_stretch", None) for field in fields]
+        if any(stretch is not None for stretch in stretches):
+            covars = []
+            for field, scale, rotation, stretch in zip(fields, scales, rotations, stretches, strict=True):
+                if stretch is not None:
+                    stretch = stretch.expand_as(field.scale).flatten(0, 1).float()
+                covars.append(pack_covariance(world_covariance(scale, rotation, stretch)))
+            covars = pad_sequence(covars, batch_first=True)
+            covars = torch.where(valid[..., None], covars, means.new_tensor((1, 0, 0, 1, 0, 1)))
+            quats = scales = None
+        else:
+            covars = None
+            scales = pad_sequence(scales, batch_first=True, padding_value=1)
+            quats = pad_sequence([matrix_to_quaternion(matrix) for matrix in rotations], batch_first=True)
+            quats = torch.where(valid[..., None], quats, means.new_tensor((1, 0, 0, 0)))
+        opacity = pad_sequence([field.opacity.flatten().float() for field in fields], batch_first=True)
+        semantic = pad_sequence([field.semantic.flatten(0, 1).float() for field in fields], batch_first=True)
+        sh = pad_sequence([field.color.flatten(0, 1).float() for field in fields], batch_first=True)
+
+        # 重复一个有效相机补齐输入维度，稍后仅返回实际相机的渲染。
+        camera_count = max(cameras)
+        viewmats, intrinsics = (torch.stack([
+            torch.cat((view[key], view[key][:1].expand(camera_count - length, *view[key].shape[1:])))
+            for view, length in zip(views, cameras, strict=True)
+        ]).float() for key in ("viewmat", "K"))
+        batch, slots = means.shape[:2]
+        image_count = batch * camera_count
+        batch_ids, camera_ids, gaussian_ids, radii, means2d, depth, conics, _ = fully_fused_projection(
+            means, covars, quats, scales, viewmats, intrinsics, width, height, eps2d=_EPS2D,
+            near_plane=near_plane, far_plane=far_plane, packed=True,
+            opacities=opacity,
+        )
+        if not gaussian_ids.numel():
+            return [_empty_frame(field, view, height, width)
+                    for field, view in zip(fields, views, strict=True)]
+
+        image_ids = batch_ids * camera_count + camera_ids
+        sources = batch_ids * slots + gaussian_ids
+        real_camera = camera_ids < image_ids.new_tensor(cameras)[batch_ids]
+        active = valid[batch_ids, gaussian_ids] & real_camera
+        radii = torch.where(active[:, None], radii, 0)
+        tile_size = 16
+        tile_width, tile_height = ceil(width / tile_size), ceil(height / tile_size)
+        _, intersections, flatten_ids = isect_tiles(
+            means2d, radii, depth, tile_size, tile_width, tile_height, packed=True, n_images=image_count,
+            image_ids=image_ids, gaussian_ids=gaussian_ids,
+        )
+        offsets = isect_offset_encode(intersections, image_count, tile_width, tile_height)
+        values, visible_opacity = _visible_features(
+            sh.flatten(0, 1), means.flatten(0, 1), viewmats.flatten(0, 1), image_ids, sources, sh_degree, sources,
+            semantic.flatten(0, 1), depth, opacity.flatten(), feature_backend=feature_backend,
+        )
+        pixels, alpha = rasterize_to_pixels(
+            means2d, conics, values, visible_opacity, width, height, tile_size, offsets,
+            flatten_ids, packed=True,
+        )
+        pixels = pixels.unflatten(0, (batch, camera_count))
+        alpha = alpha.unflatten(0, (batch, camera_count))[..., 0]
+        expected_depth = _expected_depth(pixels[..., -1], alpha)
+        return [RenderedViews(rgb=pixels[item, :count, ..., :3], depth=expected_depth[item, :count],
+                                       semantic=pixels[item, :count, ..., 3:-1], alpha=alpha[item, :count])
+                for item, count in enumerate(cameras)]

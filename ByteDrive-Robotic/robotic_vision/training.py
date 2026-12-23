@@ -35,18 +35,45 @@ OCCUPANCY_RATES = ("precision", "recall", "iou")
 RECONSTRUCTION_TERMS = ("rgb", "depth", "coverage", "seg", "occupancy")
 
 
+def _rgb_augmentation(batch, views, device, options):
+    brightness = torch.rand((batch, 1, 1, 1, 1), device=device)
+    brightness = 1 + (2 * brightness - 1) * options["brightness"]
+    color_gain = torch.rand((batch, views, 3, 1, 1), device=device)
+    color_gain = 1 + (2 * color_gain - 1) * options["color_gain"]
+    active = torch.ones((batch, views), dtype=torch.bool, device=device)
+    wrist = torch.randint(2, (batch, 1), device=device)
+    keep = torch.rand((batch, 1), device=device) >= options["wrist_dropout"]
+    active.scatter_(1, wrist, keep)
+    return brightness, color_gain, active
+
+
 def _augment_rgb(rgb, options):
     """对编码 RGB 应用亮度、颜色增益及单腕遮挡掩码。"""
-    batch, views = rgb.shape[:2]
-    brightness = torch.rand((batch, 1, 1, 1, 1), device=rgb.device)
-    brightness = 1 + (2 * brightness - 1) * options["brightness"]
-    color_gain = torch.rand((batch, views, 3, 1, 1), device=rgb.device)
-    color_gain = 1 + (2 * color_gain - 1) * options["color_gain"]
-    active = torch.ones((batch, views), dtype=torch.bool, device=rgb.device)
-    wrist = torch.randint(2, (batch, 1), device=rgb.device)
-    keep = torch.rand((batch, 1), device=rgb.device) >= options["wrist_dropout"]
-    active.scatter_(1, wrist, keep)
+    brightness, color_gain, active = _rgb_augmentation(*rgb.shape[:2], rgb.device, options)
     return (rgb * brightness * color_gain).clamp(0, 1), active
+
+
+def _device_rgb(raw_rgb, device):
+    return raw_rgb.to(device, non_blocking=True).movedim(-1, 2).float().div_(255)
+
+
+def _encode_dino(dino, raw_rgb, device, precision, augmentation, *, training, cache):
+    if training and (augmentation["brightness"] or augmentation["color_gain"]):
+        cache = None
+    active = None
+    if cache is None:
+        rgb = _device_rgb(raw_rgb, device)
+        if training:
+            rgb, active = _augment_rgb(rgb, augmentation)
+        return dino(rgb).to(dino_feature_dtype(precision)), active
+    if training:
+        # Keep both RNG draws even at zero gains so wrist masks and later randomness match.
+        _, _, active = _rgb_augmentation(*raw_rgb.shape[:2], device, augmentation)
+    tokens = cache.encode_missing(
+        dino, raw_rgb, device, precision,
+        lambda missing: _device_rgb(raw_rgb if len(missing) == len(raw_rgb) else raw_rgb[missing], device),
+    )
+    return tokens, active
 
 
 def reconstruction(model, volume, sample, settings, device, *, backend, training=False, predicted=1.0):
@@ -83,20 +110,17 @@ def _reconstruction_group(model, volume, group, settings, device, *, backend, tr
         selected = torch.stack([target.occupied[-1] for target in targets])
         if predicted > 0:
             use_truth = (torch.rand(batch, device="cpu") >= predicted).to(device, non_blocking=True)
-    rgb = raw_rgb.to(device, non_blocking=True).movedim(-1, 2).float().div_(255)
-    active_views = None
     augmentation = settings["training"]["augmentation"]
-    if training:
-        rgb, active_views = _augment_rgb(rgb, augmentation)
-        if augmentation["brightness"] or augmentation["color_gain"]:
-            cache = None
     precision = _compute_precision(settings, device)
     calibration = [encoder[key].to(device, non_blocking=True) for key in ("K", "viewmat", "near_far")]
     with torch.autocast(device.type, dtype=torch.bfloat16, enabled=precision == "bf16"):
-        tokens = (model.dino(rgb).to(dino_feature_dtype(precision)) if cache is None
-                  else cache.encode(model.dino, raw_rgb, rgb, precision))
-        output = volume(tokens, *calibration, bounds, rgb.shape[-2:], selected,
-                        active_views=active_views, use_truth=use_truth)
+        tokens, active_views = _encode_dino(model.dino, raw_rgb, device, precision, augmentation,
+                                           training=training, cache=cache)
+        gaussian_options = ({"packed_gaussians": True}
+                            if backend == "gsplat" and device.type == "cuda"
+                            and settings["training"].get("packed_gaussians", False) else {})
+        output = volume(tokens, *calibration, bounds, raw_rgb.shape[2:4], selected,
+                        active_views=active_views, use_truth=use_truth, **gaussian_options)
 
     supervision = {**settings["supervision"], "sh_degree": GS_SH_DEGREE}
     if backend == "gsplat":
@@ -293,12 +317,15 @@ def _load(path):
 
 def _resume_settings(settings):
     runtime_paths = {"data", "output", "collector_root", "dino_weights"}
-    runtime_options = {"epochs", "num_workers", "open_files_per_worker", "log_every", "checkpoint_every",
-                       "dino_cache_dir"}
+    runtime_options = {"epochs", "num_workers", "validation_num_workers", "prefetch_validation", "open_files_per_worker",
+                       "log_every", "checkpoint_every", "packed_gaussians", "dino_cache_dir", "prefetch_batches"}
     contract = {key: value for key, value in settings.items() if key not in runtime_paths}
+    contract["model"] = {key: value for key, value in settings["model"].items() if key != "attention_backend"}
     contract["training"] = {key: value for key, value in settings["training"].items() if key not in runtime_options}
     contract["training"].setdefault("accumulation_steps", 1)
     supervision = settings["supervision"]
+    supervision = {key: value for key, value in supervision.items()
+                   if key not in ("ssim_backend", "gaussian_feature_backend")}
     curriculum = supervision["loss_curriculum"]
     scales = {**dict.fromkeys(supervision["loss_weights"], 1.0), **curriculum["start_scales"]}
     contract["supervision"] = {**supervision, "loss_curriculum": {**curriculum, "start_scales": scales}}
@@ -441,6 +468,9 @@ def _train(settings, device, *, resume):
         resources.callback(train_loader.close)
         validation_loader = ArchiveLoader(splits["validation"], settings, device, training=False)
         resources.callback(validation_loader.close)
+        if options.get("prefetch_validation", False):
+            prefetch = collector.load("src.training.validation_prefetch")
+            train_loader, validation_loader = prefetch.prefetch_first_validation(train_loader, validation_loader)
         cache_dir = options.get("dino_cache_dir")
         cache = DinoCache(cache_dir, encoder) if cache_dir else None
         step_log = output / "steps.jsonl"
@@ -506,10 +536,14 @@ def _validation_entries(state, settings, data, saved_split, *, cache_dir=None):
 
 
 def validate(checkpoint, *, data=None, collector_root=None, dino_weights=None, saved_split=False, dino_cache_dir=None,
-             precision=None):
+             precision=None, num_workers=None):
     """加载发布权重，验证保存的回合划分或指定的外部数据。"""
+    if num_workers is not None and (type(num_workers) is not int or num_workers < 0):
+        raise ValueError("验证 num_workers 应为非负整数")
     state = _load(checkpoint)
     settings = state["settings"]
+    if num_workers is not None:
+        settings["training"]["validation_num_workers"] = num_workers
     if precision is not None:
         if precision not in ("fp32", "bf16"):
             raise ValueError("验证 precision 应为 fp32 或 bf16")

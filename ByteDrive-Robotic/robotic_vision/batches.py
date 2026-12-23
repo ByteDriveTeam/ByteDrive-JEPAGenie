@@ -66,11 +66,14 @@ class ArchiveLoader(DataLoader):
         options = settings["training"]
         dataset = ArchiveDataset(entries, settings["collector_root"], open_files=options["open_files_per_worker"],
                                  render_size=options.get("render_size"))
-        workers = min(options["num_workers"], len(dataset))
+        validation_workers = None if training else options.get("validation_num_workers")
+        workers = min(options["num_workers"] if validation_workers is None else validation_workers, len(dataset))
         sampler = _FrameOrder(len(dataset), options["seed"], training)
         generator = torch.Generator().manual_seed(options["seed"])
         worker_options = {"multiprocessing_context": "spawn", "persistent_workers": True,
                           "worker_init_fn": _close_worker_archives} if workers else {}
+        if workers and training:
+            worker_options["prefetch_factor"] = options.get("prefetch_batches", 2)
         super().__init__(dataset, batch_size=options["batch_size"], sampler=sampler, generator=generator,
                          num_workers=workers, pin_memory=device.type == "cuda",
                          collate_fn=collate_frames, **worker_options)

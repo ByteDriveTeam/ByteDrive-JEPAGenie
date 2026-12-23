@@ -49,8 +49,14 @@ def validate_config(settings):
     if any(size % 4 for size in model["level1_size"]) or model["channels"][1] % 4:
         raise ValueError("Level 1 三轴尺寸和 Level 2 通道数必须分别被 4 整除")
     _number(model["offset_fraction"], "model.offset_fraction", 0, 1)
+    if model.get("attention_backend", "torch") not in ("torch", "cuda", "cuda_fused"):
+        raise ValueError("model.attention_backend 需要 torch、cuda 或 cuda_fused")
     for key, minimum in (("seed", 0), ("epochs", 1), ("batch_size", 1), ("num_workers", 0), ("open_files_per_worker", 1)):
         _number(train[key], f"training.{key}", minimum, integer=True)
+    validation_workers = train.get("validation_num_workers")
+    if validation_workers is not None:
+        _number(validation_workers, "training.validation_num_workers", 0, integer=True)
+    _number(train.get("prefetch_batches", 2), "training.prefetch_batches", 1, integer=True)
     for key, minimum in (("accumulation_steps", 1), ("log_every", 0), ("checkpoint_every", 0)):
         _number(train[key], f"training.{key}", minimum, integer=True)
     cache_dir = train["dino_cache_dir"]
@@ -61,6 +67,9 @@ def validate_config(settings):
     _number(train["min_lr_ratio"], "training.min_lr_ratio", math.nextafter(0.0, 1.0), 1.0)
     if train["validation_fraction"] == 0 or train["precision"] not in ("fp32", "bf16"):
         raise ValueError("训练需要非零验证比例，precision 应为 fp32 或 bf16")
+    for key in ("packed_gaussians", "prefetch_validation"):
+        if type(train[key]) is not bool:
+            raise ValueError(f"training.{key} 需要布尔值")
     render_size = train["render_size"]
     if render_size is not None:
         if not isinstance(render_size, list) or len(render_size) != 2:
@@ -84,6 +93,10 @@ def validate_config(settings):
     if sup["depth_near_m"] >= sup["depth_far_m"] or type(sup["random_background"]) is not bool:
         raise ValueError("请检查渲染裁剪范围及 random_background")
     _number(sup["ssim_weight"], "ssim_weight", 0, 1)
+    if sup.get("ssim_backend", "torch") not in ("torch", "cuda"):
+        raise ValueError("supervision.ssim_backend 需要 torch 或 cuda")
+    if sup.get("gaussian_feature_backend", "torch") not in ("torch", "triton"):
+        raise ValueError("supervision.gaussian_feature_backend 需要 torch 或 triton")
     for key in ("occupancy_focal_gamma", "occupancy_dice_weight"):
         _number(sup[key], key, 0)
     schedule = sup["gs_grid_schedule"]

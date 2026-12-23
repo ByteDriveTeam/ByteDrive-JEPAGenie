@@ -104,10 +104,13 @@ def _collate(clouds):
 def cloud_loader(dataset, settings, device, sampler=None, *, training=True):
     """返回支持 Windows spawn、页锁定和独立随机流的点云/多视角加载器。"""
     workers = 0
-    if sampler is not None and settings["num_workers"] > 0 and len(dataset):
+    limit = settings["num_workers"]
+    if not training:
+        validation_workers = settings.get("validation_num_workers")
+        limit = min(2, limit) if validation_workers is None else validation_workers
+    if sampler is not None and limit > 0 and len(dataset):
         sample_count = len(sampler) if hasattr(sampler, "__len__") else len(dataset)
         if sample_count > 0:
-            limit = settings["num_workers"] if training else min(2, settings["num_workers"])
             workers = min(limit, max(1, ceil(sample_count / settings["batch_size"]))) if not training else limit
     options = {"multiprocessing_context": "spawn", "prefetch_factor": settings["prefetch_batches"],
                "persistent_workers": True} if workers else {}

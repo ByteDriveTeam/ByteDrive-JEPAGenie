@@ -28,6 +28,7 @@ from src.training.distributed import LocalBackward, distributed_run
 from src.training.optimizer import adamw_param_groups
 from src.training.precision import fp32_math
 from src.training.schedule import warmup_cosine
+from src.training.validation_prefetch import prefetch_first_validation
 
 from .cloud_batches import SAMPLING_KEYS, CloudOrder, cloud_loader
 
@@ -129,6 +130,8 @@ def _step(model, targets, settings, profile=None, *, sample_weight=None, precisi
     inputs = [(target.normalized_xyz, target.input_rgb) for target in targets]
     bounds = torch.stack([target.bounds for target in targets])
     grid_kwargs = {}
+    if device.type == "cuda" and settings.get("packed_gaussians", False):
+        grid_kwargs["packed_gaussians"] = True
     if training and predicted_grid_probability < 1.0:
         grid_kwargs["gt_occupancy"] = torch.stack([target.occupied[-1] for target in targets])
         if predicted_grid_probability > 0.0:
@@ -296,7 +299,11 @@ def _train(settings, resume, run, lock, *, precision):
         if settings["latent_channels"] != saved_channels:
             raise ValueError(f"续训需设置 latent_channels: {saved_channels}，与检查点保持一致")
         adjustable = {"output", "device", "max_steps", "checkpoint_every_epochs", "validate_every", "compile",
-                      "num_workers", "prefetch_batches", "open_files_per_worker", "grad_norm_log_every",
+                      "packed_gaussians", "ssim_backend", "sparse_depthwise_backend", "point_qk_backend",
+                      "gaussian_feature_backend",
+                      "num_workers", "validation_num_workers", "prefetch_validation", "prefetch_batches",
+                      "open_files_per_worker",
+                      "grad_norm_log_every",
                       *SAMPLING_KEYS}
         compat_defaults = {"frame_stride": 1, "latent_noise_max": 0.0, "latent_noise_prob": 1.0}
         saved_noise_max = saved["settings"].get("latent_noise_max", 0.0)
@@ -372,6 +379,8 @@ def _train(settings, resume, run, lock, *, precision):
         train_batches = cloud_loader(training, settings, device, order)
         val_batches = cloud_loader(validation, settings, device, range(run.rank, len(validation), run.size),
                                    training=False)
+        if settings.get("prefetch_validation", False):
+            train_batches, val_batches = prefetch_first_validation(train_batches, val_batches)
         step_profile = None if device.type == "cuda" else profile
         stream = None
         start_step = progress["step"]

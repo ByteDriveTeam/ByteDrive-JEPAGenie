@@ -20,6 +20,8 @@ from data.world3d.latent_pack import PackedLatents, ensure_pack
 from data.world3d.latent_windows import LatentWindows, cache_episode, load_manifest, publish_manifest
 from data.world3d.point_clouds import cloud_episodes, split_episode_groups
 from src.model.world3d.encoder_decoder import PointCloudAutoencoder
+from src.model.world3d.encoder_decoder.checks import skip_bounds_value_check, validate_cloud
+from src.model.world3d.encoder_decoder.model import normalize_xyz
 from src.model.world3d.world_model import WorldModel
 from src.training.checkpoints import (EMA, output_lock as _lock_output, recover_weights, restore_rng, rng_state,
                                       save_best, save_training_checkpoint, seed_torch, update_best, write_metrics)
@@ -46,6 +48,23 @@ LONG_VALIDATION_STEPS = (16, 32, 64)
 LONG_VALIDATION_EPISODES = 8
 
 
+def _encode_cloud_batch(encoder, clouds, device):
+    """Validate archive tensors on the host and transfer three packed fields per CUDA batch."""
+    xyz, rgb, bounds = zip(*(tuple(torch.from_numpy(value) for value in cloud) for cloud in clouds), strict=True)
+    if device.type != "cuda":
+        return encoder.encode(xyz, rgb, bounds)
+
+    for points, colors, box in zip(xyz, rgb, bounds, strict=True):
+        validate_cloud(points, colors, box)
+    lengths = [len(points) for points in xyz]
+    points = torch.cat(xyz).to(device, non_blocking=True).split(lengths)
+    colors = torch.cat(rgb).to(device, non_blocking=True).split(lengths)
+    boxes = torch.stack(bounds).to(device, non_blocking=True).float()
+    normalized = [normalize_xyz(cloud.float(), box) for cloud, box in zip(points, boxes, strict=True)]
+    with skip_bounds_value_check():
+        return encoder.encode_normalized(normalized, colors, boxes)
+
+
 @torch.no_grad()
 def prepare(settings):
     """逐回合编码原始点云，返回可在四个阶段共享的 manifest。"""
@@ -53,8 +72,16 @@ def prepare(settings):
         raise ValueError("离线编码需要 --encoder-checkpoint")
     horizons = rollout_steps(settings)
     checkpoint = project_path(settings["encoder_checkpoint"])
-    sources = cloud_episodes(settings["data"])
     device = select_device(settings["device"])
+    precision = settings.get("encoding_precision", "fp32")
+    if precision == "bf16":
+        if device.type != "cuda":
+            raise ValueError("离线 BF16 编码需要 CUDA 设备")
+        with torch.cuda.device(device):
+            require_cuda_bf16(device, precision)
+    elif precision != "fp32":
+        raise ValueError("encoding_precision 需要 fp32 或 bf16")
+    sources = cloud_episodes(settings["data"])
     before = checkpoint.stat()
     with checkpoint.open("rb") as stream:
         digest = hashlib.file_digest(stream, "sha256").hexdigest()
@@ -66,11 +93,13 @@ def prepare(settings):
                 "latent_channels": encoder.settings["latent_channels"],
                 "device": str(device), "torch": str(torch.__version__),
                 "encoding_revision": encoder.encoding_revision}
+    if precision == "bf16":
+        identity["encoding_precision"] = precision
 
     def encode(clouds):
-        xyz, rgb, bounds = zip(*((torch.from_numpy(value).to(device) for value in cloud)
-                                 for cloud in clouds), strict=True)
-        return encoder.encode(xyz, rgb, bounds).float().cpu().numpy()
+        with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=precision == "bf16"):
+            latents = _encode_cloud_batch(encoder, clouds, device)
+        return latents.float().cpu().numpy()
 
     root = project_path(settings["cache"])
     entries, skipped = [], []

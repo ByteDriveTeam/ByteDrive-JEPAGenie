@@ -34,6 +34,9 @@ class DinoCache:
         }, sort_keys=True).encode()
 
     def _paths(self, raw_images, precision, device):
+        # An image tensor reports an explicit CUDA index, unlike the default training device.
+        if device.type == "cuda" and device.index is None:
+            device = torch.device("cuda", torch.cuda.current_device())
         prefix = self.encoder + repr((tuple(raw_images.shape[1:]), str(raw_images.dtype), precision, str(device))).encode()
         for frame in raw_images:
             digest = sha256(prefix)
@@ -53,7 +56,14 @@ class DinoCache:
 
     def encode(self, model, raw_images, images, precision):
         """读取命中特征，并将缺失帧作为一个批次编码。"""
-        paths = list(self._paths(raw_images, precision, images.device))
+        return self.encode_missing(
+            model, raw_images, images.device, precision,
+            lambda missing: images if len(missing) == len(images) else images[missing],
+        )
+
+    def encode_missing(self, model, raw_images, device, precision, prepare):
+        """仅在特征缺失时调用 prepare 生成所需的 RGB 输入。"""
+        paths = list(self._paths(raw_images, precision, device))
         features, missing = [], []
         for index, path in enumerate(paths):
             if path.is_file():
@@ -64,16 +74,16 @@ class DinoCache:
 
         generated = None
         if missing:
-            generated = model(images if len(missing) == len(paths) else images[missing]).to(
-                dino_feature_dtype(precision))
+            # Match the contiguous layout of loaded features so the volume model uses the same kernels.
+            generated = model(prepare(missing)).to(dino_feature_dtype(precision)).contiguous()
             for index, feature in zip(missing, generated.detach().cpu(), strict=True):
                 self._write(paths[index], feature)
         if len(missing) == len(paths):
             return generated
         hits = torch.stack([feature for feature in features if feature is not None])
-        if images.is_cuda:
+        if device.type == "cuda":
             hits = hits.pin_memory()
-        hits = hits.to(images.device, non_blocking=True)
+        hits = hits.to(device, non_blocking=True)
         if not missing:
             return hits
         tokens = list(hits.unbind(0))

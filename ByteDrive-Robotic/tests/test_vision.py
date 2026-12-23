@@ -1145,7 +1145,7 @@ class VisionTest(unittest.TestCase):
             matrices[:, 0, 3] = torch.arange(cameras, device=device) * 0.05
             intrinsic = torch.tensor([[14., 0., 8.], [0., 14., 6.], [0., 0., 1.]], device=device)
             views.append({"viewmat": matrices, "K": intrinsic.repeat(cameras, 1, 1)})
-        batched = _render_group(renderer, geometry, fields, views, 12, 16, settings)
+        batched = _render_group(renderer, fields, views, 12, 16, settings)
         reference = [renderer.render_gaussians(
             field.center, field.scale, field.rotation, field.opacity, field.color, field.semantic,
             view["viewmat"], view["K"], 16, 12, sh_degree=1, near_plane=settings["depth_near_m"],
@@ -1216,7 +1216,7 @@ class VisionTest(unittest.TestCase):
                         (field.center, field.scale, field.rotation, field.opacity, field.color, field.semantic))
                   for field in fields]
         with patch.dict(sys.modules, gsplat=fake):
-            actual = _render_group(renderer, geometry, fields, views, 1, 1, settings)
+            actual = _render_group(renderer, fields, views, 1, 1, settings)
         self.assertEqual([len(frame.rgb) for frame in actual], [2, 2, 1])
         torch.testing.assert_close(actual[0].semantic[:, 0, 0], torch.tensor([[0.8, 0., 0., 0.]]).expand(2, 4))
         torch.testing.assert_close(actual[2].semantic[:, 0, 0], torch.tensor([[0., 0., 0.4, 0.]]))
@@ -1248,7 +1248,7 @@ class VisionTest(unittest.TestCase):
             finally:
                 dataset.close()
 
-        def reference_group(renderer_module, geometry, fields, views, height, width, supervision):
+        def reference_group(renderer_module, fields, views, height, width, supervision):
             return [renderer_module.render_gaussians(
                 field.center, field.scale, field.rotation, field.opacity, field.color, field.semantic,
                 view["viewmat"], view["K"], width, height, sh_degree=supervision["sh_degree"],
@@ -1262,7 +1262,7 @@ class VisionTest(unittest.TestCase):
             expected = _reconstruction_group(model, volume, group, settings, device, backend="torch",
                                              training=False, predicted=1)
         self.assertEqual(render.call_count, 1)
-        self.assertEqual(len(render.call_args.args[2]), 2)
+        self.assertEqual(len(render.call_args.args[1]), 2)
         self.assertIs(losses.render_gaussians, renderer.render_gaussians)
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 

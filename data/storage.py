@@ -9,6 +9,7 @@
 import hashlib
 from bisect import bisect_right
 from copy import deepcopy
+from functools import partial
 import io
 import json
 from pathlib import Path
@@ -49,6 +50,12 @@ def _write_bundle(target,entries):
     with zipfile.ZipFile(target,'w',zipfile.ZIP_DEFLATED,compresslevel=6) as archive:
         for name,content in entries.items():
             archive.writestr(name,content)
+
+
+def _bundle_bytes(entries):
+    with io.BytesIO() as target:
+        _write_bundle(target,entries)
+        return target.getvalue()
 
 
 def save_bundle(root,spec,model):
@@ -124,13 +131,11 @@ class EpisodeWriter:
         self.archive.set_attributes(**values)
 
     def attach_bundle(self, spec, model):
-        """把延迟绑定的场景资产直接内嵌到自包含的回合。"""
+        """冻结自包含回合的场景资产，在发布回合时压缩。"""
         if not self._needs_bundle or self.closed:
             raise RuntimeError('仅可为开放的延迟资产回合绑定一次资产')
         key,entries=_bundle_contents(spec,model)
-        with io.BytesIO() as target:
-            _write_bundle(target,entries)
-            self.archive.asset_bundle=target.getvalue()
+        self.archive.asset_bundle=partial(_bundle_bytes,entries)
         self.set_attributes(bundle_id=key)
         self._needs_bundle=False
 

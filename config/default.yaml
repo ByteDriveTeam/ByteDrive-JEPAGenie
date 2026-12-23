@@ -436,6 +436,8 @@ world3d_encoder_decoder:
   precision: bf16  # CUDA 自动混合精度，CPU 使用 FP32
   compile: auto  # auto 在具备 Triton 的 CUDA 上启用 torch.compile，也可设为 true/false
   num_workers: 4
+  validation_num_workers: null  # null 沿用训练设置，验证最多使用 2 个 worker
+  prefetch_validation: false  # 提前启动首轮验证 worker，增加训练期的主机预取内存
   prefetch_batches: 2  # 每个 worker 的预取批次数
   open_files_per_worker: 16
   frame_stride: 1  # 固定步长抽帧（1 保留全部采样帧）
@@ -458,7 +460,12 @@ world3d_encoder_decoder:
   render_size: [424, 240]  # [宽, 高]；null 表示保持归档原分辨率
   render_cameras: []  # 空列表使用帧内全部具 RGB+Depth+Seg 的相机，也可指定子集
   cameras_per_step: 0  # 0 读取全部可用相机，正整数为每训练帧读盘前确定性抽样的相机数
+  packed_gaussians: false  # CUDA 重建中以设备帧索引组织高斯
+  sparse_depthwise_backend: torch  # triton 在受支持的 NVIDIA GPU 上按活跃体素计算深度卷积
+  point_qk_backend: torch  # triton 融合点云局部注意力的 Q/K 归一化和 3D RoPE
+  gaussian_feature_backend: torch  # triton 融合一阶球谐颜色及多模态渲染特征准备
   ssim_weight: 0.2  # RGB 损失中 1-SSIM 占比
+  ssim_backend: torch  # cuda 显式启用专用 CUDA 算子
   random_background: true  # 训练期在背景区合成随机纯色，抑制黑背景漂浮物
   depth_near_m: 0.01  # 光栅化与对数深度下界（米）
   depth_far_m: 3.0  # 光栅化与对数深度上界（米）
@@ -491,6 +498,7 @@ world3d_world_model:
   output: output/training/3dws-world-model
   device: auto
   encoding_batch_size: 4
+  encoding_precision: fp32  # 离线点云编码可选 CUDA bf16；latent 分片仍保存为 FP32
   latent_cache_dtype: auto  # auto 在 CUDA BF16 训练下以 FP16 存储/驻留，FP32 验证与退火回退精确 FP32 分片；也可设为 fp32/bf16/fp16
   latent_residency: auto  # auto 优先 CUDA，其次 RAM 和 mmap；host 从 RAM 开始；mmap 直接映射
   latent_ram_fraction: 0.5  # 可用于常驻 latent 的可用物理内存比例

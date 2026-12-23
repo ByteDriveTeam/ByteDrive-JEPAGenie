@@ -76,7 +76,10 @@ class VolumeModel(nn.Module):
         self.values = nn.Conv2d(384, c2, 1)
         self.query = nn.Parameter(torch.empty(math.prod(self.sizes[1]), c2))
         nn.init.normal_(self.query, std=0.02)
-        self.attention = nn.ModuleList(CalibratedAttention(c2, model["offset_fraction"]) for _ in range(3))
+        self.attention = nn.ModuleList(
+            CalibratedAttention(c2, model["offset_fraction"], backend=model.get("attention_backend", "torch"))
+            for _ in range(3)
+        )
         self.refine_queries = nn.ModuleList(nn.Sequential(*(DenseBlock(c2, 4, 3) for _ in range(3)))
                                            for _ in range(3))
         self.down = nn.Conv3d(c2, c3, kernel_size=2, stride=2)
@@ -137,7 +140,7 @@ class VolumeModel(nn.Module):
             level3 = normalize_latent(level3.movedim(1, -1)).movedim(-1, 1)
         return level2, level3
 
-    def _gaussians(self, features, bounds, selected):
+    def _gaussians(self, features, bounds, selected, *, packed=False):
         geometry = self.collector.load(_ENCODER_DECODER + ".model")
 
         with torch.autocast(features.device.type, enabled=False):
@@ -159,17 +162,26 @@ class VolumeModel(nn.Module):
             semantic_start = 13 + self.sh_count * 3
             color = raw[..., 13:semantic_start].unflatten(-1, (self.sh_count, 3))
             semantic = raw[..., semantic_start:].softmax(-1)
-            # 打包后取得每帧的切分位置，保留逐帧 GaussianGrid 接口。
-            counts = [len(voxel)] if len(selected) == 1 else selected.sum(1).tolist()
-            fields = (center, scale, rotation, opacity, color, semantic, opacity_logits)
-            stretches = (geometry.voxel_scales(bounds.float(), self.sizes[0])[frame, None].split(counts)
-                         if self.anisotropic_voxel_scale else (None,) * len(counts))
-            return tuple(geometry.GaussianGrid(*values, rotation_orthonormal=True, opacity_logits=logits,
-                                               **({"world_stretch": stretch} if stretch is not None else {}))
-                         for *values, logits, stretch in zip(*(field.split(counts) for field in fields),
-                                                             stretches, strict=True))
+            stretch = (geometry.voxel_scales(bounds.float(), self.sizes[0])[frame, None]
+                       if self.anisotropic_voxel_scale else None)
+            fields = (center, scale, rotation, opacity, color, semantic)
+            if not hasattr(geometry, "PackedGaussianGrid"):
+                if packed:
+                    raise RuntimeError("packed_gaussians 需要更新 collector_root 中的主项目")
+                counts = [len(voxel)] if len(bounds) == 1 else selected.sum(1).tolist()
+                stretches = (None,) * len(counts) if stretch is None else stretch.split(counts)
+                return tuple(geometry.GaussianGrid(*values, rotation_orthonormal=True, opacity_logits=logits,
+                                                   **({"world_stretch": metric} if metric is not None else {}))
+                             for values, logits, metric in zip(
+                                 zip(*(value.split(counts) for value in fields), strict=True),
+                                 opacity_logits.split(counts), stretches, strict=True,
+                             ))
+            field = geometry.GaussianGrid(*fields, rotation_orthonormal=True, opacity_logits=opacity_logits,
+                                          world_stretch=stretch)
+            gaussians = geometry.PackedGaussianGrid(field, frame)
+            return gaussians if packed else gaussians.split(len(bounds))
 
-    def decode(self, level3, bounds, selected=None, *, use_truth=None):
+    def decode(self, level3, bounds, selected=None, *, use_truth=None, packed_gaussians=False):
         """从 Level 3 特征解码三组 Occ logits 和稀疏 GS。"""
         geometry = self.collector.load(_ENCODER_DECODER + ".model")
 
@@ -181,15 +193,18 @@ class VolumeModel(nn.Module):
         active = logits[-1].detach() > 0 if selected is None else selected
         if use_truth is not None:
             active = torch.where(use_truth[:, None, None, None], selected, logits[-1].detach() > 0)
-        return geometry.DecoderOutput(logits, self._gaussians(features[-1], bounds, active))
+        return geometry.DecoderOutput(logits, self._gaussians(features[-1], bounds, active, packed=packed_gaussians))
 
-    def forward(self, tokens, K, view, near_far, bounds, image_size, selected=None, *, active_views=None, use_truth=None):
+    def forward(self, tokens, K, view, near_far, bounds, image_size, selected=None, *, active_views=None, use_truth=None,
+                packed_gaussians=False):
         """执行完整体积编码、Occ 和 GS 解码。"""
         geometry = self.collector.load(_ENCODER_DECODER + ".model")
 
         level2, level3 = self.encode(tokens, K, view, near_far, bounds, image_size, active_views=active_views)
-        decoded = self.decode(level3, bounds, selected) if use_truth is None else self.decode(
-            level3, bounds, selected, use_truth=use_truth)
+        options = {} if use_truth is None else {"use_truth": use_truth}
+        if packed_gaussians:
+            options["packed_gaussians"] = True
+        decoded = self.decode(level3, bounds, selected, **options)
         aux = geometry.pixel_shuffle_3d(self.aux_occ(level2), 1).squeeze(1)
         return geometry.DecoderOutput((*decoded.occupancy, aux), decoded.gaussians)
 

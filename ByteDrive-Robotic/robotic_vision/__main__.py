@@ -31,6 +31,7 @@ def main(argv=None):
             sub.add_argument("checkpoint")
             sub.add_argument("--dino-cache-dir")
             sub.add_argument("--precision", choices=("fp32", "bf16"))
+            sub.add_argument("--num-workers", type=int, help="覆盖验证的 DataLoader 进程数，0 表示在主进程加载")
             sub.add_argument("--saved-split", action="store_true", help="在 --data 中恢复检查点的验证划分")
     args = parser.parse_args(argv)
     if args.command == "validate":
@@ -41,6 +42,7 @@ def main(argv=None):
         paths = {key: project_path(value) for key in ("data", "collector_root", "dino_weights", "dino_cache_dir")
                  if (value := getattr(args, key)) is not None}
         print(json.dumps(validate(project_path(args.checkpoint), saved_split=args.saved_split, precision=args.precision,
+                                  num_workers=args.num_workers,
                                   **paths),
                          ensure_ascii=False, indent=2))
         return 0

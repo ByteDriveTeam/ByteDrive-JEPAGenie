@@ -2,10 +2,16 @@
 
 from contextlib import contextmanager
 from contextvars import ContextVar
+from importlib.util import find_spec
 
 import torch
 
 _TRUSTED_BOUNDS = ContextVar("world3d_trusted_bounds", default=False)
+
+
+def supports_triton_cuda(device):
+    return (device.type == "cuda" and torch.version.cuda is not None
+            and torch.cuda.get_device_capability(device)[0] >= 8 and find_spec("triton") is not None)
 
 
 @contextmanager

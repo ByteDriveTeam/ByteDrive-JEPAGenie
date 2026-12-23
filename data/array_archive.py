@@ -131,6 +131,8 @@ class ArrayArchiveWriter:
             raise FileExistsError(f'拒绝覆盖数值导出包: {self.path}')
         if self.partial.exists():
             raise FileExistsError(f'拒绝覆盖数值导出包: {self.partial}')
+        if callable(self.asset_bundle):
+            self.asset_bundle=self.asset_bundle()
         # 批量扩容内存镜像，发布时只提取已使用的字节。
         self.file=(h5py.File(self.partial,'x') if self.write_mode == 'stream' else
                    h5py.File(str(self.partial),'w',driver='core',backing_store=False,block_size=4*1024**2))

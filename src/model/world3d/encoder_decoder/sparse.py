@@ -14,6 +14,8 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
+from .checks import supports_triton_cuda
+
 
 def voxel_coordinates(xyz, size):
     """相同的坐标映射供 Encoder 和监督使用，右边界属于最后一格。"""
@@ -204,13 +206,14 @@ def local_geometry_features(serialized, sigma=1.0):
 class SerializedPointBlock(nn.Module):
     """在序列化局部窗口内执行 QK-Norm、3D 连续 RoPE 与多尺度高斯衰减注意力。"""
 
-    def __init__(self, channels, heads):
+    def __init__(self, channels, heads, *, qk_backend="torch"):
         super().__init__()
         if channels % heads or channels // heads < 6:
             raise ValueError(f"SerializedPointBlock 要求 channels 可被 heads 整除且每头至少 6 维: {channels}, {heads}")
         self.channels = channels
         self.heads = heads
         self.head_dim = channels // heads
+        self.qk_backend = qk_backend
         self.attn_norm = nn.LayerNorm(channels)
         self.qkv = nn.Linear(channels, 3 * channels, bias=False)
         self.q_norm = RMSNorm(self.head_dim, eps=1e-6)
@@ -242,6 +245,19 @@ class SerializedPointBlock(nn.Module):
         rotated = torch.stack((real * cosine - imag * sine, real * sine + imag * cosine), dim=-1).flatten(-2)
         return torch.cat((rotated, values[..., 6:]), dim=-1) if self.head_dim > 6 else rotated
 
+    def _normalize_rotate_qk(self, q, k, positions):
+        if (self.qk_backend == "triton" and self.head_dim == 8 and q.dtype in (torch.float32, torch.float16, torch.bfloat16)
+                and not positions.requires_grad and not self.rope_freq.requires_grad and self.q_norm.eps == self.k_norm.eps
+                and supports_triton_cuda(q.device)):
+            from .point_qk_cuda import normalize_rotate_qk
+
+            return normalize_rotate_qk(
+                q, k, self.q_norm.weight, self.k_norm.weight, positions, self.rope_freq, self.q_norm.eps,
+            )
+        q = self._apply_rope_3d(self.q_norm(q).transpose(1, 2), positions)
+        k = self._apply_rope_3d(self.k_norm(k).transpose(1, 2), positions)
+        return q, k
+
     def forward(self, features, serialized, order_index=0):
         if not len(features):
             return features
@@ -251,8 +267,7 @@ class SerializedPointBlock(nn.Module):
         # 清零补齐槽，避免 gather 索引 0 把补齐槽梯度回传给 features[0]。
         x = features[order.gather].view(num_patches, patch_size, self.channels) * valid[..., None].to(features.dtype)
         q, k, v = self.qkv(self.attn_norm(x)).unflatten(-1, (3, self.heads, self.head_dim)).unbind(2)
-        q = self._apply_rope_3d(self.q_norm(q).transpose(1, 2), order.positions)
-        k = self._apply_rope_3d(self.k_norm(k).transpose(1, 2), order.positions)
+        q, k = self._normalize_rotate_qk(q, k, order.positions)
         v = v.transpose(1, 2)
         with torch.no_grad(), torch.autocast(x.device.type, enabled=False):
             bias = (-self.decay_slopes * order.sq_distances[:, None].float()).masked_fill(
@@ -280,6 +295,20 @@ class _DenseRulebook:
 
 
 @dataclass(frozen=True)
+class _ActiveVoxelRulebook(_DenseRulebook):
+    active_keys: torch.Tensor
+    lookup: torch.Tensor
+
+
+def _active_rulebook(rulebook):
+    keys = rulebook.keys
+    lookup = torch.full((rulebook.batch_size * math.prod(rulebook.size),), -1, device=keys.device, dtype=torch.int32)
+    lookup[keys] = torch.arange(len(keys), device=keys.device, dtype=torch.int32)
+    return _ActiveVoxelRulebook(rulebook.keys, rulebook.size, rulebook.batch_size, rulebook.batches,
+                                rulebook.voxels, keys.to(torch.int32), lookup)
+
+
+@dataclass(frozen=True)
 class _SparseRulebook:
     chunk_size: int
     chunks: tuple
@@ -288,9 +317,10 @@ class _SparseRulebook:
 class SparseBlock(nn.Module):
     """在固定有效坐标上实现等价于零填充的深度卷积。"""
 
-    def __init__(self, channels, expansion, kernel_size):
+    def __init__(self, channels, expansion, kernel_size, *, backend="torch"):
         super().__init__()
         self.kernel_size = kernel_size
+        self.backend = backend
         radius = kernel_size // 2
         self.register_buffer("offsets", torch.tensor(tuple(product(range(-radius, radius + 1), repeat=3))),
                              persistent=False)
@@ -302,10 +332,15 @@ class SparseBlock(nn.Module):
 
     @torch.no_grad()
     def build_rulebook(self, keys, size, batch_size=1):
-        """常规网格直接返回零同步稠密描述符；超大网格退回分块稀疏规则表。"""
+        """为同一级体素构造可复用的卷积索引。"""
         volume = math.prod(size)
         if batch_size * volume * self.kernel.shape[1] <= _SPARSE_DENSE_BUDGET:
-            return _DenseRulebook(keys, tuple(size), batch_size, keys // volume, keys % volume)
+            dense = _DenseRulebook(keys, tuple(size), batch_size, keys // volume, keys % volume)
+            if (self.backend == "triton" and len(keys) and self.kernel_size in (3, 7)
+                    and self.kernel.dtype in (torch.float32, torch.float16, torch.bfloat16)
+                    and supports_triton_cuda(keys.device)):
+                return _active_rulebook(dense)
+            return dense
         lookup = keys.new_full((batch_size * volume,), -1)
         lookup[keys] = torch.arange(len(keys), device=keys.device)
         lookup = lookup.view(batch_size, volume)
@@ -338,7 +373,12 @@ class SparseBlock(nn.Module):
             return features + self.mix(features)
         if rulebook is None:
             rulebook = self.build_rulebook(keys, size, batch_size)
-        if isinstance(rulebook, _DenseRulebook):
+        if (isinstance(rulebook, _ActiveVoxelRulebook)
+                and features.dtype in (torch.float32, torch.float16, torch.bfloat16)):
+            from .sparse_cuda import active_depthwise
+
+            spatial = active_depthwise(features, self.kernel, rulebook, self.kernel_size)
+        elif isinstance(rulebook, _DenseRulebook):
             spatial = self._dense_depthwise(features, rulebook)
         else:
             parts = []

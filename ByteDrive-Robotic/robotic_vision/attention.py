@@ -2,7 +2,7 @@
 
 模块: robotic_vision/attention.py
 依赖: torch
-读取配置: model.channels, model.offset_fraction
+读取配置: model.channels, model.offset_fraction, model.attention_backend
 对外接口: project_centers, CalibratedAttention, FP32LayerNorm
 """
 
@@ -50,13 +50,51 @@ class FP32LayerNorm(nn.LayerNorm):
         return normalized.to(values.dtype)
 
 
+def _sample_values(field, grid, batch, views, heads, count, points):
+    sampled = F.grid_sample(field.float(), grid.reshape(batch * views * heads, count, points, 2),
+                            align_corners=False)
+    return sampled.view(batch, views, heads, field.shape[1], count, points)
+
+
+def _attention_weights(keys, bias_query, weights, valid, bias_dim):
+    bias = (keys * bias_query.float().unsqueeze(-1)).sum(dim=3) / math.sqrt(bias_dim)
+    mask = valid.permute(0, 2, 3, 1, 4)
+    weights = weights.float().permute(0, 3, 1, 2, 4) + bias.permute(0, 2, 3, 1, 4)
+    weights = weights.masked_fill(~mask, -torch.inf).masked_fill(~mask.any((-1, -2), keepdim=True), 0)
+    return weights.flatten(-2).softmax(-1).reshape_as(mask).masked_fill(~mask, 0)
+
+
+def _aggregate_values(sampled, weights):
+    weights = weights.permute(0, 3, 1, 2, 4).unsqueeze(3)
+    return (sampled * weights).sum((1, 5)).flatten(1, 2).transpose(1, 2)
+
+
+def _sample_and_aggregate(field, grid, bias_query, scores, valid, dim, backend):
+    batch, views, heads, count, points = grid.shape[:-1]
+    if backend == "cuda_fused":
+        from .attention_sampling_cuda import sample_weighted_values
+
+        # The score still needs the learned key at each sampled location.
+        keys = _sample_values(field[:, dim:], grid, batch, views, heads, count, points)
+        weights = _attention_weights(keys, bias_query, scores, valid, keys.shape[3])
+        return sample_weighted_values(field[:, :dim], grid, weights)
+    sampled = _sample_values(field, grid, batch, views, heads, count, points)
+    sampled, keys = sampled.split((dim, field.shape[1] - dim), dim=3)
+    weights = _attention_weights(keys, bias_query, scores, valid, keys.shape[3])
+    if backend == "cuda":
+        from .attention_cuda import aggregate_values
+
+        return aggregate_values(sampled, weights)
+    return _aggregate_values(sampled, weights)
+
+
 class CalibratedAttention(nn.Module):
     """四头、每相机四点的带像素边界掩码的注意力。"""
 
     heads = 4
     cameras = 3
     points = 4
-    def __init__(self, channels, offset_fraction):
+    def __init__(self, channels, offset_fraction, *, backend="torch"):
         super().__init__()
         slots = self.cameras * self.heads * self.points
         self.query_norm = FP32LayerNorm(channels)
@@ -64,6 +102,7 @@ class CalibratedAttention(nn.Module):
         self.scores = nn.Linear(channels, slots)
         self.output = nn.Linear(channels, channels, bias=False)
         self.offset_fraction = offset_fraction
+        self.backend = backend
         self.bias_dim = min(8, channels // self.heads)
         self.bias_query = nn.Linear(channels, self.heads * self.bias_dim)
         self.bias_geometry = nn.Linear(13, self.heads * self.bias_dim)
@@ -99,16 +138,6 @@ class CalibratedAttention(nn.Module):
                 valid = valid & active_views[:, :, None, None, None]
             axes = xy.new_tensor([patch_w * 16, patch_h * 16])
             grid = (2 * xy / axes - 1).masked_fill(~valid.unsqueeze(-1), -2)
-            sampled = F.grid_sample(field.float(), grid.reshape(batch * views * heads, count, points, 2),
-                                    align_corners=False)
-            sampled = sampled.view(batch, views, heads, dim + self.bias_dim, count, points)
-            sampled, keys = sampled.split((dim, self.bias_dim), dim=3)
-            bias = (keys * bias_query.float().unsqueeze(-1)).sum(dim=3) / math.sqrt(self.bias_dim)
-
-            mask = valid.permute(0, 2, 3, 1, 4)
-            weights = weights.float().permute(0, 3, 1, 2, 4) + bias.permute(0, 2, 3, 1, 4)
-            weights = weights.masked_fill(~mask, -torch.inf).masked_fill(~mask.any((-1, -2), keepdim=True), 0)
-            weights = weights.flatten(-2).softmax(-1).reshape_as(mask).masked_fill(~mask, 0)
-            weights = weights.permute(0, 3, 1, 2, 4).unsqueeze(3)
-            result = (sampled * weights).sum((1, 5)).flatten(1, 2).transpose(1, 2)
+            backend = self.backend if field.is_cuda and 0 < dim <= 128 and batch and count else "torch"
+            result = _sample_and_aggregate(field, grid, bias_query, weights, valid, dim, backend)
         return query + self.output(result.to(query.dtype))

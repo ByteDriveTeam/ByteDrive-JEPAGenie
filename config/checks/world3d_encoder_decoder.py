@@ -29,6 +29,9 @@ def validate_encoder_decoder(settings):
                                "grad_norm_log_every") else (2 if key == "gaussians_per_voxel" else 1)
         if type(settings[key]) is not int or settings[key] < minimum:
             raise ValueError(f"{prefix}.{key}: 必须为不小于 {minimum} 的整数")
+    validation_workers = settings.get("validation_num_workers")
+    if validation_workers is not None and (type(validation_workers) is not int or validation_workers < 0):
+        raise ValueError(f"{prefix}.validation_num_workers: 必须为 null 或非负整数")
     if settings["sh_degree"] > 3:
         raise ValueError(f"{prefix}.sh_degree: 必须在 0..3 之间")
     if settings["shuffle_mode"] not in ("episode_blocks", "global"):
@@ -61,12 +64,18 @@ def validate_encoder_decoder(settings):
         raise ValueError(f"{prefix}.gs_grid_schedule: 要求 0 <= warmup_fraction < full_prediction_fraction <= 1")
     if settings["ssim_weight"] > 1:
         raise ValueError(f"{prefix}.ssim_weight: 必须在 [0, 1] 内")
+    if settings.get("ssim_backend", "torch") not in ("torch", "cuda"):
+        raise ValueError(f"{prefix}.ssim_backend: 需要 torch 或 cuda")
+    for key in ("sparse_depthwise_backend", "point_qk_backend", "gaussian_feature_backend"):
+        if settings.get(key, "torch") not in ("torch", "triton"):
+            raise ValueError(f"{prefix}.{key}: 需要 torch 或 triton")
     if not 0 < settings["depth_near_m"] < settings["depth_far_m"]:
         raise ValueError(f"{prefix}: 要求 0 < depth_near_m < depth_far_m")
     if _finite_number(settings["depth_smooth_l1_beta"], f"{prefix}.depth_smooth_l1_beta") <= 0:
         raise ValueError(f"{prefix}.depth_smooth_l1_beta: 必须为有限正数")
-    if type(settings["random_background"]) is not bool:
-        raise ValueError(f"{prefix}.random_background: 必须为布尔值")
+    for key in ("random_background", "packed_gaussians", "prefetch_validation"):
+        if type(settings[key]) is not bool:
+            raise ValueError(f"{prefix}.{key}: 必须为布尔值")
     render_size = settings["render_size"]
     if render_size is not None and (
         not isinstance(render_size, list) or len(render_size) != 2

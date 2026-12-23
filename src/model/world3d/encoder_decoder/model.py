@@ -142,11 +142,35 @@ class GaussianGrid:
 
 
 @dataclass
+class PackedGaussianGrid:
+    """批量 3DGS 及驻留在同一设备的有序逐体素帧索引。"""
+
+    field: GaussianGrid
+    frame_indices: torch.Tensor
+
+    def split(self, frame_count):
+        """为单帧渲染或外部调用恢复逐帧张量。"""
+        if frame_count == 1:
+            return (self.field,)
+        frames = self.frame_indices
+        counts = torch.searchsorted(frames, torch.arange(frame_count + 1, device=frames.device)).diff().tolist()
+        field = self.field
+        values = (field.center, field.scale, field.rotation, field.opacity, field.color, field.semantic)
+        logits = (None,) * frame_count if field.opacity_logits is None else field.opacity_logits.split(counts)
+        stretch = (None,) * frame_count if field.world_stretch is None else field.world_stretch.split(counts)
+        return tuple(GaussianGrid(*items, rotation_orthonormal=field.rotation_orthonormal,
+                                  opacity_logits=opacity, world_stretch=world_stretch)
+                     for items, opacity, world_stretch in zip(
+                         zip(*(value.split(counts) for value in values), strict=True), logits, stretch, strict=True,
+                     ))
+
+
+@dataclass
 class DecoderOutput:
     """占用 logits 从最粗到最细排列，形状为 [B,X,Y,Z]。"""
 
     occupancy: tuple
-    gaussians: tuple[GaussianGrid, ...]
+    gaussians: tuple[GaussianGrid, ...] | PackedGaussianGrid
 
 
 class FuseBlock(nn.Module):
@@ -195,8 +219,9 @@ class PointCloudAutoencoder(nn.Module):
         self._init_voxel_centers()
         position_dim = settings["position_bands"] * 6
         self.point_input = nn.Linear(9 + position_dim + LOCAL_GEOM_DIM, 16)
+        qk_backend = settings.get("point_qk_backend", "torch")
         self.point_blocks = nn.ModuleList(
-            SerializedPointBlock(channels, heads)
+            SerializedPointBlock(channels, heads, qk_backend=qk_backend)
             for channels, heads in ((16, 2), (16, 2), (32, 4), (32, 4))
         )
         self.point_expand = nn.Linear(16, 32)
@@ -204,8 +229,9 @@ class PointCloudAutoencoder(nn.Module):
         self.pool_max_norm = RMSNorm(32)
         self.pool_proj = nn.Linear(64, 32)
         encoder_channels = (32, 64, 96, 128)
+        sparse_backend = settings.get("sparse_depthwise_backend", "torch")
         self.sparse = nn.ModuleList(
-            nn.ModuleList(SparseBlock(channels, expansion, kernel) for _ in range(depth))
+            nn.ModuleList(SparseBlock(channels, expansion, kernel, backend=sparse_backend) for _ in range(depth))
             for channels, expansion, kernel, depth in zip(encoder_channels, (2, 2, 4, 4), (7, 7, 3, 3), (1, 1, 4, 1))
         )
         self.down = nn.ModuleList(SparseDownsample(a, b) for a, b in zip(encoder_channels, encoder_channels[1:]))
@@ -352,13 +378,11 @@ class PointCloudAutoencoder(nn.Module):
             occupancy.append(head(features)[:, 0].to(head.weight.dtype))
         return tuple(occupancy), features
 
-    def _decode_gaussians(self, features, bounds, selected):
+    def _decode_gaussians(self, features, bounds, selected, *, packed=False):
         size = self.sizes[0]
         voxel_count = math.prod(size)
         keys = selected.flatten().nonzero(as_tuple=True)[0]
         batch_ids, voxel_ids = keys // voxel_count, keys % voxel_count
-        offsets = torch.searchsorted(keys, torch.arange(len(bounds) + 1, device=keys.device) * voxel_count)
-        counts = offsets.diff().tolist()
         with torch.autocast(features.device.type, enabled=False):
             features = features.flatten(2).transpose(1, 2)[batch_ids, voxel_ids]
             features = features.to(self.splat_head.weight.dtype)
@@ -387,15 +411,13 @@ class PointCloudAutoencoder(nn.Module):
         sh_dim = 3 * sh_count
         color = raw[..., 13:13 + sh_dim].to(dtype).unflatten(-1, (sh_count, 3))
         semantic = F.softmax(raw[..., 13 + sh_dim:].to(dtype), dim=-1)
-        fields = (center, scale, rotation, opacity, color, semantic, opacity_logits)
-        stretch = (voxel_scales(bounds, size)[batch_ids, None].split(counts)
-                   if self.anisotropic_voxel_scale else (None,) * len(counts))
-        return tuple(GaussianGrid(*values[:6], rotation_orthonormal=True, opacity_logits=values[6],
-                                  world_stretch=world_stretch)
-                     for values, world_stretch in zip(zip(*(field.split(counts) for field in fields), strict=True),
-                                                       stretch, strict=True))
+        stretch = voxel_scales(bounds, size)[batch_ids, None] if self.anisotropic_voxel_scale else None
+        field = GaussianGrid(center, scale, rotation, opacity, color, semantic, rotation_orthonormal=True,
+                             opacity_logits=opacity_logits, world_stretch=stretch)
+        gaussians = PackedGaussianGrid(field, batch_ids)
+        return gaussians if packed else gaussians.split(len(bounds))
 
-    def decode(self, latent, bounds, *, gt_occupancy=None, use_predicted=None):
+    def decode(self, latent, bounds, *, gt_occupancy=None, use_predicted=None, packed_gaussians=False):
         """解码四级占用及变长 3DGS 字段，训练时可按帧选择提供的真值网格。"""
         validate_latent(latent, self.decoder_input.in_channels, self.sizes[-1])
         validate_decode_bounds(bounds, latent.shape[0])
@@ -405,13 +427,16 @@ class PointCloudAutoencoder(nn.Module):
         if gt_occupancy is not None:
             selected = (gt_occupancy if use_predicted is None else
                         torch.where(use_predicted[:, None, None, None], selected, gt_occupancy))
-        return DecoderOutput(occupancy, self._decode_gaussians(features, bounds, selected))
+        return DecoderOutput(occupancy, self._decode_gaussians(features, bounds, selected, packed=packed_gaussians))
 
     def render(self, decoded, viewmats, Ks, width, height, *, item=0, near_plane=None, far_plane=None, backend="auto"):
         """把选中帧的全部 GS 提交相机投影，渲染 RGB、期望深度与语义概率。"""
         from .renderer import render_gaussians
 
-        gs = decoded.gaussians[item]
+        fields = decoded.gaussians
+        if isinstance(fields, PackedGaussianGrid):
+            fields = fields.split(decoded.occupancy[-1].shape[0])
+        gs = fields[item]
         near = self.settings["depth_near_m"] if near_plane is None else near_plane
         far = self.settings["depth_far_m"] if far_plane is None else far_plane
         return render_gaussians(
@@ -419,4 +444,5 @@ class PointCloudAutoencoder(nn.Module):
             gs.color, gs.semantic, viewmats, Ks, width, height,
             sh_degree=self.sh_degree, near_plane=near, far_plane=far, backend=backend,
             rotation_orthonormal=gs.rotation_orthonormal, all_active=True, world_stretch=gs.world_stretch,
+            feature_backend=self.settings.get("gaussian_feature_backend", "torch"),
         )

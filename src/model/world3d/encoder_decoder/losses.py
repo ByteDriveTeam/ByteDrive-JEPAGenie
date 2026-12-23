@@ -14,8 +14,8 @@ from torch.nn import functional as F
 
 from data.world3d import FOREGROUND_SEMANTIC_NAMES
 
-from .model import normalize_latent, normalize_xyz
-from .renderer import render_gaussians
+from .model import PackedGaussianGrid, normalize_latent, normalize_xyz
+from .renderer import render_gaussians, render_packed_gaussian_frames
 from .sparse import flat_index, voxel_coordinates
 
 
@@ -36,11 +36,26 @@ def _safe_nll(prob, eps=_SEG_PROB_FLOOR):
     return torch.where(prob > eps, -safe.log(), -math.log(eps) + (eps - prob) / eps)
 
 
+def _opacity_bound_penalty(logits, bounds):
+    lower, upper = (math.log((value - 0.5) / (1 - value)) for value in bounds)
+    return (lower - logits).relu().square() + (logits - upper).relu().square()
+
+
 def _opacity_bound_loss(logits, bounds):
     """在 logit 上惩罚越界，保留 sigmoid 饱和时的梯度。"""
-    lower, upper = (math.log((value - 0.5) / (1 - value)) for value in bounds)
-    penalty = (lower - logits).relu().square() + (logits - upper).relu().square()
+    penalty = _opacity_bound_penalty(logits, bounds)
     return penalty.sum() / max(1, logits.numel())
+
+
+def _packed_opacity_bound_loss(gaussians, bounds, batch_size):
+    field = gaussians.field
+    if field.opacity_logits is None:
+        return field.opacity.sum() * 0.0
+    frames = gaussians.frame_indices
+    penalty = _opacity_bound_penalty(field.opacity_logits, bounds).sum(dim=1)
+    totals = penalty.new_zeros(batch_size).index_add(0, frames, penalty)
+    counts = penalty.new_zeros(batch_size).index_add(0, frames, torch.ones_like(penalty))
+    return (totals / (counts * field.opacity.shape[1]).clamp_min(1)).mean()
 
 
 class RenderTargets:
@@ -80,33 +95,41 @@ def scheduled_loss_weights(settings, step, total_steps):
     }
 
 
-def _gaussian_window(window_size, channels, device, dtype):
+def _gaussian_axis(window_size, device, dtype):
     sigma = 1.5 * (window_size / 11.0) if window_size < 11 else 1.5
     coords = torch.arange(window_size, device=device, dtype=dtype) - (window_size - 1) * 0.5
     kernel_1d = torch.exp(-(coords * coords) / (2.0 * sigma * sigma))
-    kernel_1d = kernel_1d / kernel_1d.sum()
-    kernel_2d = kernel_1d[:, None] * kernel_1d[None, :]
-    return kernel_2d.expand(channels, 1, window_size, window_size).contiguous()
+    return kernel_1d / kernel_1d.sum()
 
 
-def ssim_loss(predicted, target, window_size=11, *, pixel_weights=None):
+def _ssim_moments(img1, img2, axis):
+    channels, win = img1.shape[1], axis.numel()
+    window = (axis[:, None] * axis[None, :]).expand(channels, 1, win, win).contiguous()
+    return tuple(F.conv2d(moment, window, padding=win // 2, groups=channels)
+                 for moment in (img1, img2, img1 * img1, img2 * img2, img1 * img2))
+
+
+def ssim_loss(predicted, target, window_size=11, *, pixel_weights=None, backend="torch"):
     """计算 [N,H,W,3] 图像的 1 - SSIM，可按归一化的窗口中心权重求和。"""
     img1 = predicted.float().movedim(-1, 1)
     img2 = target.float().movedim(-1, 1)
-    _, channels, height, width = img1.shape
+    height, width = img1.shape[-2:]
     win = min(window_size, height, width)
     if win % 2 == 0:
         win = max(1, win - 1)
-    padding = win // 2
-    window = _gaussian_window(win, channels, img1.device, img1.dtype)
-    mu1 = F.conv2d(img1, window, padding=padding, groups=channels)
-    mu2 = F.conv2d(img2, window, padding=padding, groups=channels)
+    axis = _gaussian_axis(win, img1.device, img1.dtype)
+    moments = _ssim_moments
+    if backend == "cuda" and img1.is_cuda and img1.shape == img2.shape and 0 < img1.numel() < 2**28 and win <= 15:
+        from .ssim_cuda import gaussian_moments
+
+        moments = gaussian_moments
+    mu1, mu2, second1, second2, cross = moments(img1, img2, axis)
     mu1_sq = mu1 * mu1
     mu2_sq = mu2 * mu2
     mu1_mu2 = mu1 * mu2
-    sigma1_sq = (F.conv2d(img1 * img1, window, padding=padding, groups=channels) - mu1_sq).clamp_min(0.0)
-    sigma2_sq = (F.conv2d(img2 * img2, window, padding=padding, groups=channels) - mu2_sq).clamp_min(0.0)
-    sigma12 = F.conv2d(img1 * img2, window, padding=padding, groups=channels) - mu1_mu2
+    sigma1_sq = (second1 - mu1_sq).clamp_min(0.0)
+    sigma2_sq = (second2 - mu2_sq).clamp_min(0.0)
+    sigma12 = cross - mu1_mu2
     c1 = 0.01 ** 2
     c2 = 0.03 ** 2
     numerator = (2.0 * mu1_mu2 + c1) * (2.0 * sigma12 + c2)
@@ -138,9 +161,11 @@ def _occupancy_loss(prediction, label, focal_gamma, dice_weight):
 
 
 def reconstruction_terms(decoded, targets, settings, profile=None, *, training=False, backend="auto",
-                         camera_indices=None):
+                         camera_indices=None, rendered_views=None):
     """计算多视角损失及逐帧平均统计，带下划线的统计量用于跨批次汇总。"""
     del profile
+    if rendered_views is not None and len(rendered_views) != len(targets):
+        raise ValueError("批量渲染结果需要与监督帧一一对应")
     gamma = settings["occupancy_focal_gamma"]
     dice_weight = settings["occupancy_dice_weight"]
     metrics = {}
@@ -165,6 +190,23 @@ def reconstruction_terms(decoded, targets, settings, profile=None, *, training=F
     depth_beta = float(settings["depth_smooth_l1_beta"])
     ssim_w = float(settings["ssim_weight"])
     sh_degree = int(settings["sh_degree"])
+    feature_backend = settings.get("gaussian_feature_backend", "torch")
+    gaussians = decoded.gaussians
+    packed = isinstance(gaussians, PackedGaussianGrid)
+    if packed and rendered_views is None:
+        cameras = []
+        for item, target in enumerate(targets):
+            views = target.views
+            if views is None:
+                raise ValueError("3DGS 渲染监督需要 RenderTargets.views")
+            viewmat, intrinsics = views["viewmat"], views["K"]
+            if camera_indices is not None:
+                viewmat, intrinsics = viewmat[camera_indices[item]], intrinsics[camera_indices[item]]
+            cameras.append((viewmat, intrinsics, *views["rgb"].shape[1:3]))
+        rendered_views = render_packed_gaussian_frames(
+            gaussians, cameras, sh_degree=sh_degree, near_plane=near, far_plane=far, feature_backend=feature_backend,
+        )
+    fields_by_frame = (None,) * batch_size if packed else gaussians
 
     rgb_losses, depth_losses, seg_losses, coverage_losses, opacity_losses = [], [], [], [], []
     psnrs, depth_maes, seg_accs = [], [], []
@@ -173,7 +215,7 @@ def reconstruction_terms(decoded, targets, settings, profile=None, *, training=F
     seg_intersections, seg_unions = [], []
     class_ids = torch.arange(len(_SEMANTIC_NAMES), device=decoded.occupancy[-1].device)
 
-    for item, (target, fields) in enumerate(zip(targets, decoded.gaussians, strict=True)):
+    for item, (target, fields) in enumerate(zip(targets, fields_by_frame, strict=True)):
         views = target.views
         if views is None:
             raise ValueError("3DGS 渲染监督需要 RenderTargets.views")
@@ -193,12 +235,13 @@ def reconstruction_terms(decoded, targets, settings, profile=None, *, training=F
             k_mat = k_mat[sel]
 
         num_cams, height, width, _ = cam_rgb.shape
-        rendered = render_gaussians(
+        rendered = rendered_views[item] if rendered_views is not None else render_gaussians(
             fields.center, fields.scale, fields.rotation,
             fields.opacity, fields.color, fields.semantic,
             viewmat, k_mat, width, height,
             sh_degree=sh_degree, near_plane=near, far_plane=far, backend=backend,
             rotation_orthonormal=fields.rotation_orthonormal, all_active=True, world_stretch=fields.world_stretch,
+            feature_backend=feature_backend,
         )
 
         class_masks = cam_seg[..., None] == class_ids
@@ -216,7 +259,8 @@ def reconstruction_terms(decoded, targets, settings, profile=None, *, training=F
 
         rgb_loss = ((pred_rgb - gt_rgb).abs().mean(dim=-1) * pixel_weights).sum()
         if ssim_w > 0:
-            ssim = ssim_loss(pred_rgb, gt_rgb, pixel_weights=pixel_weights)
+            ssim = ssim_loss(pred_rgb, gt_rgb, pixel_weights=pixel_weights,
+                             backend=settings.get("ssim_backend", "torch"))
             rgb_loss = (1.0 - ssim_w) * rgb_loss + ssim_w * ssim
         rgb_losses.append(rgb_loss)
 
@@ -258,7 +302,7 @@ def reconstruction_terms(decoded, targets, settings, profile=None, *, training=F
         probs = torch.cat((bg_prob, rendered.semantic), dim=-1)
         target_prob = probs.gather(-1, cam_seg[..., None]).squeeze(-1)
         seg_losses.append((_safe_nll(target_prob) * pixel_weights).sum())
-        if training:
+        if training and not packed:
             logits = fields.opacity_logits
             opacity_losses.append(_opacity_bound_loss(logits, settings["opacity_bounds"])
                                   if logits is not None else fields.opacity.sum() * 0.0)
@@ -288,14 +332,16 @@ def reconstruction_terms(decoded, targets, settings, profile=None, *, training=F
         "occupancy": torch.stack(occupancies).mean(),
     }
     if training:
-        totals["opacity_bounds"] = torch.stack(opacity_losses).mean()
+        totals["opacity_bounds"] = (_packed_opacity_bound_loss(gaussians, settings["opacity_bounds"], batch_size)
+                                    if packed else torch.stack(opacity_losses).mean())
     with torch.no_grad():
-        metrics["generated_voxels"] = class_ids.new_tensor(
-            sum(fields.opacity.shape[0] for fields in decoded.gaussians), dtype=torch.float64
-        ) / batch_size
-        metrics["generated_gaussians"] = class_ids.new_tensor(
-            sum(fields.opacity.numel() for fields in decoded.gaussians), dtype=torch.float64
-        ) / batch_size
+        if packed:
+            voxel_count, gaussian_count = gaussians.field.opacity.shape[0], gaussians.field.opacity.numel()
+        else:
+            voxel_count = sum(fields.opacity.shape[0] for fields in gaussians)
+            gaussian_count = sum(fields.opacity.numel() for fields in gaussians)
+        metrics["generated_voxels"] = class_ids.new_tensor(voxel_count, dtype=torch.float64) / batch_size
+        metrics["generated_gaussians"] = class_ids.new_tensor(gaussian_count, dtype=torch.float64) / batch_size
         metrics["rgb_psnr"] = sum(psnrs) / batch_size
         metrics["depth_mae_mm"] = sum(depth_maes) / batch_size
         metrics["seg_acc"] = sum(seg_accs) / batch_size
