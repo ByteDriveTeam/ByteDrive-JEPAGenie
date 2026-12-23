@@ -1760,3 +1760,72 @@ def test_fp16_bf16_stream_preserves_target_precision_and_uses_exact_fp32_for_val
         # 对照：如果错误使用 bf16 上转值，同一批数据的输入帧会明显偏离精确 FP32 分片。
         bf16_only_frames = torch.from_numpy(bf16_pack.read_latents_numpy(slice(0, frames)))
         assert not np.allclose(bf16_only_frames[:24].numpy(), exact_frames, rtol=1e-4, atol=1e-4)
+
+
+def test_prepare_encoding_precision_validation_and_cache_identity(tmp_path, monkeypatch):
+    from contextlib import nullcontext
+
+    config = load_config()
+    data = tmp_path / "episodes"
+    data.mkdir()
+    bounds = np.array([[0.0, 0.0, 0.0], [1.0, 1.0, 1.0]], dtype=np.float32)
+    archive = config["storage"]["numeric_export"]
+    for episode in range(2):
+        with ArrayArchiveWriter(data / f"{episode}.h5", archive, {"task": {"workspace": bounds.tolist()}},
+                                {"pipeline": "world3d", "task": "cloth", "seed": episode,
+                                 "bundle_id": f"{episode:064x}"}) as writer:
+            command = np.array([[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+                                [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0]], dtype=np.float32)
+            for frame in range(18):
+                writer.write(
+                    frame,
+                    {
+                        "point_cloud/xyz": np.array([[0.2, 0.3, 0.4], [0.5, 0.5, 0.5]], dtype=np.float32),
+                        "point_cloud/color": np.full((2, 3), 120, dtype=np.uint8),
+                        "robot/cartesian_action": command,
+                    },
+                    {},
+                    {"time": frame * 0.1, "event": {"action_valid": True}, "terminal": frame == 17},
+                )
+
+    enc_cfg = {**config["world3d_encoder_decoder"], "grid_size": [8, 8, 8], "latent_channels": 16}
+    encoder = PointCloudAutoencoder(enc_cfg)
+    enc_ckpt = tmp_path / "encoder.pt"
+    torch.save({"kind": "world3d_encoder_decoder", "version": ENCODER_VERSION, "settings": enc_cfg,
+                "model": encoder.state_dict()}, enc_ckpt)
+
+    # _encode_cloud_batch CPU 路径应与 encoder.encode 完全一致。
+    sample_cloud = (
+        np.array([[0.2, 0.3, 0.4], [0.5, 0.5, 0.5]], dtype=np.float32),
+        np.full((2, 3), 120, dtype=np.uint8),
+        bounds,
+    )
+    ref_latent = encoder.encode([torch.from_numpy(sample_cloud[0])], [torch.from_numpy(sample_cloud[1])],
+                                [torch.from_numpy(sample_cloud[2])])
+    got_latent = engine._encode_cloud_batch(encoder, [sample_cloud], torch.device("cpu"))
+    torch.testing.assert_close(got_latent, ref_latent, rtol=0, atol=0)
+
+    # CPU 上禁止 encoding_precision="bf16"。
+    wm_base = {**config["world3d_world_model"], "data": str(data), "encoder_checkpoint": str(enc_ckpt),
+               "cache": str(tmp_path / "cache"), "device": "cpu"}
+    with pytest.raises(ValueError, match="离线 BF16 编码需要 CUDA 设备"):
+        prepare({**wm_base, "encoding_precision": "bf16"})
+
+    # 模拟 CUDA：bf16 编码应写入独立 identity 字段生成不同 manifest，且 HDF5 分片保持 float32。
+    monkeypatch.setattr(engine, "select_device", lambda _name: torch.device("cuda", 0))
+    monkeypatch.setattr(engine, "require_cuda_bf16", lambda *_a, **_kw: None)
+    monkeypatch.setattr(torch.cuda, "device", lambda _dev: nullcontext())
+    monkeypatch.setattr(engine, "_encode_cloud_batch",
+                        lambda _enc, clouds, _dev: torch.zeros(len(clouds), 16, 1, 1, 1, dtype=torch.bfloat16))
+    monkeypatch.setattr(engine, "load_encoder", lambda _path, _dev: encoder)
+
+    fp32_info = prepare({**wm_base, "encoding_precision": "fp32"})
+    bf16_info = prepare({**wm_base, "encoding_precision": "bf16"})
+    assert fp32_info["manifest"] != bf16_info["manifest"]
+    _, fp32_manifest = load_manifest(fp32_info["manifest"])
+    _, bf16_manifest = load_manifest(bf16_info["manifest"])
+    assert "encoding_precision" not in fp32_manifest["encoder"]
+    assert bf16_manifest["encoder"]["encoding_precision"] == "bf16"
+    with LatentWindows(Path(bf16_info["manifest"]).parent, bf16_manifest["episodes"], 1, (16, 1, 1, 1)) as windows:
+        chunk, _ = windows.read_chunk(0, 0, 2, include_history=True)
+        assert chunk.dtype == np.float32

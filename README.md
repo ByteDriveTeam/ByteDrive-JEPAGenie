@@ -19,6 +19,7 @@
 - [Push T MeanFlow world model](Doc/models/push-t-meanflow.md)
 - [3DWS point-cloud autoencoder](Doc/models/3dws-autoencoder.md)
 - [3DWS action-conditioned predictor](Doc/models/3dws-predictor.md)
+- [ByteDrive-Robotic calibrated 3D visual model](Doc/models/robotic-vision.md)
 
 ### Usage
 

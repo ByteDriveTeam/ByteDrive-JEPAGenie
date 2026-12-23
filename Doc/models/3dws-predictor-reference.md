@@ -24,7 +24,7 @@
 
 ## 四阶段训练、检查点与续训
 
-默认 384 维预测器从第 1 阶段开始训练，四个阶段共用同一份 `encoding_revision: 6` 的 v4 latent 缓存。使用 v17 自编码器检查点运行 `prepare-3dws-world-model` 可从原始点云归档生成该缓存。阶段迁移与精确续训要求 v16 检查点。推理加载也支持在对应旧 latent 上使用 v15 预测器。
+默认 384 维预测器从第 1 阶段开始训练，四个阶段共用同一份 `encoding_revision: 6` 的 v4 latent 缓存。使用 v17 自编码器检查点运行 `prepare-3dws-world-model` 可从原始点云归档生成该缓存。离线编码支持 `world3d_world_model.encoding_precision`（默认 `fp32`，CUDA 设备可选 `bf16`；在 CUDA 上通过 `_encode_cloud_batch` 先在主机端校验点云再打包为三项字段异步传输，使用 `bf16` 时在缓存 `identity` 中写入 `encoding_precision: "bf16"` 以与 `fp32` manifest 隔离，但落盘分片仍保持 FP32）。阶段迁移与精确续训要求 v16 检查点。推理加载也支持在对应旧 latent 上使用 v15 预测器。
 
 [离线编码与四阶段训练命令](3dws-predictor.zh-CN.md#缓存与四阶段训练)
 

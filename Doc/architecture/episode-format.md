@@ -6,7 +6,7 @@
 
 在线 RecordSession / EpisodeWriter、离线 reconstruct 和紧凑 export 共用 ArrayArchiveWriter 和同一数组编码器。独立 Push T 默认使用 `storage.write_mode: episode`：每个 record 只将原始数组和事件的独立副本累积在内存；finish 时建立 core driver 内存 HDF5（backing_store=false）、完成 RGB/深度/光流量化与所有数组压缩，再提取完整镜像，通过一次应用层 write 写入 partial 并原子发布。物理磁盘请求可被操作系统拆分。场景 ZIP 初始化时共享保存一份，同时完整内嵌于新回合的 assets/bundle，移动单个新文件即可恢复模型。数组复制避免调用方复用缓冲污染已采集帧。
 
-`collect-3d` 要求 `episode` 模式。归档写入器对无需深度基准的帧启用有界的采集期间编码，收尾时才构建 HDF5 镜像。3DWS 将场景资产内嵌于回合，无需单独的共享 ZIP。
+`collect-3d` 要求 `episode` 模式。归档写入器对无需深度基准的帧启用有界的采集期间编码，收尾时才构建 HDF5 镜像。3DWS 将场景资产内嵌于回合，无需单独的共享 ZIP；`EpisodeWriter.attach_bundle` 先冻结资产条目并在回合发布建包时才执行 ZIP 压缩，避免为被丢弃的回合浪费压缩开销（归档格式与内容标识不变）。
 
 storage.write_mode=stream 按帧编码和 flush_every 提交，使用完全相同的紧凑结构与精度，变化仅是写入时机。新格式统一 schema_version=2 / array_archive_version=3，与 RGB 位宽或生成来源无关。EpisodeWriter.set_attributes 注册公共回合头；metrics.storage_build_s 表示收尾构建阶段耗时，不含随后镜像写盘。旧 schema_version=1 无损回合、旧独立数值包 1/2 和旧密集派生缓存只读兼容，不覆写旧文件。
 

@@ -53,3 +53,38 @@ def test_world3d_all_tasks_preset():
         assert {field: quotas[field] for field in expected_seconds} == expected_seconds
         assert quotas['random'] == quotas['failure_limit'] == 0
     assert config.load_config(preset_path, {'world3d': {'tasks': ['rope']}})['world3d']['tasks'] == ['rope']
+
+
+def test_world3d_performance_config_validation():
+    for value in (None, 0, 2):
+        assert config.load_config(overrides={'world3d_encoder_decoder': {'validation_num_workers': value}})[
+            'world3d_encoder_decoder']['validation_num_workers'] == value
+    for value in (-1, 1.5, True, '1'):
+        with pytest.raises(ValueError, match='validation_num_workers'):
+            config.load_config(overrides={'world3d_encoder_decoder': {'validation_num_workers': value}})
+
+    for key in ('prefetch_validation', 'packed_gaussians'):
+        assert config.load_config(overrides={'world3d_encoder_decoder': {key: True}})[
+            'world3d_encoder_decoder'][key] is True
+        for value in (1, 'true', None):
+            with pytest.raises(ValueError, match=key):
+                config.load_config(overrides={'world3d_encoder_decoder': {key: value}})
+
+    for value in ('torch', 'cuda'):
+        assert config.load_config(overrides={'world3d_encoder_decoder': {'ssim_backend': value}})[
+            'world3d_encoder_decoder']['ssim_backend'] == value
+    with pytest.raises(ValueError, match='ssim_backend'):
+        config.load_config(overrides={'world3d_encoder_decoder': {'ssim_backend': 'triton'}})
+
+    for key in ('sparse_depthwise_backend', 'point_qk_backend', 'gaussian_feature_backend'):
+        for value in ('torch', 'triton'):
+            assert config.load_config(overrides={'world3d_encoder_decoder': {key: value}})[
+                'world3d_encoder_decoder'][key] == value
+        with pytest.raises(ValueError, match=key):
+            config.load_config(overrides={'world3d_encoder_decoder': {key: 'cuda'}})
+
+    for value in ('fp32', 'bf16'):
+        assert config.load_config(overrides={'world3d_world_model': {'encoding_precision': value}})[
+            'world3d_world_model']['encoding_precision'] == value
+    with pytest.raises(ValueError, match='encoding_precision'):
+        config.load_config(overrides={'world3d_world_model': {'encoding_precision': 'fp16'}})

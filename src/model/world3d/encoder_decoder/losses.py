@@ -1,7 +1,7 @@
 """计算 3DGS 逐类等权重建、辅助损失与多视角评估统计。
 
 模块: src/model/world3d/encoder_decoder/losses.py
-依赖: torch, data.world3d, .model, .renderer, .sparse
+依赖: torch, data.world3d, .model, .renderer, .sparse, .ssim_cuda（可选 Triton CUDA 后端）
 读取配置: world3d_encoder_decoder
 对外接口: RenderTargets, PointTargets, scheduled_loss_weights, ssim_loss, reconstruction_terms,
          summarize_render_metrics, consistency_loss, augmented_view, perturb_latent

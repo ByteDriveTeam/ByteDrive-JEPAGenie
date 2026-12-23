@@ -159,3 +159,13 @@ MeanFlow 改用共享调度和进程组管理后通过 78 项 CPU 回归。文�
 
 - **CPU 与模拟 CUDA 回归。** 项目虚拟环境执行 `tests/world3d/test_training_io.py`、`tests/world3d/test_world_model.py`、`tests/world3d/test_training_ddp.py` 与 `tests/test_config_loading.py`（共 142 项通过，耗时 122.98 秒）。覆盖：`latent_cache_dtype: auto` 在模拟 CUDA BF16 下解析为 `fp16`、FP16 打包溢出拒载、半精度缓存下 `LatentWindows.read_batch(..., exact_fp32=True)` 与 `v4/` HDF5 分片比特级等价及有界 LRU 句柄回收、`FP32` 连续缓存 0 次打开 HDF5、`can_cache_cuda` 对半精度缓存的精简探测与 FP32 尾部拒绝驻留、BF16 `stream_group` 保持 10-bit FP16 目标/帧差精度（与截断成 BF16 存在显著差异）、FP32 验证与阶段 4 `fp32_epochs` 尾部回退精确 FP32 分片、进入 FP32 尾部前自动释放半精度驻留副本及断点精确续训。
 - **未验证边界。** 本机环境为 Windows + `torch 2.15.0+xpu`（无可用 NVIDIA CUDA GPU），真实 CUDA 设备上的 `packed-v1-<manifest>-fp16` 页锁定异步传输吞吐、`torch.compile` + `flex_attention` 兼容，以及阶段 4 切入 `fp32_epochs` 尾部时的实际显存回收峰值仍待目标 CUDA GPU 实测。
+
+
+## 2026-12-23 离线编码精度与打包传输 CPU 回归
+
+- **本机验证环境**：Windows 11、Python 3.12.9、`torch 2.15.0+xpu`（无 NVIDIA CUDA GPU）。
+- **回归执行与结果**：
+  - 新增 `test_prepare_encoding_precision_validation_and_cache_identity` 定向复跑 **1 项通过**（`5.41s`，含模拟 CUDA 触发的 `autocast` 禁用提示警告，无错误）。
+  - 覆盖范围：`world3d_world_model.encoding_precision` 配置枚举校验（拒绝 `fp16`）、CPU 上指定 `encoding_precision="bf16"` 抛出明确 `ValueError`、`_encode_cloud_batch` CPU 路径与 `encoder.encode` 逐值一致，以及模拟 CUDA 下 `encoding_precision="bf16"` 在 manifest `encoder` 中写入独立字段以与 `fp32` 缓存隔离、且落盘 HDF5 分片保持 `float32`。
+- **未验证边界（待目标 CUDA 主机实测）**：
+  - 真实 NVIDIA CUDA 上 `encoding_precision="bf16"` 离线编码的打包异步传输吞吐、峰值显存与端到端精度差异。

@@ -577,3 +577,72 @@ def test_cuda_residency_budget_for_half_precision_cache(monkeypatch):
     assert placed["residency"] == "cuda"
     assert seen_calls == [((None, None, None, {"latent_residency": "auto", "latent_ram_fraction": 0.5},
                             4, torch.device("cuda"), {"epoch": 0}, 4, 64, True), {"cache_dtype": "fp16"})]
+
+
+def test_prefetch_first_validation_lifecycle():
+    from src.training.validation_prefetch import prefetch_first_validation
+
+    class FakeLoader:
+        def __init__(self, items, *, num_workers=1, persistent_workers=True):
+            self.items = list(items)
+            self.num_workers = num_workers
+            self.persistent_workers = persistent_workers
+            self.iter_calls = 0
+
+        def __len__(self):
+            return len(self.items)
+
+        def __iter__(self):
+            self.iter_calls += 1
+            return iter(self.items)
+
+    # 关闭 worker 或非持久 worker 时原样透传。
+    for workers, persistent in ((0, True), (1, False)):
+        train_raw = FakeLoader(["t0"], num_workers=workers, persistent_workers=persistent)
+        val_raw = FakeLoader(["v0"], num_workers=workers, persistent_workers=persistent)
+        got_train, got_val = prefetch_first_validation(train_raw, val_raw)
+        assert got_train is train_raw and got_val is val_raw
+
+    # 持久 worker 开启时，在首个训练批后预启动验证，首轮验证复用该迭代器，次轮重建。
+    train_raw = FakeLoader(["t0", "t1"])
+    val_raw = FakeLoader(["v0", "v1"])
+    train_view, val_view = prefetch_first_validation(train_raw, val_raw)
+    assert len(train_view) == 2 and len(val_view) == 2
+    assert val_raw.iter_calls == 0
+
+    train_iter = iter(train_view)
+    assert val_raw.iter_calls == 0
+    assert next(train_iter) == "t0"
+    assert val_raw.iter_calls == 1
+    assert list(train_iter) == ["t1"]
+    assert val_raw.iter_calls == 1
+
+    assert list(val_view) == ["v0", "v1"]
+    assert val_raw.iter_calls == 1
+    assert list(val_view) == ["v0", "v1"]
+    assert val_raw.iter_calls == 2
+
+
+def test_validation_cloud_loader_respects_validation_num_workers(tmp_path):
+    config = load_config()
+    archive = config["storage"]["numeric_export"]
+    bounds = [[0, 0, 0], [1, 1, 1]]
+    for episode in range(3):
+        with ArrayArchiveWriter(tmp_path / f"{episode}.h5", archive, {"task": {"workspace": bounds}},
+                                {"pipeline": "world3d", "bundle_id": f"{episode:064x}"}) as writer:
+            for frame in range(2):
+                xyz = np.full((2, 3), 0.5, dtype=np.float32)
+                rgb = np.full(xyz.shape, 10, dtype=np.uint8)
+                writer.write(frame, {"point_cloud/xyz": xyz, "point_cloud/color": rgb}, {}, {})
+    episodes = cloud_episodes(tmp_path)
+    base = {**config["world3d_encoder_decoder"], "batch_size": 1, "num_workers": 4}
+    with CloudFrames(episodes, open_files=1) as dataset:
+        default_loader = cloud_loader(dataset, {**base, "validation_num_workers": None},
+                                      torch.device("cpu"), range(len(dataset)), training=False)
+        assert default_loader.num_workers == 2
+        zero_loader = cloud_loader(dataset, {**base, "validation_num_workers": 0},
+                                   torch.device("cpu"), range(len(dataset)), training=False)
+        assert zero_loader.num_workers == 0
+        custom_loader = cloud_loader(dataset, {**base, "validation_num_workers": 3},
+                                     torch.device("cpu"), range(len(dataset)), training=False)
+        assert custom_loader.num_workers == 3

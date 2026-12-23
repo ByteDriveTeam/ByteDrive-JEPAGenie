@@ -1,4 +1,10 @@
-"""Blender 后台脚本，仅使用 Blender 自带的 Python 和 bpy。"""
+"""Blender 后台脚本，仅使用 Blender 自带的 Python 和 bpy。
+
+模块: src/world3d/blender_worker.py
+依赖: bpy, gpu, mathutils, 标准库
+读取配置: —
+对外接口: 独立 Blender 子进程脚本入口
+"""
 
 import gzip
 import json

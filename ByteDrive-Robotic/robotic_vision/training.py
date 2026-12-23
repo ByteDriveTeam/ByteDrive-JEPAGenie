@@ -1,7 +1,7 @@
-"""运行视觉重建训练、验证、EMA 及 epoch 续训。
+"""运行视觉重建训练、验证、EMA、验证预取及步级续训。
 
 模块: robotic_vision/training.py
-依赖: torch, ByteDrive-JEPAGenie
+依赖: torch, ByteDrive-JEPAGenie（含 src.training.validation_prefetch）
 读取配置: training, supervision, data, output, collector_root, dino_weights
 对外接口: train, validate, reconstruction
 """
@@ -67,7 +67,7 @@ def _encode_dino(dino, raw_rgb, device, precision, augmentation, *, training, ca
             rgb, active = _augment_rgb(rgb, augmentation)
         return dino(rgb).to(dino_feature_dtype(precision)), active
     if training:
-        # Keep both RNG draws even at zero gains so wrist masks and later randomness match.
+        # 即使增益为零也保持两次随机数抽取，确保腕部遮蔽掩码及后续随机流一致。
         _, _, active = _rgb_augmentation(*raw_rgb.shape[:2], device, augmentation)
     tokens = cache.encode_missing(
         dino, raw_rgb, device, precision,

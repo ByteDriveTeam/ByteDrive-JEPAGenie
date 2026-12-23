@@ -1,4 +1,4 @@
-"""校验输入点云及 Decoder latent 的形状和数值契约。"""
+"""校验输入点云/Decoder latent 的形状和数值契约及 Triton CUDA 运行能力。"""
 
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -10,6 +10,7 @@ _TRUSTED_BOUNDS = ContextVar("world3d_trusted_bounds", default=False)
 
 
 def supports_triton_cuda(device):
+    """检查目标设备是否为计算能力 >= 8.0 的 NVIDIA CUDA GPU 且已安装 triton。"""
     return (device.type == "cuda" and torch.version.cuda is not None
             and torch.cuda.get_device_capability(device)[0] >= 8 and find_spec("triton") is not None)
 

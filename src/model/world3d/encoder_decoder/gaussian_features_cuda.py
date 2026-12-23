@@ -1,4 +1,11 @@
-"""Experimental CUDA gathering and packing of degree-one visible Gaussian attributes."""
+"""聚集并打包一阶球谐可见 3DGS 属性的 Triton CUDA 算子。
+
+模块: src/model/world3d/encoder_decoder/gaussian_features_cuda.py
+依赖: torch, triton, .renderer, 标准库
+读取配置: —
+对外接口: visible_gaussian_features
+说明: 面向一阶球谐与四类前景语义的可见 3DGS 属性聚集与打包 Triton CUDA 算子。
+"""
 
 from contextlib import nullcontext
 

@@ -1,4 +1,11 @@
-"""Depthwise cross-correlation over active voxels without a dense feature grid."""
+"""在活跃体素上直接执行深度卷积的 Triton CUDA 算子。
+
+模块: src/model/world3d/encoder_decoder/sparse_cuda.py
+依赖: torch, triton, 标准库
+读取配置: —
+对外接口: active_depthwise
+说明: 通过活跃体素查表避免构造稠密特征网格。
+"""
 
 from contextlib import nullcontext
 
@@ -89,7 +96,7 @@ class _ActiveDepthwise(torch.autograd.Function):
         grad_features = grad_weight = None
         with (torch.cuda.device(features.device) if features.is_cuda else nullcontext()):
             if ctx.needs_input_grad[0]:
-                # Reading output gradients from the opposite spatial offsets avoids scatter atomics.
+                # 从相反空间偏移读取输出梯度，避免反传中的原子散射写。
                 grad_features = _launch_depthwise(out_grad, weight, keys, lookup, size, kernel_size, reverse=True)
             if ctx.needs_input_grad[1]:
                 rows, channels = features.shape

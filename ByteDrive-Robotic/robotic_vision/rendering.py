@@ -1,7 +1,7 @@
 """跨场景批量光栅化，并复用上游 3DWS 重建损失。
 
 模块: robotic_vision/rendering.py
-依赖: torch, gsplat 1.5.3, ByteDrive-JEPAGenie
+依赖: packaging, gsplat 1.5.3（可选 CUDA 后端）, ByteDrive-JEPAGenie, 标准库
 读取配置: supervision
 对外接口: cuda_reconstruction_terms, require_batched_renderer
 """

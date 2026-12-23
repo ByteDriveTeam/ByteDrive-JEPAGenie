@@ -37,17 +37,20 @@ Install the optional training dependencies in the selected project virtual envir
 .\.venv\Scripts\python.exe -m pip install -e ".[train]"
 ```
 
-[Push T training](../models/push-t-meanflow.md) · [3DWS autoencoder training](../models/3dws-autoencoder.md) · [3DWS predictor training](../models/3dws-predictor.md)
+[Push T training](../models/push-t-meanflow.md) · [3DWS autoencoder training](../models/3dws-autoencoder.md) · [3DWS predictor training](../models/3dws-predictor.md) · [ByteDrive-Robotic vision](../models/robotic-vision.md)
 
 ## Verification
 
 Install the [development dependencies](../../requirements-dev.txt) in the same virtual environment if they are missing. Use the training dependencies as well for model tests.
 
 ```powershell
-.\.venv\Scripts\python.exe -m pytest -q
+.\.venv\Scripts\python.exe -B -m compileall -q config src data vis scripts tests tools ByteDrive-Robotic/config ByteDrive-Robotic/robotic_vision ByteDrive-Robotic/tests
+.\.venv\Scripts\python.exe -B -m pytest -q
 .\.venv\Scripts\python.exe -m scripts.benchmark --count 20 --output output/benchmark.json
 .\.venv\Scripts\python.exe tools/check_index.py
 git diff --check
 ```
+
+The `ByteDrive-Robotic/` subproject uses its own environment and test runner (`python -m unittest discover -s tests` inside `ByteDrive-Robotic/`). [ByteDrive-Robotic setup and options](../models/robotic-vision.md)
 
 The verification index links to recorded checks, known limitations, and sample paths. The file index describes the project's source and documentation files. [Verification notes (Chinese)](../验收记录.md) · [Project file index (Chinese)](../Index.md)

@@ -3,7 +3,7 @@
 模块: src/model/world3d/encoder_decoder/model.py
 依赖: torch, .sparse, .checks, .renderer
 读取配置: world3d_encoder_decoder
-对外接口: PointCloudAutoencoder, GaussianGrid, DecoderOutput, RMSNorm, FuseBlock, gaussian_channels, normalize_xyz, normalize_latent, unit_vectors, orthonormalize_6d, rotation_matrix, icnr_init_3d
+对外接口: PointCloudAutoencoder, GaussianGrid, PackedGaussianGrid, DecoderOutput, RMSNorm, FuseBlock, gaussian_channels, normalize_xyz, normalize_latent, unit_vectors, orthonormalize_6d, rotation_matrix, icnr_init_3d
 """
 
 from dataclasses import dataclass

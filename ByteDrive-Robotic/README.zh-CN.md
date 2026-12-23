@@ -16,10 +16,12 @@
 
 `check-data` 和 `train` 接受 `--config` 覆盖[默认配置](config/default.yaml)。空文件或纯注释文件使用默认值。相对路径以子项目根目录为基准，可通过 `output` 或 `--output` 将检查点写入外部磁盘的可写目录。扩训时增加 `training.epochs`，再执行 `train --resume`。迁移后用 `--output` 指定复制的训练目录，用 `--data` 指定复制的归档。
 
-`validate` 使用保存的验证划分。迁移归档后用 `--data DIR --saved-split` 恢复原验证回合，单独传入 `--data DIR` 会评估该目录下全部合格回合。
+`validate` 使用保存的验证划分。迁移归档后用 `--data DIR --saved-split` 恢复原验证回合，单独传入 `--data DIR` 会评估该目录下全部合格回合。可传 `--num-workers N` 覆盖验证 DataLoader 进程数。
 
 CUDA 训练默认每微批并行 2 帧、累积 4 次，每 50 次优化更新写入 `steps.jsonl`，每 500 次更新 `last.pt`。通过 `train --resume` 从 v5 检查点保存的帧位置恢复。v4 检查点的独立验证沿用原高斯尺度。
 
 验证默认跟随训练精度，独立验证可传 `--precision fp32` 或 `--precision bf16` 覆盖。可用 `training.dino_cache_dir` 指定特征缓存目录，独立验证可传 `--dino-cache-dir`。关闭训练的亮度和颜色增益后，训练和同精度验证可以共享缓存。
 
-[English](README.md) · [模型与数据契约](Doc/vision.md) · [文件索引](Doc/Index.md)
+可选性能开关（`model.attention_backend`、`training.packed_gaussians`、`training.prefetch_batches`、`training.validation_num_workers`、`training.prefetch_validation`、`supervision.ssim_backend`、`supervision.gaussian_feature_backend`）默认保持保守值（`torch`/`false`），调整后不破坏已有检查点的续训契约。
+
+[English](README.md) · [模型指南](../Doc/models/robotic-vision.zh-CN.md) · [架构与数据契约](../Doc/models/robotic-vision-reference.md) · [文件索引](../Doc/Index.md)

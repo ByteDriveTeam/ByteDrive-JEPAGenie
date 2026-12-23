@@ -1,4 +1,10 @@
-"""Start the first persistent validation iterator during training."""
+"""在训练首批到达后预启动首轮持久验证加载器。
+
+模块: src/training/validation_prefetch.py
+依赖: 标准库
+读取配置: —
+对外接口: prefetch_first_validation
+"""
 
 
 class _LoaderView:
@@ -35,13 +41,13 @@ class _FirstValidation:
         self._validation_loader = None
         if self._pending is None:
             return iter(loader)
-        # Calling iter(loader) here would reset its persistent iterator and discard prefetch.
+        # 此处再次调用 iter(loader) 会重置持久迭代器并丢弃已预取批次。
         batches, self._pending = self._pending, None
         return batches
 
 
 def prefetch_first_validation(train_loader, validation_loader):
-    """Start validation after fetching the first training batch, then consume it once."""
+    """在取得首个训练批后启动验证迭代器，并在首轮验证中仅消费一次。"""
     if not validation_loader.num_workers or not validation_loader.persistent_workers:
         return train_loader, validation_loader
     first = _FirstValidation(validation_loader)

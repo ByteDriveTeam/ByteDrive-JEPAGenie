@@ -19,6 +19,7 @@
 - [Push T MeanFlow 世界模型](Doc/models/push-t-meanflow.zh-CN.md)
 - [3DWS 点云自编码器](Doc/models/3dws-autoencoder.zh-CN.md)
 - [3DWS 动作条件预测器](Doc/models/3dws-predictor.zh-CN.md)
+- [ByteDrive-Robotic 标定 3D 视觉模型](Doc/models/robotic-vision.zh-CN.md)
 
 ### 使用
 

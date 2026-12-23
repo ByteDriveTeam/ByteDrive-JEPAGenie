@@ -16,10 +16,12 @@ Use Python 3.12 and local `model/dinov3-vits16plus-pretrain-lvd1689m` weights fr
 
 Pass `--config` to `check-data` or `train` to override [defaults](config/default.yaml). An empty or comment-only override uses the defaults. Relative paths resolve against this checkout. Set `output` or pass `--output` to save checkpoints to any writable directory, including a separate drive. To extend a run, increase `training.epochs` and run `train --resume`. After moving a run, point `--output` at the copied training directory and `--data` at the copied archives.
 
-`validate` uses the saved split. Use `--data DIR --saved-split` to locate that split after moving the archives, or use `--data DIR` to evaluate every eligible episode in DIR.
+`validate` uses the saved split. Use `--data DIR --saved-split` to locate that split after moving the archives, or use `--data DIR` to evaluate every eligible episode in DIR. Pass `--num-workers N` to override validation DataLoader workers.
 
 CUDA training defaults to 2 frames per microbatch and 4 accumulation steps. It writes `steps.jsonl` every 50 updates and updates `last.pt` every 500 updates. Run `train --resume` with a v5 checkpoint to continue at the saved frame position. v4 checkpoints retain their original Gaussian scaling for standalone validation.
 
 Validation follows the training precision. Pass `--precision fp32` or `--precision bf16` for standalone validation. Set `training.dino_cache_dir` during training, or pass `--dino-cache-dir` for standalone validation. Training and validation at the same precision share cached features when brightness and color gain are both disabled for training.
 
-[中文](README.zh-CN.md) · [Architecture and data contract](Doc/vision.md) · [File index](Doc/Index.md)
+Optional performance switches (`model.attention_backend`, `training.packed_gaussians`, `training.prefetch_batches`, `training.validation_num_workers`, `training.prefetch_validation`, `supervision.ssim_backend`, `supervision.gaussian_feature_backend`) default to conservative `torch`/`false` values and can be adjusted without breaking resume compatibility.
+
+[中文](README.zh-CN.md) · [Model guide](../Doc/models/robotic-vision.md) · [Architecture and data contract (Chinese)](../Doc/models/robotic-vision-reference.md) · [File index (Chinese)](../Doc/Index.md)

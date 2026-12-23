@@ -37,17 +37,20 @@ python -m src.cli collect-3d --physics-backend cuda --batch-size 8 --config conf
 .\.venv\Scripts\python.exe -m pip install -e ".[train]"
 ```
 
-[Push T 训练](../models/push-t-meanflow.zh-CN.md) · [3DWS 自编码器训练](../models/3dws-autoencoder.zh-CN.md) · [3DWS 预测器训练](../models/3dws-predictor.zh-CN.md)
+[Push T 训练](../models/push-t-meanflow.zh-CN.md) · [3DWS 自编码器训练](../models/3dws-autoencoder.zh-CN.md) · [3DWS 预测器训练](../models/3dws-predictor.zh-CN.md) · [ByteDrive-Robotic 视觉模型](../models/robotic-vision.zh-CN.md)
 
 ## 验证
 
 缺少测试依赖时，在同一虚拟环境安装[开发依赖](../../requirements-dev.txt)。运行模型测试还需训练依赖。
 
 ```powershell
-.\.venv\Scripts\python.exe -m pytest -q
+.\.venv\Scripts\python.exe -B -m compileall -q config src data vis scripts tests tools ByteDrive-Robotic/config ByteDrive-Robotic/robotic_vision ByteDrive-Robotic/tests
+.\.venv\Scripts\python.exe -B -m pytest -q
 .\.venv\Scripts\python.exe -m scripts.benchmark --count 20 --output output/benchmark.json
 .\.venv\Scripts\python.exe tools/check_index.py
 git diff --check
 ```
+
+`ByteDrive-Robotic/` 子项目在自身目录使用独立环境与 `unittest` 入口（`python -m unittest discover -s tests`）。[ByteDrive-Robotic 运行说明](../models/robotic-vision.zh-CN.md)
 
 按功能查看验收证据、已知限制和样例路径，见 [验收记录](../验收记录.md)。文件职责索引见 [Doc/Index.md](../Index.md)。

@@ -14,7 +14,7 @@
 
 ## 缓存与四阶段训练
 
-预测器从第 1 阶段开始训练，使用 `encoding_revision: 6` 的 v4 latent manifest。使用原始回合与 v17 自编码器检查点运行 `prepare-3dws-world-model` 可生成该 manifest。第 1、2 阶段用教师强制，第 2 阶段在历史帧上注入逐帧独立采样强度与 AR(1) 时间相关漂移的噪声并重归一化回单位 RMS 流形。第 3、4 阶段在块间继承高级记忆、最近八帧预测和上一块最后一帧真实 latent。
+预测器从第 1 阶段开始训练，使用 `encoding_revision: 6` 的 v4 latent manifest。使用原始回合与 v17 自编码器检查点运行 `prepare-3dws-world-model` 可生成该 manifest。离线编码默认 `encoding_precision: fp32`，在 CUDA 上可选 `bf16`（分片仍保存为 FP32，但 manifest 身份字段独立区分）。第 1、2 阶段用教师强制，第 2 阶段在历史帧上注入逐帧独立采样强度与 AR(1) 时间相关漂移的噪声并重归一化回单位 RMS 流形。第 3、4 阶段在块间继承高级记忆、最近八帧预测和上一块最后一帧真实 latent。
 
 四个阶段都按相邻真实 latent 的逐体素通道 RMS 差值对半 MSE 加权，每帧除以体素权重之和。`dynamic_voxel_alpha` 默认为 `4.0`，设为 `0.0` 时体素等权。模型误差和复制末帧基线使用同一组权重。
 

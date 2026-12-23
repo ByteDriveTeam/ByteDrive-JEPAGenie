@@ -1,10 +1,10 @@
 """剔除视锥外 Gaussian 后计算颜色，并渲染多视角 RGB、期望深度与语义概率。
 
 模块: src/model/world3d/encoder_decoder/renderer.py
-依赖: torch, numpy, 标准库, .model（延迟导入 rotation_matrix）, gsplat（可选 CUDA 后端）
+依赖: torch, numpy, 标准库, .checks, .model（延迟导入 rotation_matrix）, .gaussian_features_cuda（可选 Triton CUDA 后端）, gsplat（可选 CUDA 后端）
 读取配置: —
 对外接口: RenderedViews, camera_matrices, matrix_to_quaternion, eval_sh_colors, render_gaussians,
-    render_gaussian_group, world_covariance, pack_covariance
+    render_gaussian_group, render_packed_gaussian_frames, world_covariance, pack_covariance
 """
 
 from dataclasses import dataclass
@@ -461,10 +461,10 @@ def _empty_frame(field, views, height, width):
 
 
 def render_gaussian_group(fields, views, height, width, *, sh_degree, near_plane, far_plane, feature_backend="torch"):
-    """Project and rasterize an equal-resolution group; preserve empty frames and camera counts."""
+    """投影并光栅化同分辨率场景组，保留空帧零梯度路径与各自相机数量。"""
     if fields and fields[0].center.is_cuda and torch.is_grad_enabled():
-        # gsplat 1.5.3 packed projection backward groups warp lanes by scene-local IDs.
-        # Independent scene launches keep those IDs unique across the reduction domain.
+        # gsplat 1.5.3 的 packed 投影反传按场景局部 ID 归并 warp 通道，
+        # 逐场景独立启动可保证归约域内 ID 唯一。
         return [
             render_gaussians(
                 field.center, field.scale, field.rotation, field.opacity, field.color, field.semantic,
@@ -487,10 +487,10 @@ def render_gaussian_group(fields, views, height, width, *, sh_degree, near_plane
 
 
 def render_packed_gaussian_frames(gaussians, cameras, *, sh_degree, near_plane, far_plane, feature_backend="torch"):
-    """Render device-indexed scenes; associate cameras with scenes before tile intersection.
+    """渲染按设备索引组织的批量场景，并在 tile 相交前完成相机与场景关联。
 
-    Cameras are ordered (viewmat, K, height, width) tuples, one per source frame.
-    gsplat projects against the shared arrays, then zero radii remove all cross-frame pairs.
+    cameras 为按源帧顺序排列的 (viewmat, K, height, width) 元组。
+    gsplat 在共享数组上完成投影后，通过将跨帧配对的 radii 置零剔除无效组合。
     """
     groups = {}
     for frame, (viewmats, intrinsics, height, width) in enumerate(cameras):

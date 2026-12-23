@@ -1,7 +1,7 @@
 """将打包批次点云按 3D 空间填充曲线序列化并执行局部注意力与稀疏体素卷积。
 
 模块: src/model/world3d/encoder_decoder/sparse.py
-依赖: torch
+依赖: torch, .checks, .point_qk_cuda（可选 Triton CUDA 后端）, .sparse_cuda（可选 Triton CUDA 后端）
 读取配置: —
 对外接口: RMSNorm, POINT_PATCH_SIZE, LOCAL_GEOM_DIM, SerializedOrder, SerializedPoints, voxel_coordinates, flat_index, grid_coordinates, mean_by_index, max_by_index, pool_points, morton_code_3d, serialize_points, local_geometry_features, SerializedPointBlock, SparseBlock, SparseDownsample
 """

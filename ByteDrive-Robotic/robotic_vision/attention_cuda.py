@@ -1,4 +1,10 @@
-"""Fused CUDA value aggregation for Robotic calibrated attention."""
+"""融合标定注意力采样值加权聚合的 Triton CUDA 算子。
+
+模块: robotic_vision/attention_cuda.py
+依赖: torch, triton, 标准库
+读取配置: —
+对外接口: aggregate_values
+"""
 
 from contextlib import nullcontext
 

@@ -34,7 +34,7 @@ class DinoCache:
         }, sort_keys=True).encode()
 
     def _paths(self, raw_images, precision, device):
-        # An image tensor reports an explicit CUDA index, unlike the default training device.
+        # 图像张量携带显式 CUDA 卡号，与默认 cuda 训练设备对象不同。
         if device.type == "cuda" and device.index is None:
             device = torch.device("cuda", torch.cuda.current_device())
         prefix = self.encoder + repr((tuple(raw_images.shape[1:]), str(raw_images.dtype), precision, str(device))).encode()
@@ -74,7 +74,7 @@ class DinoCache:
 
         generated = None
         if missing:
-            # Match the contiguous layout of loaded features so the volume model uses the same kernels.
+            # 与从缓存加载的特征保持相同的连续内存布局，确保体素模型命中同一内核路径。
             generated = model(prepare(missing)).to(dino_feature_dtype(precision)).contiguous()
             for index, feature in zip(missing, generated.detach().cpu(), strict=True):
                 self._write(paths[index], feature)

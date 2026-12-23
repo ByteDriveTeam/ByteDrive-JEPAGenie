@@ -14,7 +14,7 @@ The predictor encodes pose increments at Fourier frequencies π, 4π, and 16π. 
 
 ## Cache and four-stage training
 
-Train from stage 1 with a v4 latent manifest at `encoding_revision: 6`. Generate it with `prepare-3dws-world-model`, the raw archive directory, and a v17 autoencoder checkpoint. Stages 1 and 2 use teacher forcing; stage 2 injects per-frame independently scaled AR(1) temporally correlated noise and renormalizes back onto the unit-RMS latent manifold. Stages 3 and 4 carry memory, their latest eight predictions, and the last ground-truth latent between blocks.
+Train from stage 1 with a v4 latent manifest at `encoding_revision: 6`. Generate it with `prepare-3dws-world-model`, the raw archive directory, and a v17 autoencoder checkpoint. Offline encoding defaults to `encoding_precision: fp32` and optionally accepts `bf16` on CUDA (storing FP32 shards while tagging the cache manifest identity separately). Stages 1 and 2 use teacher forcing; stage 2 injects per-frame independently scaled AR(1) temporally correlated noise and renormalizes back onto the unit-RMS latent manifold. Stages 3 and 4 carry memory, their latest eight predictions, and the last ground-truth latent between blocks.
 
 All four stages weight voxel half-MSE by the channel RMS change between consecutive ground-truth latents. The weighted mean divides by the sum of voxel weights for each target frame. `dynamic_voxel_alpha` defaults to `4.0`. Set it to `0.0` to give all voxels equal weight. The reported prediction and copy-last errors use the same weights.
 

@@ -2,7 +2,7 @@
 
 [文档索引](../../README.zh-CN.md) · [English](3dws-autoencoder.md)
 
-5. **已采集视角与点云输入。** 3DWS 自编码器读取已完成的 `world3d` 原始回合：输入端使用米制世界坐标 `point_cloud/xyz`、逐点 `uint8` RGB `point_cloud/color` 与回合工作区边界；渲染监督端读取同帧多相机 `rgb`、`depth`、`depth_valid`、`seg_class` 与相机标定（[4 小时采集预设](../../config/world3d-cloth-4h.yaml) 按配置间隔归档全部五路相机）。
+**已采集视角与点云输入。** 3DWS 自编码器读取已完成的 `world3d` 原始回合：输入端使用米制世界坐标 `point_cloud/xyz`、逐点 `uint8` RGB `point_cloud/color` 与回合工作区边界；渲染监督端读取同帧多相机 `rgb`、`depth`、`depth_valid`、`seg_class` 与相机标定（[4 小时采集预设](../../config/world3d-cloth-4h.yaml) 按配置间隔归档全部五路相机）。
 
 **体素占用。** 将叠布任务的单帧点云映射到 48 × 48 × 24 的体素网格，并沿三个坐标轴投影。
 
@@ -26,7 +26,7 @@ Encoder 将每个视图的点云打包，通过样本前缀偏移和带批索引
 
 使用 `train-3dws-encoder-decoder` 从兼具点云与多视角图像的原始归档训练（默认 `render_size: [424, 240]`）。`last.pt` 保存完整训练状态，用 `--resume latest` 精确续训。最近十份 `epoch_XXXXXX.pt` 和 `best.pt` 保存用于验证的 EMA 权重及元数据。默认每轮保存一次（`checkpoint_every_epochs: 1`），常规权重独立于验证成绩保存。`best.pt` 依据以最终目标权重计量的最低验证损失更新，选优包含启用的周期验证和 `--max-steps` 停止时的验证。推理和 v4 latent 缓存生成（`encoding_revision: 6`）支持 v17 和 v18 检查点。v17 沿用原尺度，v18 按世界 XYZ 对旋转后的高斯做协方差变换。精确续训要求 v18 检查点、v15 训练目标及匹配的训练配置。`cameras_per_step > 0` 时，每帧在读盘前确定性抽取相机，两份增强视图共用该子集。验证及 `cameras_per_step: 0` 使用全部可用相机。
 
-CUDA 默认使用 BF16 autocast，几何、6D 旋转正交化与损失使用 FP32。CPU 使用 FP32。学习率在计划优化器更新步数的前 5% 预热，随后余弦衰减。可用 YAML 中每 rank 的 `accumulation_steps` 增大有效批量。训练默认打乱每回合的 64 帧块，再混洗每组 8 块内的帧。每 rank 有 4 个持久 worker，各预取 2 批。设 `num_workers: 0` 可同步加载，新训练可设 `shuffle_mode: global` 做全局置换。[训练依赖](../usage/setup.zh-CN.md#训练依赖) · [默认配置](../../config/default.yaml)
+CUDA 默认使用 BF16 autocast，几何、6D 旋转正交化与损失使用 FP32。CPU 使用 FP32。学习率在计划优化器更新步数的前 5% 预热，随后余弦衰减。可用 YAML 中每 rank 的 `accumulation_steps` 增大有效批量。训练默认打乱每回合的 64 帧块，再混洗每组 8 块内的帧。每 rank 有 4 个持久 worker，各预取 2 批。设 `num_workers: 0` 可同步加载，用 `validation_num_workers` 覆盖验证进程数（默认 `null` 时上限为 `min(2, num_workers)`），设 `prefetch_validation: true` 在首个训练批后预启动首轮验证迭代器，新训练可设 `shuffle_mode: global` 做全局置换。可选运行时开关（`packed_gaussians`、`sparse_depthwise_backend`、`point_qk_backend`、`gaussian_feature_backend`、`ssim_backend`）默认均为保守的 `false`/`torch`，不支持的设备自动回退 PyTorch，且允许在续训时调整。[训练依赖](../usage/setup.zh-CN.md#训练依赖) · [默认配置](../../config/default.yaml)
 
 验证使用 FP32。CUDA BF16 运行期间，训练和验证中的 FP32 算子遵循进程现有的 TF32 设置。CUDA 配置为 `precision: fp32` 时，训练和验证均关闭 TF32。
 

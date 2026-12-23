@@ -10,19 +10,22 @@ import os
 from pathlib import Path
 
 ROOT=Path(__file__).resolve().parent.parent
-EXCLUDED={'.git','.venv','output','artifacts','__pycache__','.pytest_cache','.cache','build','dist'}
+EXCLUDED={'.git','.venv','.remotion','output','artifacts','__pycache__','.pytest_cache','.cache','build','dist'}
 
 
 def main():
-    """排除运行产物和独立子项目，检查主项目索引的缺漏、失效及重复项。"""
+    """排除运行产物和本地权重目录，检查主项目及 ByteDrive-Robotic 子项目索引的缺漏、失效及重复项。"""
     files=set()
     for directory,children,names in os.walk(ROOT):
-        if Path(directory) == ROOT and 'simulator' in children:
+        current = Path(directory)
+        if current == ROOT and 'simulator' in children:
             children.remove('simulator')
+        if current == ROOT/'ByteDrive-Robotic' and 'model' in children:
+            children.remove('model')
         children[:]=[name for name in children if name not in EXCLUDED and not name.endswith('.egg-info')]
         for name in names:
-            path=Path(directory)/name
-            if path.suffix in ('.py','.yaml','.toml','.txt','.md','.gd','.gdshader') or name == '.gitignore':
+            path=current/name
+            if path.suffix in ('.py','.yaml','.toml','.txt','.md','.gd','.gdshader') or name in ('.gitignore','.gitattributes'):
                 files.add(path.relative_to(ROOT).as_posix())
     entries=[]
     for line in (ROOT/'Doc/Index.md').read_text(encoding='utf-8').splitlines():

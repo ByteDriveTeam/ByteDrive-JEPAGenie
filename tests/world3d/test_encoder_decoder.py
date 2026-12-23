@@ -2832,3 +2832,214 @@ def test_encoder_decoder_compile_decode_dynamic_and_ema_compilation(tmp_path, mo
     source = Path(engine.__file__).read_text(encoding="utf-8")
     assert 'step_profile = None if device.type == "cuda" else profile' in source
 
+
+
+def test_packed_gaussian_grid_equivalence_and_opacity_loss():
+    torch.manual_seed(0)
+    cfg = {**settings(), "grid_size": [8, 8, 8], "latent_channels": 16}
+    model = PointCloudAutoencoder(cfg)
+    latent = torch.randn(3, 16, 1, 1, 1)
+    bounds = torch.tensor([
+        [[0.0, 0.0, 0.0], [0.8, 0.4, 0.4]],
+        [[0.0, 0.0, 0.0], [0.5, 0.5, 0.5]],
+        [[-0.2, -0.2, 0.0], [0.4, 0.6, 0.8]],
+    ])
+    # 第 0 帧非空，第 1 帧全空，第 2 帧非空且具备不同的各向异性体素边长比。
+    selected = torch.zeros(3, 8, 8, 8, dtype=torch.bool)
+    selected[0, 1, 2, 3] = True
+    selected[0, 4, 5, 6] = True
+    selected[2, 0, 0, 1] = True
+
+    unpacked = model.decode(latent, bounds, gt_occupancy=selected, packed_gaussians=False)
+    packed = model.decode(latent, bounds, gt_occupancy=selected, packed_gaussians=True)
+    assert isinstance(packed.gaussians, encoder_model.PackedGaussianGrid)
+    split = packed.gaussians.split(3)
+    assert len(split) == 3
+    for ref, got in zip(unpacked.gaussians, split, strict=True):
+        for name in ("center", "scale", "rotation", "opacity", "color", "semantic", "opacity_logits", "world_stretch"):
+            a, b = getattr(ref, name), getattr(got, name)
+            if a is None:
+                assert b is None
+            else:
+                torch.testing.assert_close(a, b, rtol=0, atol=0)
+
+    # 校验 _packed_opacity_bound_loss 与逐帧平均损失的标量值和梯度完全等价。
+    logits_packed = packed.gaussians.field.opacity_logits.detach().requires_grad_()
+    logits_ref = tuple(item.opacity_logits.detach().requires_grad_() for item in unpacked.gaussians)
+    packed_copy = encoder_model.PackedGaussianGrid(
+        replace(packed.gaussians.field, opacity_logits=logits_packed), packed.gaussians.frame_indices,
+    )
+    loss_packed = losses._packed_opacity_bound_loss(packed_copy, cfg["opacity_bounds"], 3)
+    loss_ref = torch.stack([losses._opacity_bound_loss(item, cfg["opacity_bounds"]) for item in logits_ref]).mean()
+    torch.testing.assert_close(loss_packed, loss_ref, rtol=1e-6, atol=1e-6)
+    loss_packed.backward()
+    loss_ref.backward()
+    grad_ref = torch.cat([item.grad for item in logits_ref])
+    torch.testing.assert_close(logits_packed.grad, grad_ref, rtol=1e-6, atol=1e-6)
+
+    # model.render 应直接接受 PackedGaussianGrid。
+    viewmat = torch.eye(4).unsqueeze(0)
+    intrinsic = torch.tensor([[[8.0, 0.0, 4.0], [0.0, 8.0, 4.0], [0.0, 0.0, 1.0]]])
+    rendered_packed = model.render(packed, viewmat, intrinsic, 8, 8, item=0, backend="torch")
+    rendered_ref = model.render(unpacked, viewmat, intrinsic, 8, 8, item=0, backend="torch")
+    torch.testing.assert_close(rendered_packed.rgb, rendered_ref.rgb, rtol=0, atol=0)
+    torch.testing.assert_close(rendered_packed.alpha, rendered_ref.alpha, rtol=0, atol=0)
+
+
+def test_render_gaussian_group_and_packed_frames_with_mock_gsplat(monkeypatch):
+    def make_field(count, *, sem_index=0):
+        center = torch.zeros(count, 1, 3)
+        scale = torch.full((count, 1, 3), 0.1)
+        rotation = torch.tensor([[1.0, 0.0, 0.0, 0.0, 1.0, 0.0]]).expand(count, 1, 6).clone()
+        opacity = torch.full((count, 1), 0.6)
+        color = torch.zeros(count, 1, 4, 3)
+        semantic = torch.zeros(count, 1, 4)
+        if count:
+            semantic[:, :, sem_index] = 1.0
+        return encoder_model.GaussianGrid(center, scale, rotation, opacity, color, semantic, rotation_orthonormal=True)
+
+    observed = {}
+
+    def fake_project(means, covars, quats, scales, viewmats, Ks, width, height, **_kw):
+        if means.ndim == 2:
+            # render_packed_gaussian_frames 路径：共享二维高斯数组与拼接相机。
+            cams = len(viewmats)
+            gids = torch.arange(len(means)).repeat(cams)
+            cids = torch.arange(cams).repeat_interleave(len(means))
+            radii = torch.ones((len(gids), 2), dtype=torch.int32)
+            means2d = torch.zeros(len(gids), 2)
+            depths = torch.ones(len(gids))
+            conics = torch.zeros(len(gids), 3)
+            observed["packed_call"] = (len(means), cams, gids.clone(), cids.clone())
+            return cids, gids, radii, means2d, depths, conics, None
+        # render_gaussian_group 路径：批三维高斯数组。
+        batch, slots = means.shape[:2]
+        cams = viewmats.shape[1]
+        b_ids = torch.arange(batch).repeat_interleave(cams * slots)
+        c_ids = torch.arange(cams).repeat_interleave(slots).repeat(batch)
+        g_ids = torch.arange(slots).repeat(batch * cams)
+        radii = torch.ones((len(g_ids), 2), dtype=torch.int32)
+        return b_ids, c_ids, g_ids, radii, torch.zeros(len(g_ids), 2), torch.ones(len(g_ids)), torch.zeros(len(g_ids), 3), None
+
+    def fake_isect_tiles(means2d, radii, depths, tile_size, tw, th, *, packed, n_images, image_ids, gaussian_ids):
+        keep = radii[:, 0] > 0
+        observed.setdefault("kept_pairs", []).append((image_ids[keep].tolist(), gaussian_ids[keep].tolist()))
+        return radii, image_ids[keep], keep.nonzero(as_tuple=True)[0]
+
+    def fake_offsets(images, n_images, tw, th):
+        return images, n_images
+
+    def fake_rasterize(means2d, conics, channels, opacity, width, height, tile_size, offsets, flatten_ids, *, packed):
+        images, n_images = offsets
+        pixels = torch.zeros(n_images, channels.shape[-1]).index_add(
+            0, images, channels[flatten_ids] * opacity[flatten_ids, None],
+        )
+        alpha = torch.zeros(n_images, 1).index_add(0, images, opacity[flatten_ids, None])
+        return (pixels[:, None, None].expand(-1, height, width, -1).contiguous(),
+                alpha[:, None, None].expand(-1, height, width, -1).contiguous())
+
+    fake_gsplat = SimpleNamespace(
+        fully_fused_projection=fake_project,
+        isect_tiles=fake_isect_tiles,
+        isect_offset_encode=fake_offsets,
+        rasterize_to_pixels=fake_rasterize,
+    )
+    monkeypatch.setitem(sys.modules, "gsplat", fake_gsplat)
+
+    # 1) render_packed_gaussian_frames：跨帧配对的 radii 须清零，并按分辨率分组且还原原帧序。
+    field_all = make_field(3, sem_index=0)
+    field_all.semantic[2, 0] = torch.tensor([0.0, 0.0, 1.0, 0.0])
+    packed = encoder_model.PackedGaussianGrid(field_all, torch.tensor([0, 0, 2], dtype=torch.long))
+    eye = torch.eye(4)
+    intrinsic = torch.tensor([[8.0, 0.0, 4.0], [0.0, 8.0, 4.0], [0.0, 0.0, 1.0]])
+    cameras = [
+        (eye.repeat(2, 1, 1), intrinsic.repeat(2, 1, 1), 2, 2),
+        (eye.repeat(1, 1, 1), intrinsic.repeat(1, 1, 1), 1, 1),
+        (eye.repeat(1, 1, 1), intrinsic.repeat(1, 1, 1), 2, 2),
+    ]
+    out = renderer.render_packed_gaussian_frames(packed, cameras, sh_degree=1, near_plane=0.01, far_plane=3.0)
+    assert [tuple(item.rgb.shape[:3]) for item in out] == [(2, 2, 2), (1, 1, 1), (1, 2, 2)]
+    # 第 0 帧 2 台相机应各仅匹配高斯 0,1；第 2 帧 1 台相机仅匹配高斯 2。
+    assert observed["kept_pairs"][0] == ([0, 0, 1, 1, 2], [0, 1, 0, 1, 2])
+    # 第 1 帧无高斯，输出应全零。
+    assert out[1].alpha.count_nonzero().item() == 0
+    torch.testing.assert_close(out[2].semantic[0, 0, 0], torch.tensor([0.0, 0.0, 0.6, 0.0]))
+
+    # 2) render_gaussian_group：保留空帧零梯度路径并还原各帧相机数。
+    fields = [make_field(1, sem_index=0), make_field(0), make_field(1, sem_index=2)]
+    inputs = [tuple(val.requires_grad_() for val in (f.center, f.scale, f.rotation, f.opacity, f.color, f.semantic))
+              for f in fields]
+    views = [{"viewmat": eye.repeat(2, 1, 1), "K": intrinsic.repeat(2, 1, 1)},
+             {"viewmat": eye.repeat(1, 1, 1), "K": intrinsic.repeat(1, 1, 1)},
+             {"viewmat": eye.repeat(1, 1, 1), "K": intrinsic.repeat(1, 1, 1)}]
+    grouped = renderer.render_gaussian_group(fields, views, 1, 1, sh_degree=1, near_plane=0.01, far_plane=3.0)
+    assert [len(item.rgb) for item in grouped] == [2, 1, 1]
+    assert grouped[1].alpha.count_nonzero().item() == 0
+    empty_grads = torch.autograd.grad(
+        grouped[1].rgb.sum() + grouped[1].depth.sum() + grouped[1].semantic.sum() + grouped[1].alpha.sum(),
+        (*inputs[1], *inputs[0], *inputs[2]), allow_unused=True,
+    )
+    assert all(g.count_nonzero().item() == 0 for g in empty_grads[:6])
+    assert all(g is None for g in empty_grads[6:])
+
+    # 3) reconstruction_terms(rendered_views=...) 校验长度并在传入后不重复调用 render_gaussians。
+    cfg = {**settings(), "grid_size": [8, 8, 8], "latent_channels": 16}
+    model = PointCloudAutoencoder(cfg)
+    bounds = torch.tensor([[[0.0, 0.0, 0.0], [1.0, 1.0, 1.0]]])
+    decoded = model.decode(torch.zeros(1, 16, 1, 1, 1), bounds)
+    target = RenderTargets(
+        torch.tensor([[0.5, 0.5, 0.5]]),
+        torch.full((1, 3), 128, dtype=torch.uint8),
+        model.sizes,
+        bounds[0],
+        views={
+            "rgb": torch.zeros(1, 2, 2, 3),
+            "depth": torch.ones(1, 2, 2),
+            "depth_valid": torch.ones(1, 2, 2, dtype=torch.bool),
+            "seg": torch.ones(1, 2, 2, dtype=torch.long),
+            "viewmat": eye.unsqueeze(0),
+            "K": intrinsic.unsqueeze(0),
+        },
+    )
+    with pytest.raises(ValueError, match="一一对应"):
+        reconstruction_terms(decoded, [target], cfg, rendered_views=[])
+    pre = [RenderedViews(torch.full((1, 2, 2, 3), 0.2), torch.ones(1, 2, 2),
+                         torch.full((1, 2, 2, 4), 0.25), torch.full((1, 2, 2), 0.5))]
+    monkeypatch.setattr(losses, "render_gaussians", lambda *_a, **_kw: pytest.fail("不应重复调用 render_gaussians"))
+    totals, _metrics = reconstruction_terms(decoded, [target], cfg, rendered_views=pre)
+    assert math.isfinite(float(totals["rgb"]))
+
+
+def test_triton_and_cuda_backends_fallback_safely_on_cpu(tmp_path):
+    from src.model.world3d.encoder_decoder.checks import supports_triton_cuda
+
+    assert supports_triton_cuda(torch.device("cpu")) is False
+    base = {**settings(), "grid_size": [8, 8, 8], "latent_channels": 16}
+    accel = {**base, "sparse_depthwise_backend": "triton", "point_qk_backend": "triton",
+             "gaussian_feature_backend": "triton", "ssim_backend": "cuda"}
+    torch.manual_seed(7)
+    ref_model = PointCloudAutoencoder(base)
+    accel_model = PointCloudAutoencoder(accel)
+    accel_model.load_state_dict(ref_model.state_dict())
+    xyz = [torch.rand(24, 3)]
+    rgb = [torch.randint(0, 256, (24, 3), dtype=torch.uint8)]
+    bounds = [torch.tensor([[0.0, 0.0, 0.0], [1.0, 1.0, 1.0]])]
+    torch.testing.assert_close(accel_model.encode(xyz, rgb, bounds), ref_model.encode(xyz, rgb, bounds), rtol=0, atol=0)
+    pred, gt = torch.rand(2, 16, 16, 3), torch.rand(2, 16, 16, 3)
+    torch.testing.assert_close(losses.ssim_loss(pred, gt, backend="cuda"),
+                               losses.ssim_loss(pred, gt, backend="torch"), rtol=0, atol=0)
+
+    # 续训契约允许变更上述运行时加速与验证预取参数。
+    data = tmp_path / "episodes"
+    data.mkdir()
+    archive = load_config()["storage"]["numeric_export"]
+    for episode in range(2):
+        _write_multiview_archive(data / f"{episode}.h5", archive, [[0.0, 0.0, 0.0], [1.0, 1.0, 1.0]], frames=2, size=(16, 16))
+    run_cfg = {**base, "data": str(data), "output": str(tmp_path / "resume-runtime"),
+               "device": "cpu", "epochs": 2, "max_steps": 1, "num_workers": 0}
+    train(run_cfg)
+    resumed = train({**run_cfg, "packed_gaussians": True, "validation_num_workers": 0, "prefetch_validation": True,
+                     "ssim_backend": "cuda", "sparse_depthwise_backend": "triton",
+                     "point_qk_backend": "triton", "gaussian_feature_backend": "triton", "max_steps": 2},
+                    resume="latest")
+    assert resumed["step"] == 2

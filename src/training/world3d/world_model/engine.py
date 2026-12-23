@@ -49,7 +49,7 @@ LONG_VALIDATION_EPISODES = 8
 
 
 def _encode_cloud_batch(encoder, clouds, device):
-    """Validate archive tensors on the host and transfer three packed fields per CUDA batch."""
+    """在主机端校验归档点云张量，并在 CUDA 上打包为三项字段执行异步传输。"""
     xyz, rgb, bounds = zip(*(tuple(torch.from_numpy(value) for value in cloud) for cloud in clouds), strict=True)
     if device.type != "cuda":
         return encoder.encode(xyz, rgb, bounds)

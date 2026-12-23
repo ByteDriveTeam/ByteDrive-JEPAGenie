@@ -1,7 +1,7 @@
 """按逐帧相机标定从三个 DINO 特征面执行可变形采样。
 
 模块: robotic_vision/attention.py
-依赖: torch
+依赖: torch, .attention_cuda（可选 Triton CUDA 后端）, .attention_sampling_cuda（可选 Triton CUDA 后端）
 读取配置: model.channels, model.offset_fraction, model.attention_backend
 对外接口: project_centers, CalibratedAttention, FP32LayerNorm
 """
@@ -74,7 +74,7 @@ def _sample_and_aggregate(field, grid, bias_query, scores, valid, dim, backend):
     if backend == "cuda_fused":
         from .attention_sampling_cuda import sample_weighted_values
 
-        # The score still needs the learned key at each sampled location.
+        # 注意力偏置仍需在各采样位置读取可学习键向量。
         keys = _sample_values(field[:, dim:], grid, batch, views, heads, count, points)
         weights = _attention_weights(keys, bias_query, scores, valid, keys.shape[3])
         return sample_weighted_values(field[:, :dim], grid, weights)

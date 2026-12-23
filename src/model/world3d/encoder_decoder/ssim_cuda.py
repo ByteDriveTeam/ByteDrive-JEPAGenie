@@ -1,4 +1,10 @@
-"""Experimental fused CUDA filters for the five SSIM window moments."""
+"""融合计算五项 SSIM 窗口矩的 Triton CUDA 算子。
+
+模块: src/model/world3d/encoder_decoder/ssim_cuda.py
+依赖: torch, triton, 标准库
+读取配置: —
+对外接口: gaussian_moments
+"""
 
 from contextlib import nullcontext
 
@@ -110,7 +116,7 @@ class _GaussianMoments(torch.autograd.Function):
         grad_x = torch.empty_like(x) if need_x else None
         grad_y = torch.empty_like(y) if need_y else None
         with (torch.cuda.device(x.device) if x.is_cuda else nullcontext()):
-            # The odd, symmetric Gaussian with zero padding is its own transpose.
+            # 零填充下的奇数对称高斯核为其自身的转置。
             _vertical_filter[(triton.cdiv(5 * n, block),)](
                 grad_moments, axis, intermediate, 5 * n, height, width * channels, radius, block,
             )
@@ -121,7 +127,7 @@ class _GaussianMoments(torch.autograd.Function):
 
 
 def gaussian_moments(img1, img2, axis):
-    """Return (x, y, x², y², xy) filtered with the same Gaussian and zero padding."""
+    """使用相同零填充高斯核返回 (x, y, x², y², xy) 五项局部矩。"""
     x = img1.movedim(1, -1).contiguous()
     y = img2.movedim(1, -1).contiguous()
     return tuple(moment.movedim(-1, 1) for moment in _GaussianMoments.apply(x, y, axis).unbind(0))

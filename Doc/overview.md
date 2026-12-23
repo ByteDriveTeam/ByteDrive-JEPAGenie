@@ -2,9 +2,9 @@
 
 [Documentation index](../README.md) · [简体中文](overview.zh-CN.md)
 
-ByteDrive JEPAGenie uses MuJoCo to collect and reconstruct robot interaction data. The standalone cluttered Push T pipeline provides multimodal data plus training, validation, and sampling for its MeanFlow world model. The 3DWS pipeline supports six ALOHA 2 bimanual tasks and provides a colored point-cloud autoencoder and an action-conditioned predictor.
+ByteDrive JEPAGenie uses MuJoCo to collect and reconstruct robot interaction data. The standalone cluttered Push T pipeline provides multimodal data plus training, validation, and sampling for its MeanFlow world model. The 3DWS pipeline supports six ALOHA 2 bimanual tasks and provides a colored point-cloud autoencoder and an action-conditioned predictor. The `ByteDrive-Robotic/` subproject lives in the same repository and trains calibrated three-view 3D visual features on `world3d` archives.
 
-[Push T data](data/push-t.md) · [3DWS data](data/world3d.md) · [MeanFlow model](models/push-t-meanflow.md) · [3DWS autoencoder](models/3dws-autoencoder.md) · [3DWS predictor](models/3dws-predictor.md)
+[Push T data](data/push-t.md) · [3DWS data](data/world3d.md) · [MeanFlow model](models/push-t-meanflow.md) · [3DWS autoencoder](models/3dws-autoencoder.md) · [3DWS predictor](models/3dws-predictor.md) · [ByteDrive-Robotic vision](models/robotic-vision.md)
 
 ## 3DWS demo
 

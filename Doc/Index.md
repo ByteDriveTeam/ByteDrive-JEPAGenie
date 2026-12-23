@@ -98,7 +98,7 @@
 - `tests/test_collection_pipeline.py` — 验证联合渲染精度、固定编码、回合重叠及各模态独立采集/重建/导出。
 - `tests/test_cuda_physics.py` — 验证 MJWarp 批量状态交换、越界检测和跨任务配额提交。
 - `tests/test_pipeline_completion.py` — 验证免解码/一次量化、有界按帧编码及进程回合调度的数值、布局与失败契约。
-- `tools/check_index.py` — 检查文件索引的完整性、失效项与重复项。
+- `tools/check_index.py` — 检查主项目与 ByteDrive-Robotic 子项目文件索引的完整性、失效项与重复项。
 - `Doc/开发规范.md` — 规定项目开发、数据契约、测试和交付要求。
 - `Doc/Index.md` — 完整登记全部功能文件与交付文档的职责。
 - `Doc/架构与数据契约.md` — 索引系统架构、物理时刻、数据契约与公开接口。
@@ -144,11 +144,16 @@
 - `data/world3d/view_index.py` — 校验 3DWS 多视角归档的标定及编码包头，并维护逐归档索引。
 - `src/model/world3d/__init__.py` — 标识 3DWS 模型包。
 - `src/model/world3d/encoder_decoder/__init__.py` — 导出点云自编码器、3DGS 渲染器及稀疏解码结果。
-- `src/model/world3d/encoder_decoder/checks/__init__.py` — 校验点云、latent 与编解码工作区输入。
+- `src/model/world3d/encoder_decoder/checks/__init__.py` — 校验点云、latent、编解码工作区输入及 Triton CUDA 运行能力。
+- `src/model/world3d/encoder_decoder/gaussian_features_cuda.py` — 聚集并打包一阶球谐可见 3DGS 属性的 Triton CUDA 算子。
 - `src/model/world3d/encoder_decoder/sparse.py` — 实现双序 3D 莫顿序列化、10 维无特征分解局部几何特征、序列化局部注意力块、可复用稀疏规则表及体素池化和降采样。
-- `src/model/world3d/encoder_decoder/model.py` — 打包编码变长点云并生成逐体素 RMSNorm latent，经四级占用解码选择最细体素并生成稀疏 3DGS。
-- `src/model/world3d/encoder_decoder/renderer.py` — 投影选中的 GS，用 gsplat 或纯 PyTorch EWA 渲染 RGB、期望深度与语义概率。
+- `src/model/world3d/encoder_decoder/sparse_cuda.py` — 在活跃体素上直接执行深度卷积的 Triton CUDA 算子。
+- `src/model/world3d/encoder_decoder/point_qk_cuda.py` — 融合逐头 Q/K 归一化与部分 3D 旋转位置编码的 Triton CUDA 算子。
+- `src/model/world3d/encoder_decoder/model.py` — 打包编码变长点云并生成逐体素 RMSNorm latent，经四级占用解码选择最细体素并生成稀疏 3DGS（含 PackedGaussianGrid）。
+- `src/model/world3d/encoder_decoder/renderer.py` — 投影选中的 GS，支持逐帧、按分辨率分组及设备索引打包渲染 RGB、期望深度与语义概率。
 - `src/model/world3d/encoder_decoder/losses.py` — 计算逐类 RGB、深度、语义、覆盖和不透明度软边界监督，汇总渲染指标并提供解码前潜空间扰动。
+- `src/model/world3d/encoder_decoder/ssim_cuda.py` — 融合计算五项 SSIM 窗口矩的 Triton CUDA 算子。
+- `src/training/validation_prefetch.py` — 在训练首批到达后预启动首轮持久验证加载器。
 - `src/training/world3d/__init__.py` — 标识 3DWS 训练组件包。
 - `src/training/world3d/encoder_decoder/__init__.py` — 导出点云自编码器训练、设备选择和检查点加载接口。
 - `src/training/world3d/encoder_decoder/cloud_batches.py` — 管理点云分块混洗和分布式采样，为预取提供相机选择索引并按分辨率打包监督张量。
@@ -189,6 +194,8 @@
 - `Doc/models/3dws-autoencoder.zh-CN.md` — 简体中文指南，说明 3DWS 自编码器的点云输入、latent 接口与训练入口。
 - `Doc/models/3dws-predictor.md` — 英文指南，说明 3DWS 预测器的逐帧数据要求、记忆接口与四阶段训练入口。
 - `Doc/models/3dws-predictor.zh-CN.md` — 简体中文指南，说明 3DWS 预测器的逐帧数据要求、记忆接口与四阶段训练入口。
+- `Doc/models/robotic-vision.md` — 英文指南，说明 ByteDrive-Robotic 三视角标定 3D 视觉模型的输入输出、运行命令与可选加速开关。
+- `Doc/models/robotic-vision.zh-CN.md` — 简体中文指南，说明 ByteDrive-Robotic 三视角标定 3D 视觉模型的输入输出、运行命令与可选加速开关。
 - `Doc/usage/setup.md` — 英文指南，说明项目环境、可选训练依赖与验证命令。
 - `Doc/usage/setup.zh-CN.md` — 简体中文指南，说明项目环境、可选训练依赖与验证命令。
 - `Doc/usage/reconstruction.md` — 英文指南，说明回合检查、模态补齐、派生缓存与复用。
@@ -218,6 +225,7 @@
 - `Doc/models/meanflow-training.md` — 说明训练窗口、离线标准化、精度退火、检查点与验证命令。
 - `Doc/models/3dws-autoencoder-reference.md` — 记录 v17 自编码器的 latent、稀疏 GS 解码、网格过渡、训练目标 v14 与评估契约。
 - `Doc/models/3dws-predictor-reference.md` — 记录预测器的全时空注意力、架构配置、两级记忆、帧差加权和流式训练契约。
+- `Doc/models/robotic-vision-reference.md` — 记录 ByteDrive-Robotic 三视角 3D 视觉模型的数据契约、模型结构、加速后端、检查点与指标口径。
 
 ## 性能报告技术文档
 
@@ -235,3 +243,30 @@
 - `Doc/validation/collection-performance.md` — 保存 Push T 和 3DWS 采集热点、候选对照与最终改动验收。
 - `Doc/validation/3dws-autoencoder.md` — 保存自编码器各版本的 CPU 回归和结构计算量对照。
 - `Doc/validation/3dws-predictor.md` — 保存预测器宽度、时空注意力、两级记忆和分阶段训练的验收证据。
+- `Doc/validation/robotic-vision.md` — 保存 ByteDrive-Robotic 视觉模型的历史验收边界与本轮定向验证记录。
+
+## ByteDrive-Robotic 三视角 3D 视觉子项目
+
+- `ByteDrive-Robotic/.gitattributes` — 统一子项目文本文件的 LF 换行。
+- `ByteDrive-Robotic/.gitignore` — 排除子项目虚拟环境、缓存、模型权重和运行输出。
+- `ByteDrive-Robotic/README.md` — 提供 ByteDrive-Robotic 英文运行说明与主项目文档链接。
+- `ByteDrive-Robotic/README.zh-CN.md` — 提供 ByteDrive-Robotic 简体中文运行说明与主项目文档链接。
+- `ByteDrive-Robotic/requirements.txt` — 声明子项目 CPU 数据与模型所需依赖。
+- `ByteDrive-Robotic/requirements-cuda.txt` — 声明子项目正式 CUDA 训练与验证所需依赖。
+- `ByteDrive-Robotic/config/__init__.py` — 合并子项目默认配置与覆盖并解析数据、权重和输出路径。
+- `ByteDrive-Robotic/config/default.yaml` — 声明子项目数据、模型、训练、监督和可选后端默认值。
+- `ByteDrive-Robotic/config/schema.py` — 校验子项目配置字段类型、范围及固定 GS 布局。
+- `ByteDrive-Robotic/robotic_vision/__init__.py` — 显式注册子项目配置包。
+- `ByteDrive-Robotic/robotic_vision/__main__.py` — 提供数据检查、训练和验证命令行入口。
+- `ByteDrive-Robotic/robotic_vision/archives.py` — 索引主项目原始回合并读取同帧编码与渲染监督数据。
+- `ByteDrive-Robotic/robotic_vision/attention.py` — 执行相机标定投影、多视角可变形注意力与后端分发。
+- `ByteDrive-Robotic/robotic_vision/attention_cuda.py` — 融合标定注意力采样值加权聚合的 Triton CUDA 算子。
+- `ByteDrive-Robotic/robotic_vision/attention_sampling_cuda.py` — 融合双线性采样与注意力加权归约的 Triton CUDA 算子。
+- `ByteDrive-Robotic/robotic_vision/batches.py` — 按原始分辨率组批，管理持久 worker、预取与恢复顺序。
+- `ByteDrive-Robotic/robotic_vision/checks/__init__.py` — 校验视觉模型张量接口及 CUDA/gsplat 运行环境。
+- `ByteDrive-Robotic/robotic_vision/collector.py` — 在私有命名空间中加载显式指定的主项目源码树。
+- `ByteDrive-Robotic/robotic_vision/feature_cache.py` — 按 RGB 内容、权重与计算精度缓存冻结 DINO 特征并支持按需编码。
+- `ByteDrive-Robotic/robotic_vision/model.py` — 实现 DINO 特征提取、体素 Encoder/Decoder、Occ 与稀疏 3DGS。
+- `ByteDrive-Robotic/robotic_vision/rendering.py` — 复用主项目批量渲染器与 3DWS 重建损失。
+- `ByteDrive-Robotic/robotic_vision/training.py` — 运行视觉重建训练、验证、EMA、验证预取及步级续训。
+- `ByteDrive-Robotic/tests/test_vision.py` — 覆盖导入隔离、配置、模型、归档、缓存、CPU 回退及续训契约。

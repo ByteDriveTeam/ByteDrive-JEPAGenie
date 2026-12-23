@@ -389,3 +389,20 @@ CUDA 内核、吞吐及 BF16 跨修复版本续训的数值轨迹待在目标 GP
   - `losses.py` 中深度损失与深度 MAE 改用纯稠密掩码张量算子（`torch.where` + `depth_mask.to(dtype)`），消除每微批 `depth_mask.any()` 与布尔索引；`engine.py` 将 `_step` 指标与有限性校验延后至优化器步边界与 `_evaluate` 末尾单次 `_materialize_metrics`（CUDA 训练关闭每微批 `torch.cuda.synchronize` 分段计时），并在训练/验证作用域通过 `skip_bounds_value_check()` 跳过重复 GPU 边界数值同步（外部公开入口校验保持不变）。新增单元测试验证替身 `render_gaussians` 下 `_step` 训练与评估同步计数（`any`/`item`/`tolist`/`isfinite`/布尔索引）均为 `0`，步边界单次 `.tolist()` 正常触发 `RuntimeError` / `FloatingPointError`。
   - `PointCloudAutoencoder.compile_decode(dynamic=True)` 启用动态批量编译，训练期对 `ema.model` 同步启用 `compile_decode()`；`cloud_loader(..., training=False)` 在非空验证集允许 `min(2, num_workers)` 轻量多进程预取并在结束时释放持久化 worker。新增单元测试验证 `compile_decode(dynamic=True)`、`ema.model` 同步编译、验证多进程与空验证集回退，以及全量 3DWS/配置回归。
 - **未验证项与已知限制。** 本机无 NVIDIA CUDA / Triton / `gsplat` 环境（`torch 2.15.0+xpu`），真实 CUDA 流水线 `cudaStreamSynchronize` 降低幅度、Inductor 核融合与 4 小时真实多视角数据集端到端训练/验证耗时待在目标 CUDA 训练机实测。
+
+
+## 2026-12-23 规范整理与 94f640e 可选性能开关 CPU 回归
+
+- **本机验证环境**：Windows 11、Python 3.12.9、`torch 2.15.0+xpu`（无 NVIDIA CUDA GPU，未安装 `gsplat`）。
+- **回归执行与结果**：
+  - `tests/world3d`、`tests/test_config_loading.py`、`tests/test_episode_buffering.py` 全量回归中，既有 269 项通过、1 项 CUDA `gsplat` 对齐测试跳过；修正 4 个新增测试的传参签名笔误后，定向复跑 `tests/test_episode_buffering.py`、`tests/test_config_loading.py` 及 6 个新增 3DWS 测试，全部 **20 项通过**（另加 `test_prepare_encoding_precision_validation_and_cache_identity` 单跑通过）。
+  - 剩余主项目套件（`--ignore=tests/world3d`）既有 **332 项全部通过**。
+- **本轮新增覆盖范围**：
+  - 配置静态校验：`validation_num_workers`、`prefetch_validation`、`packed_gaussians`、`ssim_backend`、`sparse_depthwise_backend`、`point_qk_backend`、`gaussian_feature_backend` 的合法放行与非法值拒绝；
+  - `PackedGaussianGrid` 与 `decode(..., packed_gaussians=True)` 逐字段等价（含空帧与各向异性 `world_stretch`）、`_packed_opacity_bound_loss` 数值与梯度等价、`model.render` 直接接受打包结构；
+  - Mock `gsplat` 校验 `render_packed_gaussian_frames` 跨帧 `radii` 清零、多分辨率分组与帧序还原、`render_gaussian_group` 空帧零梯度路径，以及 `reconstruction_terms(..., rendered_views=...)` 校验与免重复渲染；
+  - `supports_triton_cuda(cpu) is False` 及四个 `*_backend` 在 CPU 上安全回退至 PyTorch 参考实现并保持数值一致，续训契约允许变更上述运行时加速与验证预取参数；
+  - `prefetch_first_validation` 生命周期与 `cloud_loader` 的 `validation_num_workers` 覆盖，以及 `EpisodeWriter.attach_bundle` 在回合发布前延迟 ZIP 压缩。
+- **未验证边界（待目标 CUDA 主机实测）**：
+  - `sparse_cuda.py`、`point_qk_cuda.py`、`gaussian_features_cuda.py`、`ssim_cuda.py` 在 NVIDIA CUDA（SM >= 8.0）+ Triton 下的内核数值精度、吞吐与显存；
+  - `packed_gaussians=True` 与 `gsplat 1.5.3` 的真实 CUDA 投影/光栅化及多卡训练表现。

@@ -1,0 +1,72 @@
+# ByteDrive-Robotic 三视角 3D 视觉技术参考
+
+[模型与训练索引](../模型与训练.md) · [使用指南](robotic-vision.zh-CN.md)
+
+## 数据契约与主项目复用
+
+通过 `collector_root` 复用 ByteDrive-JEPAGenie 的已完成 `world3d` 紧凑 v3 回合。训练和验证按任务与回合种子划分。样本要求同一源帧的融合 XYZ/RGB 点云及五路标准相机（`wrist_left`、`wrist_right`、`overhead`、`front_left`、`front_right`）的 `rgb`、`depth`、`depth_valid`、`seg_class` 和标定。同帧其他提供四个模态及标定的相机也参与 GS 监督。同帧所有监督相机需要相同原始分辨率，不同回合可以使用不同分辨率。
+
+归档和 3DWS 模块在与 `collector_root` 对应的私有 Python 命名空间中加载（`robotic_vision/collector.py`）。宿主进程可继续使用自己的顶层 `config`、`data` 和 `src`，子项目配置通过 `robotic_vision.config` 访问。
+
+帧键使用采集器的 `{frame:08d}` 格式，发现归档时按数值帧号排序，超过 8 位的帧号同样按数值排列。恢复已保存划分时按帧号核对相机列表，并沿用检查点保存的帧顺序。
+
+训练和验证复用 `ByteDrive-Robotic/output/cache/archive-index` 下的逐归档索引。修改文件后重扫该归档，`check-data` 每次重检并更新索引。检查使用编码包头确认数组形状和 dtype，压缩载荷在读取时校验。缺模态帧继续计数并跳过，归档损坏或数组契约错误会报告文件、帧及字段。
+
+每个 worker 共用一套归档句柄。编码原图和缩放后的渲染监督来自同一次 RGB 解码，同帧只读取一次标定。句柄上限由 `training.open_files_per_worker` 控制。
+
+归档内参以整数像素中心记录，读取器转换为以 `(0.5, 0.5)` 表示左上像素中心的内参。归档 OpenGL 相机到世界位姿转换成 OpenCV 世界到相机变换。工作区与轴向深度均为米。DINO 使用归档原始 RGB 和原始尺度的内参，遇到不整除 patch 尺寸的图像只在右下补齐，采样有效性使用原尺寸。GS 监督沿用主项目的 `ViewCloudFrames`，按 `training.render_size` 同步转换监督图像、深度、语义、有效掩码和渲染内参（默认 `[424, 240]`，设为 `null` 时保留原尺寸）。
+
+## 模型结构与接口
+
+`VisionModel.encode(rgb, K, world_to_camera, near_far, bounds)` 接收 `[B,3,3,H,W]` 的 `[0,1]` 浮点 RGB。视角轴依次为左腕、右腕、顶部。标定形状分别为 `[B,3,3,3]`、`[B,3,4,4]`、`[B,3,2]`，工作区形状为 `[B,2,3]`。输出为逐体素无仿射 RMSNorm（`eps=1e-5`）之后的 FP32 Level 3 特征 `[B,256,12,12,6]`，也用于 Decoder。每轮注意力的偏移和权重投影共用按通道归一化的查询，残差路径传递原始查询。初始化时使用 `robotic_vision.config.load_config()`。训练后通过检查点的 `model` 字段加载 `model.volume` 的 EMA 权重。
+
+可以在推理前用 `.half()` 或 `.to(torch.bfloat16)` 转换模型权重。体素中心、DINO 图像均值和标准差会在目标设备上以 FP32 重建。相机投影、LayerNorm 计算、Level 3 输出和 GS 参数化也使用 FP32。传入的相机标定和工作区应保留 FP32，梯度关闭的推理由调用方使用 `torch.no_grad()` 或 `torch.inference_mode()`。
+
+| Level | XYZ 尺寸 | 特征通道 | 模型路径 |
+| --- | --- | --- | --- |
+| 1 | 48×48×24 | 128 | 解码器高分辨率特征和稀疏 GS |
+| 2 | 24×24×12 | 192 | 三轮标定查询，每轮 3 层 3D ConvNeXt |
+| 3 | 12×12×6 | 256 | 一次压缩后的 6 层 3D ConvNeXt，输出给控制模型和解码器 |
+
+注意力每轴的偏移上限按原图短边缩放，默认是 `min(H,W)/15`。例如 64×48 与 848×480 的上限分别是 3.2 与 32 像素，原图范围用于屏蔽越界采样。三轮共用从标定计算的相机中心、朝向、世界坐标视线和归一化对数轴向深度。每个采样点的图像特征投影与查询、几何投影做缩放点积，在 softmax 前加入注意力分数。
+
+### 可选 Triton CUDA 后端
+
+- `model.attention_backend`：默认 `torch`；可选 `cuda`（通过 `robotic_vision/attention_cuda.py` 的 `aggregate_values` 融合采样后加权聚合）或 `cuda_fused`（通过 `robotic_vision/attention_sampling_cuda.py` 的 `sample_weighted_values` 融合双线性采样与加权归约，键向量仍按采样位置读取）。当张量不在 CUDA、通道数超过 128 或批量/体素为空时自动回退到 `torch`。
+- `supervision.ssim_backend`（`torch` / `cuda`）与 `supervision.gaussian_feature_backend`（`torch` / `triton`）：透传至主项目 `src/model/world3d/encoder_decoder` 的对应可选算子。
+
+第三轮 Level 2 用单层卷积直接预测每个体素的 8 个子体素 logit，经 3D PixelShuffle 得到独立的 Level 1 辅助 Occ。Decoder 只接收 Level 3 特征并逐级上采样。每级使用 3D ICNR 初始化的卷积、PixelShuffle 和 GELU，再执行两层 3D ConvNeXt。每级的输出做逐体素通道 LayerNorm，供 Occ 头和后续解码使用。完整前向按 Level 3、Level 2、Level 1、辅助 Level 1 返回四组 logits。最终 Level 1 筛选体素后，GS head 在每个已选体素生成 8 个一阶球谐、四类前景语义的 Gaussian。
+
+`VolumeModel._gaussians`、`decode` 与 `forward` 均支持 `packed_gaussians=True`，复用主项目 `PackedGaussianGrid` 按设备帧索引组织批量高斯；`collector_root` 中的主项目未提供 `PackedGaussianGrid` 时明确报错。
+
+## 训练、预取、缓存与产物
+
+子项目 `robotic_vision/rendering.py` 直接调用主项目 `renderer.render_gaussian_group`（按分辨率分组并保留空帧零梯度路径）或 `losses.reconstruction_terms` 的 `PackedGaussianGrid` 渲染路径，不再在子项目内重复维护独立的 `gsplat` 批光栅化实现。
+
+- 默认每微批 2 帧、累积 4 次，按更新实际包含的帧数平均梯度，末尾不足 8 帧仍执行更新。
+- 数据加载支持 `training.prefetch_batches`（默认 `2`）、`training.validation_num_workers`（默认 `null`，沿用 `num_workers`）与 `training.prefetch_validation`（默认 `false`，复用主项目 `src.training.validation_prefetch.prefetch_first_validation` 在首个训练批到达后提前启动首轮验证持久迭代器）。
+- 每 50 次优化更新写入 `steps.jsonl`，每 500 次更新及每轮训练阶段完成时更新 `last.pt`。可用 `training.log_every` 与 `training.checkpoint_every` 调整，设为 `0` 关闭。
+- 训练的三路编码 RGB 共用一个 `[0.8, 1.2]` 亮度增益，再乘各视角各通道的 `[0.95, 1.05]` 独立增益，每帧以 20% 概率屏蔽一只随机腕部相机。GS 监督与验证不使用增强。
+- `training.dino_cache_dir` 默认关闭。`DinoCache.encode_missing` 仅在缓存未命中时调用预处理生成 RGB 输入，并将新编码张量转为连续内存布局以匹配命中张量内核路径。在亮度和颜色增益均为 0 时，训练与同精度验证共享缓存，同时保留两次随机数抽取以确保腕部 dropout 随机流一致。
+- `training.precision`（`fp32` / `bf16`）同时用于 CUDA 训练与逐轮验证；独立验证可通过 `--precision` 覆盖，并可通过 `--num-workers` 覆盖验证 DataLoader 进程数。
+- 新训练使用 v5 权重与训练目标版本 2，复用主项目 3DWS v18 的世界三轴缩放协方差。v4 权重验证沿用原尺度语义，直接构造旧模型时传 `VisionModel(..., anisotropic_voxel_scale=False)`。
+- 单个 Gaussian 不透明度为 `0.5 + 0.5 * sigmoid(logit)`，默认初值 `0.52`，软边界 `[0.505, 0.999]` 在 logit 空间以权重 `0.001` 惩罚越界平方。
+
+## 迁移、扩训与指标口径
+
+续训契约 `_resume_settings` 排除运行路径（`data`、`output`、`collector_root`、`dino_weights`）以及以下运行时选项，调整它们不阻断恢复：`epochs`、`num_workers`、`validation_num_workers`、`prefetch_validation`、`prefetch_batches`、`open_files_per_worker`、`log_every`、`checkpoint_every`、`packed_gaussians`、`dino_cache_dir`、`model.attention_backend`、`supervision.ssim_backend`、`supervision.gaussian_feature_backend`。
+
+学习率复用主项目 3DWS 预测器的预热及余弦调度，`training.min_lr_ratio` 默认 `0.05`。扩训保留首次计划优化步数，后续步数在 LR 下限训练。`validate` 默认读取保存的验证划分；迁移数据后使用 `--data DIR --saved-split` 匹配原验证回合，只传 `--data DIR` 则评估全部合格回合。
+
+`metrics.jsonl` 的新行及独立验证报告标记为 `metrics_version: 3`。占用指标按头累计 TP、FP、FN 后计算 `precision`、`recall` 和 `iou`（分母为零时报告 `0`）：
+
+| 指标前缀 | 对应输出 |
+| --- | --- |
+| `occupancy_decoder_level3_*` | Decoder Level 3 |
+| `occupancy_decoder_level2_*` | Decoder Level 2 |
+| `occupancy_decoder_level1_*` | 最细 Decoder Level 1，预测 GS 选格使用这一头 |
+| `occupancy_encoder_aux_level1_*` | Encoder 第三轮的 Level 1 辅助头 |
+
+比较训练与验证重建损失时使用 `reconstruction_total`（按固定 `loss_weights` 加权 `rgb`、`depth`、`coverage`、`seg`、`occupancy`）；`training.total` 包含 `opacity_bounds` 和课程缩放，`validation.total` 为固定权重评估目标和 `best.pt` 选优依据。
+
+[验收记录](../validation/robotic-vision.md)

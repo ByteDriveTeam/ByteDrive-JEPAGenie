@@ -1,5 +1,4 @@
 .venv/
-data/carla_data_collector/py37_venv/
 __pycache__/
 *.py[cod]
 .pytest_cache/
@@ -10,11 +9,7 @@ backup/
 .coverage
 htmlcov/
 build/
-data/carla_data_collector/common/native_ops/_lib/
 dist/
-data/map/
-data/carla_data_collector/dataset/
-data/carla_data_collector/dataset-rules-v2/
 output/
 artifacts/
 *.log
@@ -34,3 +29,4 @@ Thumbs.db
 *.zip
 datasets_output/
 .remotion/
+ByteDrive-Robotic/model/

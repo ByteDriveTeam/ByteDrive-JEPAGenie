@@ -1,4 +1,11 @@
-"""Experimental fused per-head Q/K normalization and partial 3D rotary embedding."""
+"""融合逐头 Q/K 归一化与部分 3D 旋转位置编码的 Triton CUDA 算子。
+
+模块: src/model/world3d/encoder_decoder/point_qk_cuda.py
+依赖: torch, triton, 标准库
+读取配置: —
+对外接口: normalize_rotate_qk
+说明: 融合逐头 Q/K RMSNorm 与前 6 维 3D 连续 RoPE 的 Triton CUDA 算子。
+"""
 
 from contextlib import nullcontext
 

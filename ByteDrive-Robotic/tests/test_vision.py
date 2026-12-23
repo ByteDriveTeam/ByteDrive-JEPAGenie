@@ -1266,6 +1266,124 @@ class VisionTest(unittest.TestCase):
         self.assertIs(losses.render_gaussians, renderer.render_gaussians)
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
+    def test_runtime_backend_config_validation_and_resume_contract(self):
+        from robotic_vision.config import validate_config
+        from robotic_vision.training import _resume_settings
+
+        for bad in ("triton", "invalid"):
+            cfg = deepcopy(self.settings)
+            cfg["model"]["attention_backend"] = bad
+            with self.assertRaisesRegex(ValueError, "attention_backend"):
+                validate_config(cfg)
+        for bad in (0, -1, True, 1.5):
+            cfg = deepcopy(self.settings)
+            cfg["training"]["prefetch_batches"] = bad
+            with self.assertRaisesRegex(ValueError, "prefetch_batches"):
+                validate_config(cfg)
+        for bad in (-1, True, "1"):
+            cfg = deepcopy(self.settings)
+            cfg["training"]["validation_num_workers"] = bad
+            with self.assertRaisesRegex(ValueError, "validation_num_workers"):
+                validate_config(cfg)
+        for key in ("packed_gaussians", "prefetch_validation"):
+            cfg = deepcopy(self.settings)
+            cfg["training"][key] = 1
+            with self.assertRaisesRegex(ValueError, key):
+                validate_config(cfg)
+        for key, bad in (("ssim_backend", "triton"), ("gaussian_feature_backend", "cuda")):
+            cfg = deepcopy(self.settings)
+            cfg["supervision"][key] = bad
+            with self.assertRaisesRegex(ValueError, key):
+                validate_config(cfg)
+
+        changed = deepcopy(self.settings)
+        changed["model"]["attention_backend"] = "cuda_fused"
+        changed["training"].update(prefetch_batches=4, validation_num_workers=0,
+                                   prefetch_validation=True, packed_gaussians=True)
+        changed["supervision"].update(ssim_backend="cuda", gaussian_feature_backend="triton")
+        self.assertEqual(_resume_settings(changed), _resume_settings(self.settings))
+
+    def test_dino_cache_encode_missing_skips_prepare_on_hit(self):
+        class CountingDino(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.weight = nn.Parameter(torch.zeros(1))
+                self.calls = 0
+
+            def forward(self, rgb):
+                self.calls += 1
+                return rgb.mean(dim=(1, 2, 3, 4), keepdim=True).expand(rgb.shape[0], 3, 2, 2, 2)
+
+        with TemporaryDirectory() as directory:
+            dino = CountingDino()
+            cache = DinoCache(directory, "fixture")
+            raw = torch.stack((torch.full((3, 4, 4, 3), 10, dtype=torch.uint8),
+                               torch.full((3, 4, 4, 3), 20, dtype=torch.uint8)))
+            prepare_calls = []
+
+            def prepare(missing):
+                prepare_calls.append(list(missing))
+                subset = raw if len(missing) == len(raw) else raw[missing]
+                return subset.movedim(-1, 2).float().div_(255)
+
+            first = cache.encode_missing(dino, raw, torch.device("cpu"), "fp32", prepare)
+            self.assertEqual(prepare_calls, [[0, 1]])
+            self.assertEqual(dino.calls, 1)
+
+            # 全部命中时不得调用 prepare 或重新编码。
+            second = cache.encode_missing(dino, raw, torch.device("cpu"), "fp32", prepare)
+            self.assertEqual(prepare_calls, [[0, 1]])
+            self.assertEqual(dino.calls, 1)
+            torch.testing.assert_close(second, first, rtol=0, atol=0)
+
+            # 仅一帧缺失时只传缺失帧索引并保持原顺序。
+            mixed = torch.stack((raw[0], torch.full((3, 4, 4, 3), 30, dtype=torch.uint8)))
+            third = cache.encode_missing(
+                dino, mixed, torch.device("cpu"), "fp32",
+                lambda missing: (prepare_calls.append(list(missing)), mixed[missing].movedim(-1, 2).float().div_(255))[1],
+            )
+            self.assertEqual(prepare_calls[-1], [1])
+            self.assertEqual(dino.calls, 2)
+            torch.testing.assert_close(third[0], first[0], rtol=0, atol=0)
+
+    def test_calibrated_attention_cpu_fallback_for_cuda_backends(self):
+        torch.manual_seed(0)
+        ref = CalibratedAttention(16, 0.1, backend="torch")
+        tokens = torch.randn(1, 3, 16, 4, 4)
+        grid = torch.rand(1, 5, 3)
+        bounds = torch.tensor([[[-0.4, -0.4, 0.0], [0.4, 0.4, 0.4]]])
+        K = torch.tensor([[[16.0, 0.0, 32.0], [0.0, 16.0, 32.0], [0.0, 0.0, 1.0]]]).expand(1, 3, 3, 3)
+        view = torch.eye(4).expand(1, 3, 4, 4)
+        near_far = torch.tensor([[[0.01, 3.0]]]).expand(1, 3, 2)
+        pixels, in_depth, geometry = project_centers(grid, K, view, near_far, bounds)
+        query = torch.randn(1, 5, 16)
+        ref_out = ref(query, tokens, pixels, in_depth, geometry, (64, 64))
+        for backend in ("cuda", "cuda_fused"):
+            alt = CalibratedAttention(16, 0.1, backend=backend)
+            alt.load_state_dict(ref.state_dict())
+            got = alt(query, tokens, pixels, in_depth, geometry, (64, 64))
+            torch.testing.assert_close(got, ref_out, rtol=0, atol=0)
+
+    def test_archive_loader_validation_workers_and_validate_num_workers(self):
+        with TemporaryDirectory() as directory:
+            for seed in (1, 2):
+                write_archive(Path(directory) / f"ep_{seed}.h5", seed=seed, frames=1)
+            entries, _ = discover(directory, self.settings["collector_root"])
+            cfg = deepcopy(self.settings)
+            cfg["training"].update(num_workers=2, validation_num_workers=0, prefetch_batches=3)
+            train_loader = ArchiveLoader(entries, cfg, torch.device("cpu"), training=True)
+            val_loader = ArchiveLoader(entries, cfg, torch.device("cpu"), training=False)
+            try:
+                self.assertEqual(train_loader.num_workers, 2)
+                self.assertEqual(train_loader.prefetch_factor, 3)
+                self.assertEqual(val_loader.num_workers, 0)
+            finally:
+                train_loader.close()
+                val_loader.close()
+        for bad in (-1, True, "0"):
+            with self.assertRaisesRegex(ValueError, "num_workers"):
+                validate("unused.pt", num_workers=bad)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,4 +1,10 @@
-"""Fused CUDA bilinear value sampling and reduction."""
+"""融合双线性采样与注意力加权归约的 Triton CUDA 算子。
+
+模块: robotic_vision/attention_sampling_cuda.py
+依赖: torch, triton, 标准库
+读取配置: —
+对外接口: sample_weighted_values
+"""
 
 from contextlib import nullcontext
 
@@ -17,7 +23,7 @@ def _read_corner(Field, group, x, y, channel, valid, HEIGHT: tl.constexpr, WIDTH
 
 @triton.jit
 def _corners(Field, Grid, group, sample, channel, row_valid, HEIGHT: tl.constexpr, WIDTH: tl.constexpr, D: tl.constexpr):
-    # PyTorch's normalized grid, align_corners=False and zero padding.
+    # 对应 PyTorch 归一化网格、align_corners=False 与零填充语义。
     x = (tl.load(Grid + 2 * sample, row_valid, other=-2.0) + 1.0) * (WIDTH * 0.5) - 0.5
     y = (tl.load(Grid + 2 * sample + 1, row_valid, other=-2.0) + 1.0) * (HEIGHT * 0.5) - 0.5
     x0, y0 = tl.floor(x), tl.floor(y)
@@ -128,7 +134,7 @@ class _BilinearReduction(torch.autograd.Function):
 
 
 def sample_weighted_values(field, grid, weights):
-    # Interleave channels so lanes read and scatter neighboring channels of a pixel.
+    # 交错通道排布，使同一像素相邻通道的读写与散射尽量合并。
     field = field.permute(0, 2, 3, 1).contiguous().float()
     out = _BilinearReduction.apply(field, grid.contiguous(), weights.contiguous())
     return out.transpose(1, 2).flatten(2)

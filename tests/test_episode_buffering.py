@@ -209,3 +209,47 @@ def test_discard_joins_capture_encoder_without_opening_a_file(tmp_path):
     writer.discard()
     assert writer.closed and writer.file is None and writer._executor is None
     assert not writer.partial.exists() and not path.exists()
+
+
+def test_attach_bundle_defers_zip_compression_until_publish(tmp_path, monkeypatch):
+    import data.storage as storage_mod
+    from data.storage import EpisodeWriter
+    from src.physics import snapshot, state_attributes
+
+    calls = 0
+    original = storage_mod._bundle_bytes
+
+    def spy_bundle_bytes(entries):
+        nonlocal calls
+        calls += 1
+        return original(entries)
+
+    monkeypatch.setattr(storage_mod, "_bundle_bytes", spy_bundle_bytes)
+    cfg = load_config(overrides={'simulation': {'duration_s': .05}})
+    spec = load_scene(cfg, np.random.default_rng(0))
+    model = mujoco.MjModel.from_xml_string(spec.xml, spec.assets)
+
+    # 未发布直接丢弃的回合不应触发资产 ZIP 压缩。
+    dropped = tmp_path / 'dropped.h5'
+    writer = EpisodeWriter(dropped, cfg, None, spec, 0)
+    writer.attach_bundle(spec, model)
+    assert calls == 0
+    writer.discard()
+    assert calls == 0 and not dropped.exists()
+
+    # 正常发布的回合仅在发布写盘时压缩一次，且可被 EpisodeReader 正常打开。
+    published = tmp_path / 'published.h5'
+    writer = EpisodeWriter(published, cfg, None, spec, 0)
+    writer.set_attributes(**state_attributes(model))
+    writer.attach_bundle(spec, model)
+    assert calls == 0
+    data = mujoco.MjData(model)
+    mujoco.mj_forward(model, data)
+    frame, _obs = snapshot(model, data, list(spec.entities), 'STOP', terminal=True)
+    writer.append(frame, {}, {}, {}, {}, {})
+    assert calls == 0
+    writer.finish('done')
+    assert calls == 1 and published.exists()
+    with EpisodeReader(published) as reader:
+        assert reader.length == 1
+        assert reader.model().nq == model.nq

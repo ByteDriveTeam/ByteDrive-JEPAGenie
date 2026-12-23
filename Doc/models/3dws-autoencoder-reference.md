@@ -52,7 +52,15 @@ Decoder 的各级块在该级上采样之后、逐体素 `LayerNorm` 与占用�
 
 模型推理和 v4 latent 缓存（`encoding_revision: 6`）支持 **v17** 和 **v18** 检查点。训练目标 **v15** 从原始归档启动，精确续训要求 v18、v15 训练目标以及匹配的 `depth_smooth_l1_beta`、`loss_weights`、`loss_curriculum` 等训练配置。优化器将 2D+ 权重与免衰减参数（所有 `bias` 含 `splat_head.bias` 及 1D Norm 缩放）分离为两组 `AdamW` 参数组，并采用 EMA 预热衰减率 `min(decay, (1 + step) / (10 + step))`。检查点的 `model` 是验证和推理使用的 EMA 权重，`online_model` 连同 AdamW、调度器、各 rank 随机状态、源回合清单及全局样本游标用于精确续训，续训需保持相同的训练日程、相机选择和 world size。可用 `src.training.world3d.encoder_decoder.load_model` 加载推理权重，再发布 v4 latent 缓存并[从第 1 阶段训练预测器](3dws-predictor.zh-CN.md#缓存与四阶段训练)。
 
-训练使用 `view_episodes` / `split_view_episodes` 与 `ViewCloudFrames` 按回合划分验证集，同任务同种子的多个渲染版本进入同一组；相机内参由 `camera_matrices` 按标定尺寸与 `render_size` 的缩放比同步调整半像素主点，RGB 采用双线性重采样，Depth/Valid/Seg 采用像素中心对齐最近邻重采样。可通过 `frame_stride` 设置固定步长抽帧（默认 `1` 保留全部采样帧；大规模 4 小时 10 Hz 预设 [world3d-train-4h.yaml](../../config/world3d-train-4h.yaml) 设为 `5` 并设 `render_size: [424, 240]`）。帧与可用相机清单保存在完整续训点的 `manifest` 中。训练时 `cameras_per_step > 0` 以训练种子、epoch 和全局帧索引确定无放回子集，在读取和重采样相机数组前完成选择。配置为 `0`、达到可用相机数或处于验证期时，读取全部可用相机；验证加载器在非空验证集上允许使用轻量多进程预取（`min(2, num_workers)`）加速多视角读盘与缩放。组批按分辨率拼接相机轴上的六种监督张量，每组各字段只进行一次设备传输，再按相机计数还原为逐帧张量视图。
+训练使用 `view_episodes` / `split_view_episodes` 与 `ViewCloudFrames` 按回合划分验证集，同任务同种子的多个渲染版本进入同一组；相机内参由 `camera_matrices` 按标定尺寸与 `render_size` 的缩放比同步调整半像素主点，RGB 采用双线性重采样，Depth/Valid/Seg 采用像素中心对齐最近邻重采样。可通过 `frame_stride` 设置固定步长抽帧（默认 `1` 保留全部采样帧；大规模 4 小时 10 Hz 预设 [world3d-train-4h.yaml](../../config/world3d-train-4h.yaml) 设为 `5` 并设 `render_size: [424, 240]`）。帧与可用相机清单保存在完整续训点的 `manifest` 中。训练时 `cameras_per_step > 0` 以训练种子、epoch 和全局帧索引确定无放回子集，在读取和重采样相机数组前完成选择。配置为 `0`、达到可用相机数或处于验证期时，读取全部可用相机；验证加载器在非空验证集上默认使用轻量多进程预取（`validation_num_workers: null` 时为 `min(2, num_workers)`，也可显式指定非负整数覆盖）。启用 `prefetch_validation: true` 时通过 `src.training.validation_prefetch.prefetch_first_validation` 在首个训练批到达后提前启动首轮验证持久迭代器，首轮验证仅消费一次该迭代器。组批按分辨率拼接相机轴上的六种监督张量，每组各字段只进行一次设备传输，再按相机计数还原为逐帧张量视图。
+
+可选渲染与算子加速开关默认保持保守值，并在精确续训契约中作为运行时可调项放行（非 NVIDIA CUDA 计算能力 >= 8.0 或未安装 `triton` 时通过 `supports_triton_cuda` 自动回退至 PyTorch 参考实现）：
+
+- `packed_gaussians`（默认 `false`）：在 CUDA 重建路径下通过 `PackedGaussianGrid` 与 `render_packed_gaussian_frames` 以设备帧索引组织批量高斯，在 `gsplat` 投影后按帧归属清零跨帧 `radii`；不透明度软边界采用 `_packed_opacity_bound_loss` 与逐帧均值等价归约。`renderer.render_gaussian_group` 同时供 `ByteDrive-Robotic` 复用，按分辨率分组并保留空帧零梯度路径。
+- `sparse_depthwise_backend`（`torch` / `triton`）：在受支持设备上调用 `sparse_cuda.active_depthwise` 按活跃体素直接计算 `3×3×3` 或 `7×7×7` 深度卷积。
+- `point_qk_backend`（`torch` / `triton`）：调用 `point_qk_cuda.normalize_rotate_qk` 融合 `head_dim=8` 逐头 Q/K RMSNorm 与前 6 维 3D 连续 RoPE。
+- `gaussian_feature_backend`（`torch` / `triton`）：在一阶球谐与四类前景语义条件下调用 `gaussian_features_cuda.visible_gaussian_features` 融合可见 3DGS 属性聚集与打包。
+- `ssim_backend`（`torch` / `cuda`）：在 CUDA 上调用 `ssim_cuda.gaussian_moments` 融合五项 SSIM 窗口矩滤波。
 
 `checkpoint_every_epochs` 默认是 `1`，按完整 epoch 更新 `last.pt` 与 `epoch_XXXXXX.pt`。最后一轮和 `--max-steps` 停止也保存 `last.pt`，停止步恰好完成一轮时同时保存该轮权重。`last.pt` 包含精确续训所需的在线权重、优化器、调度器、游标及各 rank 随机状态。只保留最近十份常规 `epoch_XXXXXX.pt`，与 `best.pt` 一样保存用于验证的模型权重和元数据。使用旧 YAML 时，删除按优化器步计的 `checkpoint_every`，通过 `checkpoint_every_epochs` 设置常规保存间隔。
 
