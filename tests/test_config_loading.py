@@ -76,7 +76,7 @@ def test_world3d_performance_config_validation():
     with pytest.raises(ValueError, match='ssim_backend'):
         config.load_config(overrides={'world3d_encoder_decoder': {'ssim_backend': 'triton'}})
 
-    for key in ('sparse_depthwise_backend', 'point_qk_backend', 'gaussian_feature_backend'):
+    for key in ('sparse_depthwise_backend', 'dense_depthwise_backend', 'point_qk_backend', 'gaussian_feature_backend'):
         for value in ('torch', 'triton'):
             assert config.load_config(overrides={'world3d_encoder_decoder': {key: value}})[
                 'world3d_encoder_decoder'][key] == value

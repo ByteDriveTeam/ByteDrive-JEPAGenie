@@ -20,3 +20,8 @@
 - **未验证项（待目标环境实测）**：
   - 完整 `ByteDrive-Robotic` `unittest discover -s tests` 归档与训练链路回归；
   - `attention_cuda.py`、`attention_sampling_cuda.py`、`packed_gaussians`、`ssim_backend="cuda"`、`gaussian_feature_backend="triton"` 与 `gsplat 1.5.3` 在 NVIDIA CUDA（SM >= 8.0）上的数值等价、吞吐与峰值显存。
+
+## 2026-12-25 稠密深度卷积训练对照
+
+- L4 同机交错对照（实验提交 40a005d）：热 DINO 缓存、16 次更新，每轮 123 训练帧及 41 验证帧。PyTorch 深度卷积的中位训练耗时 19.818 秒，专用 CUDA 前反向 18.127 秒；整轮耗时分别约 26.018 和 24.216 秒。验证损失在 0.37265–0.37381，峰值显存中位值相差约 1.6 MiB。
+- 本地配置测试验证了非法后端值被拒绝、切换后端不阻断续训。新增配置入口的 CUDA 实跑另行记录。

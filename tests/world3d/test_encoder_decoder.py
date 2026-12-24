@@ -3015,7 +3015,7 @@ def test_triton_and_cuda_backends_fallback_safely_on_cpu(tmp_path):
 
     assert supports_triton_cuda(torch.device("cpu")) is False
     base = {**settings(), "grid_size": [8, 8, 8], "latent_channels": 16}
-    accel = {**base, "sparse_depthwise_backend": "triton", "point_qk_backend": "triton",
+    accel = {**base, "sparse_depthwise_backend": "triton", "dense_depthwise_backend": "triton", "point_qk_backend": "triton",
              "gaussian_feature_backend": "triton", "ssim_backend": "cuda"}
     torch.manual_seed(7)
     ref_model = PointCloudAutoencoder(base)
@@ -3039,7 +3039,7 @@ def test_triton_and_cuda_backends_fallback_safely_on_cpu(tmp_path):
                "device": "cpu", "epochs": 2, "max_steps": 1, "num_workers": 0}
     train(run_cfg)
     resumed = train({**run_cfg, "packed_gaussians": True, "validation_num_workers": 0, "prefetch_validation": True,
-                     "ssim_backend": "cuda", "sparse_depthwise_backend": "triton",
+                     "ssim_backend": "cuda", "sparse_depthwise_backend": "triton", "dense_depthwise_backend": "triton",
                      "point_qk_backend": "triton", "gaussian_feature_backend": "triton", "max_steps": 2},
                     resume="latest")
     assert resumed["step"] == 2

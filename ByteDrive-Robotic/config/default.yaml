@@ -8,6 +8,7 @@ model:
   channels: [128, 192, 256]  # Level 1 到 Level 3
   offset_fraction: 0.06666666666666667  # 原图短边的最大偏移比例
   attention_backend: torch  # NVIDIA GPU 可选 cuda（聚合）或 cuda_fused（采样与聚合）
+  dense_depthwise_backend: torch  # triton 使用父项目的 CUDA BF16 稠密深度卷积
 
 training:
   seed: 0

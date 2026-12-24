@@ -1297,11 +1297,15 @@ class VisionTest(unittest.TestCase):
                 validate_config(cfg)
 
         changed = deepcopy(self.settings)
-        changed["model"]["attention_backend"] = "cuda_fused"
+        changed["model"].update(attention_backend="cuda_fused", dense_depthwise_backend="triton")
         changed["training"].update(prefetch_batches=4, validation_num_workers=0,
                                    prefetch_validation=True, packed_gaussians=True)
         changed["supervision"].update(ssim_backend="cuda", gaussian_feature_backend="triton")
+        validate_config(changed)
         self.assertEqual(_resume_settings(changed), _resume_settings(self.settings))
+        changed["model"]["dense_depthwise_backend"] = "cuda"
+        with self.assertRaisesRegex(ValueError, "dense_depthwise_backend"):
+            validate_config(changed)
 
     def test_dino_cache_encode_missing_skips_prepare_on_hit(self):
         class CountingDino(nn.Module):

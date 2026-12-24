@@ -16,7 +16,7 @@ import torch
 from config import project_path
 from data.world3d import ViewCloudFrames, split_view_episodes
 from src.model.world3d.encoder_decoder import PointCloudAutoencoder
-from src.model.world3d.encoder_decoder.checks import skip_bounds_value_check
+from src.model.world3d.encoder_decoder.checks import skip_bounds_value_check, supports_triton_cuda
 from src.model.world3d.encoder_decoder.losses import (RenderTargets, augmented_view, consistency_loss,
                                                       perturb_latent, reconstruction_terms, scheduled_loss_weights,
                                                       summarize_render_metrics)
@@ -299,7 +299,7 @@ def _train(settings, resume, run, lock, *, precision):
         if settings["latent_channels"] != saved_channels:
             raise ValueError(f"续训需设置 latent_channels: {saved_channels}，与检查点保持一致")
         adjustable = {"output", "device", "max_steps", "checkpoint_every_epochs", "validate_every", "compile",
-                      "packed_gaussians", "ssim_backend", "sparse_depthwise_backend", "point_qk_backend",
+                      "packed_gaussians", "ssim_backend", "sparse_depthwise_backend", "dense_depthwise_backend", "point_qk_backend",
                       "gaussian_feature_backend",
                       "num_workers", "validation_num_workers", "prefetch_validation", "prefetch_batches",
                       "open_files_per_worker",
@@ -361,7 +361,10 @@ def _train(settings, resume, run, lock, *, precision):
         lock.callback(forward.close)
         ema = EMA(model, settings["ema_decay"], saved["model"] if saved is not None else None,
                   step=progress["step"])
-        compile_enabled = resolve_compile(settings["compile"], device)
+        dense_triton = (settings.get("dense_depthwise_backend") == "triton"
+                        and precision == "bf16" and supports_triton_cuda(device))
+        # 专用反向的形状由 Triton 自行特化，避免把动态解码编译叠在外层。
+        compile_enabled = not dense_triton and resolve_compile(settings["compile"], device)
         if compile_enabled:
             model.compile_decode()
             if ema.model is not model:

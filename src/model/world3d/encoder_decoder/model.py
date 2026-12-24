@@ -1,9 +1,9 @@
 """用共享的稀疏规则表打包编码彩色点云，并解码多视角 3D Gaussian（SH 颜色与语义）。
 
 模块: src/model/world3d/encoder_decoder/model.py
-依赖: torch, .sparse, .checks, .renderer
+依赖: torch, .sparse, .checks, .renderer, .sparse_cuda（可选 Triton CUDA 训练后端）
 读取配置: world3d_encoder_decoder
-对外接口: PointCloudAutoencoder, GaussianGrid, PackedGaussianGrid, DecoderOutput, RMSNorm, FuseBlock, gaussian_channels, normalize_xyz, normalize_latent, unit_vectors, orthonormalize_6d, rotation_matrix, icnr_init_3d
+对外接口: PointCloudAutoencoder, GaussianGrid, PackedGaussianGrid, DecoderOutput, RMSNorm, FuseBlock, DenseBlock, gaussian_channels, normalize_xyz, normalize_latent, unit_vectors, orthonormalize_6d, rotation_matrix, icnr_init_3d
 """
 
 from dataclasses import dataclass
@@ -15,7 +15,8 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-from .checks import validate_bounds, validate_cloud, validate_decode_bounds, validate_latent, validate_occupancy_selection
+from .checks import (supports_triton_cuda, validate_bounds, validate_cloud, validate_decode_bounds, validate_latent,
+                     validate_occupancy_selection)
 from .sparse import (LOCAL_GEOM_DIM, RMSNorm, SerializedPointBlock, SparseBlock, SparseDownsample, flat_index,
                      grid_coordinates, local_geometry_features, max_by_index, mean_by_index, serialize_points,
                      voxel_coordinates)
@@ -189,16 +190,24 @@ class FuseBlock(nn.Module):
 class DenseBlock(nn.Module):
     """在完整网格上依次执行深度卷积和逐体素通道混合。"""
 
-    def __init__(self, channels, expansion, kernel_size):
+    def __init__(self, channels, expansion, kernel_size, *, depthwise_backend="torch"):
         super().__init__()
+        self.depthwise_backend = depthwise_backend
         self.depthwise = nn.Conv3d(channels, channels, kernel_size, padding=kernel_size // 2,
                                    groups=channels)
         self.mix = nn.Sequential(nn.LayerNorm(channels), nn.Linear(channels, channels * expansion),
                                  nn.GELU(), nn.Linear(channels * expansion, channels))
 
     def forward(self, features):
-        spatial = self.depthwise(features).movedim(1, -1)
-        return features + self.mix(spatial).movedim(-1, 1)
+        if (self.depthwise_backend == "triton" and self.training and torch.is_grad_enabled()
+                and torch.is_autocast_enabled("cuda") and torch.get_autocast_dtype("cuda") == torch.bfloat16
+                and supports_triton_cuda(features.device)):
+            from .sparse_cuda import dense_depthwise
+
+            spatial = dense_depthwise(features, self.depthwise)
+        else:
+            spatial = self.depthwise(features)
+        return features + self.mix(spatial.movedim(1, -1)).movedim(-1, 1)
 
 
 class PointCloudAutoencoder(nn.Module):
@@ -247,8 +256,10 @@ class PointCloudAutoencoder(nn.Module):
         self.up = nn.ModuleList(nn.Conv3d(a, 8 * b, 1) for a, b in zip(channels, channels[1:]))
         for conv in self.up:
             icnr_init_3d(conv)
+        dense_backend = settings.get("dense_depthwise_backend", "torch")
         self.refine = nn.ModuleList(
-            nn.Sequential(*(DenseBlock(c, expansion, kernel) for _ in range(depth)))
+            nn.Sequential(*(DenseBlock(c, expansion, kernel, depthwise_backend=dense_backend)
+                            for _ in range(depth)))
             for c, expansion, kernel, depth in zip(channels, (4, 4, 2, 2), (3, 3, 7, 7), (2, 4, 3, 2))
         )
         self.decoder_norm = nn.ModuleList(nn.LayerNorm(c) for c in channels)

@@ -58,6 +58,7 @@ Decoder 的各级块在该级上采样之后、逐体素 `LayerNorm` 与占用�
 
 - `packed_gaussians`（默认 `false`）：在 CUDA 重建路径下通过 `PackedGaussianGrid` 与 `render_packed_gaussian_frames` 以设备帧索引组织批量高斯，在 `gsplat` 投影后按帧归属清零跨帧 `radii`；不透明度软边界采用 `_packed_opacity_bound_loss` 与逐帧均值等价归约。`renderer.render_gaussian_group` 同时供 `ByteDrive-Robotic` 复用，按分辨率分组并保留空帧零梯度路径。
 - `sparse_depthwise_backend`（`torch` / `triton`）：在受支持设备上调用 `sparse_cuda.active_depthwise` 按活跃体素直接计算 `3×3×3` 或 `7×7×7` 深度卷积。
+- `dense_depthwise_backend`（`torch` / `triton`）：在受支持的 NVIDIA GPU 上为 BF16 训练使用稠密深度卷积及其输入、权重和偏置反向；启用时由 Triton 自行编译，训练器跳过外层解码编译。验证与其他精度继续使用 PyTorch。
 - `point_qk_backend`（`torch` / `triton`）：调用 `point_qk_cuda.normalize_rotate_qk` 融合 `head_dim=8` 逐头 Q/K RMSNorm 与前 6 维 3D 连续 RoPE。
 - `gaussian_feature_backend`（`torch` / `triton`）：在一阶球谐与四类前景语义条件下调用 `gaussian_features_cuda.visible_gaussian_features` 融合可见 3DGS 属性聚集与打包。
 - `ssim_backend`（`torch` / `cuda`）：在 CUDA 上调用 `ssim_cuda.gaussian_moments` 融合五项 SSIM 窗口矩滤波。

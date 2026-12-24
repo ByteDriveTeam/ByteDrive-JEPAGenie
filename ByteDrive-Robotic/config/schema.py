@@ -51,6 +51,8 @@ def validate_config(settings):
     _number(model["offset_fraction"], "model.offset_fraction", 0, 1)
     if model.get("attention_backend", "torch") not in ("torch", "cuda", "cuda_fused"):
         raise ValueError("model.attention_backend 需要 torch、cuda 或 cuda_fused")
+    if model.get("dense_depthwise_backend", "torch") not in ("torch", "triton"):
+        raise ValueError("model.dense_depthwise_backend 需要 torch 或 triton")
     for key, minimum in (("seed", 0), ("epochs", 1), ("batch_size", 1), ("num_workers", 0), ("open_files_per_worker", 1)):
         _number(train[key], f"training.{key}", minimum, integer=True)
     validation_workers = train.get("validation_num_workers")

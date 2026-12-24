@@ -462,6 +462,7 @@ world3d_encoder_decoder:
   cameras_per_step: 0  # 0 读取全部可用相机，正整数为每训练帧读盘前确定性抽样的相机数
   packed_gaussians: false  # CUDA 重建中以设备帧索引组织高斯
   sparse_depthwise_backend: torch  # triton 在受支持的 NVIDIA GPU 上按活跃体素计算深度卷积
+  dense_depthwise_backend: torch  # triton 使用专用稠密深度卷积训练后端（CUDA BF16）
   point_qk_backend: torch  # triton 融合点云局部注意力的 Q/K 归一化和 3D RoPE
   gaussian_feature_backend: torch  # triton 融合一阶球谐颜色及多模态渲染特征准备
   ssim_weight: 0.2  # RGB 损失中 1-SSIM 占比

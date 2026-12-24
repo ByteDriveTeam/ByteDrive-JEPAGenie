@@ -406,3 +406,8 @@ CUDA 内核、吞吐及 BF16 跨修复版本续训的数值轨迹待在目标 GP
 - **未验证边界（待目标 CUDA 主机实测）**：
   - `sparse_cuda.py`、`point_qk_cuda.py`、`gaussian_features_cuda.py`、`ssim_cuda.py` 在 NVIDIA CUDA（SM >= 8.0）+ Triton 下的内核数值精度、吞吐与显存；
   - `packed_gaussians=True` 与 `gsplat 1.5.3` 的真实 CUDA 投影/光栅化及多卡训练表现。
+
+## 2026-12-25 稠密深度卷积训练对照
+
+- L4 同机交错对照（实验提交 40a005d）：批大小 2、8 次更新、16 训练帧。PyTorch 深度卷积的中位训练耗时 7.641 秒，专用 CUDA 前反向 5.720 秒；验证损失分别在 0.52705–0.52710 与 0.52692–0.52713。算子检查含 3³、7³，最大权重梯度相对 L2 约 0.0057。
+- 本地 Windows 验收覆盖后端配置、CPU 回退及切换运行时后端后的续训。新增配置入口的 CUDA 实跑另行记录。
