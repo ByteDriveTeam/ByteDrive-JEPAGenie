@@ -320,8 +320,7 @@ def _resume_settings(settings):
     runtime_options = {"epochs", "num_workers", "validation_num_workers", "prefetch_validation", "open_files_per_worker",
                        "log_every", "checkpoint_every", "packed_gaussians", "dino_cache_dir", "prefetch_batches"}
     contract = {key: value for key, value in settings.items() if key not in runtime_paths}
-    contract["model"] = {key: value for key, value in settings["model"].items()
-                         if key not in ("attention_backend", "dense_depthwise_backend")}
+    contract["model"] = {key: value for key, value in settings["model"].items() if key != "attention_backend"}
     contract["training"] = {key: value for key, value in settings["training"].items() if key not in runtime_options}
     contract["training"].setdefault("accumulation_steps", 1)
     supervision = settings["supervision"]

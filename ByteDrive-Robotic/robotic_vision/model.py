@@ -70,8 +70,6 @@ class VolumeModel(nn.Module):
         self.collector = bind_collector(collector_root)
         geometry = self.collector.load(_ENCODER_DECODER + ".model")
         DenseBlock = geometry.DenseBlock
-        dense_backend = model.get("dense_depthwise_backend", "torch")
-        dense_options = {"depthwise_backend": dense_backend} if dense_backend != "torch" else {}
 
         c1, c2, c3 = model["channels"]
         self.sizes = tuple(tuple(side // scale for side in model["level1_size"]) for scale in (1, 2, 4))
@@ -82,18 +80,16 @@ class VolumeModel(nn.Module):
             CalibratedAttention(c2, model["offset_fraction"], backend=model.get("attention_backend", "torch"))
             for _ in range(3)
         )
-        self.refine_queries = nn.ModuleList(nn.Sequential(*(DenseBlock(c2, 4, 3, **dense_options) for _ in range(3)))
+        self.refine_queries = nn.ModuleList(nn.Sequential(*(DenseBlock(c2, 4, 3) for _ in range(3)))
                                            for _ in range(3))
         self.down = nn.Conv3d(c2, c3, kernel_size=2, stride=2)
-        self.level3 = nn.Sequential(*(DenseBlock(c3, 4, 3, **dense_options) for _ in range(6)))
+        self.level3 = nn.Sequential(*(DenseBlock(c3, 4, 3) for _ in range(6)))
         self.aux_occ = nn.Conv3d(c2, 8, 1)
 
         self.up = nn.ModuleList((nn.Conv3d(c3, 8 * c2, 1), nn.Conv3d(c2, 8 * c1, 1)))
         for conv in self.up:
             geometry.icnr_init_3d(conv)
-        self.refine = nn.ModuleList(
-            nn.Sequential(*(DenseBlock(c, 4, 3, **dense_options) for _ in range(2))) for c in (c2, c1)
-        )
+        self.refine = nn.ModuleList(nn.Sequential(*(DenseBlock(c, 4, 3) for _ in range(2))) for c in (c2, c1))
         self.decoder_norm = nn.ModuleList(FP32LayerNorm(c) for c in (c2, c1))
         self.occupancy = nn.ModuleList(nn.Conv3d(c, 1, 1) for c in (c3, c2, c1))
         self.splat_count = len(GS_OCTANTS)
