@@ -84,7 +84,8 @@ class CalibratedAttention(nn.Module):
         self.offsets = nn.Linear(channels, slots * 2)
         self.scores = nn.Linear(channels, slots)
         self.output = nn.Linear(channels, channels, bias=False)
-        self.offset_fractions = tuple(offset_fractions)
+        self._offset_fractions = tuple(float(value) for value in offset_fractions)
+        self._init_offset_fractions(torch.device("cpu"))
         self.backend = backend
         self.bias_dim = min(8, channels // self.heads)
         self.bias_query = nn.Linear(channels, self.heads * self.bias_dim)
@@ -96,6 +97,16 @@ class CalibratedAttention(nn.Module):
         with torch.no_grad():
             pattern = self.offsets.bias.new_tensor([[-1, 0], [1, 0], [0, -1], [0, 1]])
             self.offsets.bias.copy_((pattern * math.atanh(0.25)).flatten().repeat(self.cameras * self.heads))
+
+    def _init_offset_fractions(self, device):
+        self.register_buffer("offset_fractions",
+                             torch.tensor(self._offset_fractions, device=device, dtype=torch.float32),
+                             persistent=False)
+
+    def _apply(self, fn, recurse=True):
+        super()._apply(fn, recurse=recurse)
+        self._init_offset_fractions(self.offset_fractions.device)
+        return self
 
     def forward(self, query, features, pixels, in_depth, geometry, image_sizes, active_views=None):
         batch, views, count = pixels.shape[:3]
@@ -114,7 +125,7 @@ class CalibratedAttention(nn.Module):
         with torch.autocast(query.device.type, enabled=False):
             sizes = pixels.new_tensor(image_sizes)
             height, width = sizes.unbind(-1)
-            radius = pixels.new_tensor(self.offset_fractions) * sizes.amin(-1)
+            radius = self.offset_fractions.to(device=pixels.device, dtype=pixels.dtype) * sizes.amin(-1)
             radius = radius.view(1, views, 1, 1, 1, 1)
             offsets = offsets.float().permute(0, 2, 3, 1, 4, 5).tanh() * radius
             xy = pixels[:, :, None, :, None] + offsets

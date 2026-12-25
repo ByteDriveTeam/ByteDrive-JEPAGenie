@@ -3100,3 +3100,100 @@ def test_triton_and_cuda_backends_fallback_safely_on_cpu(tmp_path):
                      "point_qk_backend": "triton", "gaussian_feature_backend": "triton", "max_steps": 2},
                     resume="latest")
     assert resumed["step"] == 2
+
+
+def test_multiresolution_rendering_reuses_world_covariance(monkeypatch):
+    center = torch.tensor([[[-0.12, 0.04, 1.15]], [[0.14, -0.06, 1.25]]], requires_grad=True)
+    scale = torch.tensor([[[0.08, 0.04, 0.05]], [[0.07, 0.05, 0.06]]], requires_grad=True)
+    rotation = encoder_model.orthonormalize_6d(
+        torch.tensor([[[0.9, 0.4, 0.1, -0.3, 0.8, 0.2]], [[0.7, -0.5, 0.2, 0.5, 0.6, -0.1]]])
+    ).requires_grad_()
+    opacity = torch.tensor([[0.65], [0.75]], requires_grad=True)
+    color = torch.zeros(2, 1, 4, 3, requires_grad=True)
+    semantic = torch.tensor([[[0.5, 0.2, 0.2, 0.1]], [[0.1, 0.5, 0.3, 0.1]]], requires_grad=True)
+    stretch = torch.tensor([[[1.6, 1.0, 1.2]], [[1.6, 1.0, 1.2]]])
+    field = encoder_model.GaussianGrid(center, scale, rotation, opacity, color, semantic,
+                                       rotation_orthonormal=True, world_stretch=stretch)
+    eye = torch.eye(4)[None]
+    k_small = torch.tensor([[[18., 0., 6.], [0., 18., 5.], [0., 0., 1.]]])
+    k_wide = torch.tensor([[[20., 0., 8.], [0., 18., 5.], [0., 0., 1.]]])
+    groups = (
+        {"rgb": torch.zeros(1, 10, 12, 3), "viewmat": eye, "K": k_small},
+        {"rgb": torch.zeros(1, 10, 16, 3), "viewmat": eye, "K": k_wide},
+    )
+
+    # 1) torch 后端跨分辨率组只计算一次 world_covariance，输出和梯度与逐组渲染完全一致。
+    cov_calls = 0
+    orig_world_cov = renderer.world_covariance
+
+    def spy_world_cov(*args, **kwargs):
+        nonlocal cov_calls
+        cov_calls += 1
+        return orig_world_cov(*args, **kwargs)
+
+    monkeypatch.setattr(renderer, "world_covariance", spy_world_cov)
+    reused = renderer.render_gaussian_views(field, groups, sh_degree=1, near_plane=0.01, far_plane=3.0, backend="torch")
+    assert cov_calls == 1
+    inputs = (center, scale, rotation, opacity, color, semantic)
+    reused_grads = torch.autograd.grad(
+        sum(v.rgb.sum() + v.depth.sum() + v.semantic.sum() + v.alpha.sum() for v in reused), inputs,
+    )
+
+    cov_calls = 0
+    expected = tuple(render_gaussians(
+        field.center, field.scale, field.rotation, field.opacity, field.color, field.semantic,
+        group["viewmat"], group["K"], group["rgb"].shape[2], group["rgb"].shape[1],
+        sh_degree=1, near_plane=0.01, far_plane=3.0, backend="torch",
+        all_active=True, rotation_orthonormal=True, world_stretch=field.world_stretch,
+    ) for group in groups)
+    assert cov_calls == 2
+    expected_grads = torch.autograd.grad(
+        sum(v.rgb.sum() + v.depth.sum() + v.semantic.sum() + v.alpha.sum() for v in expected), inputs,
+    )
+    for actual_view, ref_view in zip(reused, expected, strict=True):
+        torch.testing.assert_close((actual_view.rgb, actual_view.depth, actual_view.semantic, actual_view.alpha),
+                                   (ref_view.rgb, ref_view.depth, ref_view.semantic, ref_view.alpha), rtol=0, atol=0)
+    torch.testing.assert_close(reused_grads, expected_grads, rtol=1e-6, atol=1e-6)
+
+    # 2) render_packed_gaussian_frames 跨分辨率组只计算一次 _world_covariance_packed。
+    def fake_project(means, covars, quats, scales, viewmats, Ks, width, height, **_kw):
+        cams = len(viewmats)
+        gids = torch.arange(len(means)).repeat(cams)
+        cids = torch.arange(cams).repeat_interleave(len(means))
+        radii = torch.ones((len(gids), 2), dtype=torch.int32)
+        conics = covars[gids, :3]
+        return cids, gids, radii, torch.zeros(len(gids), 2), torch.ones(len(gids)), conics, None
+
+    def fake_tiles(means2d, radii, depths, tile_size, tw, th, *, packed, n_images, image_ids, gaussian_ids):
+        keep = radii[:, 0] > 0
+        return radii, image_ids[keep], keep.nonzero(as_tuple=True)[0]
+
+    def fake_raster(means2d, conics, channels, opacity_v, width, height, tile_size, offsets, flatten_ids, *, packed):
+        images, n_images = offsets
+        weight = (opacity_v[flatten_ids] + conics[flatten_ids].sum(dim=-1) * 0.01)[:, None]
+        pixels = torch.zeros(n_images, channels.shape[-1]).index_add(0, images, channels[flatten_ids] * weight)
+        alpha = torch.zeros(n_images, 1).index_add(0, images, opacity_v[flatten_ids, None])
+        return (pixels[:, None, None].expand(-1, height, width, -1).contiguous(),
+                alpha[:, None, None].expand(-1, height, width, -1).contiguous())
+
+    fake_gsplat = SimpleNamespace(
+        fully_fused_projection=fake_project, isect_tiles=fake_tiles,
+        isect_offset_encode=lambda images, n, tw, th: (images, n), rasterize_to_pixels=fake_raster,
+    )
+    monkeypatch.setitem(sys.modules, "gsplat", fake_gsplat)
+    packed_calls = 0
+    orig_packed = renderer._world_covariance_packed
+
+    def spy_packed(*args, **kwargs):
+        nonlocal packed_calls
+        packed_calls += 1
+        return orig_packed(*args, **kwargs)
+
+    monkeypatch.setattr(renderer, "_world_covariance_packed", spy_packed)
+    packed = encoder_model.PackedGaussianGrid(field, torch.tensor([0, 0], dtype=torch.long))
+    cameras = [((eye, k_small, 2, 2), (eye, k_wide, 3, 2))]
+    packed_out = renderer.render_packed_gaussian_frames(packed, cameras, sh_degree=1, near_plane=0.01, far_plane=3.0)
+    assert packed_calls == 1
+    assert [tuple(view.rgb.shape[:3]) for view in packed_out[0]] == [(1, 2, 2), (1, 3, 2)]
+    scale_grad, = torch.autograd.grad(sum(view.rgb.sum() for view in packed_out[0]), (scale,))
+    assert scale_grad.abs().sum().item() > 0

@@ -1309,7 +1309,9 @@ class VisionTest(unittest.TestCase):
             finally:
                 dataset.close()
 
-        def reference_group(renderer_module, fields, views, height, width, supervision):
+        def reference_group(renderer_module, fields, views, height, width, supervision, *, prepared=None):
+            self.assertIsNotNone(prepared)
+            self.assertEqual(len(prepared), len(fields))
             return [renderer_module.render_gaussians(
                 field.center, field.scale, field.rotation, field.opacity, field.color, field.semantic,
                 view["viewmat"], view["K"], width, height, sh_degree=supervision["sh_degree"],
@@ -1444,6 +1446,110 @@ class VisionTest(unittest.TestCase):
         for bad in (-1, True, "0"):
             with self.assertRaisesRegex(ValueError, "num_workers"):
                 validate("unused.pt", num_workers=bad)
+
+    def test_compile_encoder_uses_grouped_token_device_and_buffer_contract(self):
+        from robotic_vision.model import group_views
+
+        grouped = list(group_views([torch.zeros(1, 3, 16, 24), torch.zeros(1, 3, 16, 24), torch.zeros(1, 3, 16, 16)],
+                                   ((16, 24), (16, 24), (16, 16))))
+        self.assertEqual([indices for indices, _ in grouped], [(0, 1), (2,)])
+        self.assertTrue(all(isinstance(indices, tuple) for indices, _ in grouped))
+
+        attention = CalibratedAttention(8, self.settings["model"]["offset_fractions"])
+        self.assertNotIn("offset_fractions", attention.state_dict())
+        attention.bfloat16()
+        self.assertEqual(attention.offset_fractions.dtype, torch.float32)
+        torch.testing.assert_close(attention.offset_fractions,
+                                   torch.tensor(self.settings["model"]["offset_fractions"], dtype=torch.float32))
+
+        options = {**self.settings["model"], "level1_size": [4, 4, 4], "channels": [4, 4, 4], "compile_encoder": True}
+        volume = VolumeModel(options, self.settings["supervision"], self.settings["collector_root"])
+        compiler = volume.collector.load("src.training.compile")
+        seen = []
+        sentinel = object()
+        fake_tokens = (((0, 1), SimpleNamespace(is_cuda=True, device=torch.device("cuda", 0))),
+                       ((2,), SimpleNamespace(is_cuda=True, device=torch.device("cuda", 0))))
+        with (
+            patch.object(compiler, "resolve_compile",
+                         side_effect=lambda mode, dev: (seen.append((mode, dev)), True)[1]),
+            patch.object(compiler, "compile_callable",
+                         side_effect=lambda fn, dynamic=False: (seen.append(("compile", dynamic)),
+                                                                lambda *a, **kw: (sentinel, a, kw))[1]),
+        ):
+            out = volume.encode(fake_tokens, None, None, None, None, ((16, 24), (16, 24), (16, 16)))
+        self.assertEqual(seen, [("auto", torch.device("cuda", 0)), ("compile", False)])
+        self.assertIs(out[0], sentinel)
+        self.assertIs(out[1][0], fake_tokens)
+
+    def test_cuda_reconstruction_reuses_world_covariance_across_resolution_groups(self):
+        from robotic_vision.rendering import cuda_reconstruction_terms
+
+        package = "src.model.world3d.encoder_decoder"
+        renderer = self.collector.load(package + ".renderer")
+        losses = self.collector.load(package + ".losses")
+        geometry = self.collector.load(package + ".model")
+        settings = {**self.settings["supervision"], "sh_degree": 1}
+
+        def make_field(shift):
+            center = torch.tensor([[[shift, 0.05, 1.0]]], requires_grad=True)
+            scale = torch.full((1, 1, 3), 0.12, requires_grad=True)
+            rotation = torch.tensor([[[1., 0., 0., 0., 1., 0.]]], requires_grad=True)
+            opacity = torch.full((1, 1), 0.65, requires_grad=True)
+            color = torch.zeros(1, 1, 4, 3, requires_grad=True)
+            semantic = torch.tensor([[[0.2, 0.4, 0.3, 0.1]]], requires_grad=True)
+            stretch = torch.tensor([[[1.5, 1.0, 1.0]]])
+            return geometry.GaussianGrid(center, scale, rotation, opacity, color, semantic,
+                                         rotation_orthonormal=True, world_stretch=stretch)
+
+        fields = (make_field(-0.1), make_field(0.1))
+        eye = torch.eye(4)[None]
+        intrinsic = torch.tensor([[[8., 0., 2.], [0., 8., 2.], [0., 0., 1.]]])
+        group_a = {"rgb": torch.zeros(1, 2, 2, 3), "depth": torch.ones(1, 2, 2),
+                   "depth_valid": torch.ones(1, 2, 2, dtype=torch.bool), "seg": torch.ones(1, 2, 2, dtype=torch.long),
+                   "viewmat": eye, "K": intrinsic}
+        group_b = {"rgb": torch.zeros(1, 3, 2, 3), "depth": torch.ones(1, 3, 2),
+                   "depth_valid": torch.ones(1, 3, 2, dtype=torch.bool), "seg": torch.ones(1, 3, 2, dtype=torch.long),
+                   "viewmat": eye, "K": intrinsic}
+        bounds = torch.tensor([[0., 0., 0.], [1., 1., 1.]])
+        sizes = ((4, 4, 4), (2, 2, 2), (1, 1, 1))
+        targets = [losses.RenderTargets(torch.tensor([[0.5, 0.5, 0.5]]), torch.full((1, 3), 128, dtype=torch.uint8),
+                                        sizes, bounds, views=(group_a, group_b)) for _ in range(2)]
+        decoded = geometry.DecoderOutput([torch.zeros(2, *shape) for shape in reversed(sizes)], fields)
+
+        def fake_project(means, covars, quats, scales, viewmats, Ks, width, height, **_kw):
+            batch, slots = means.shape[:2]
+            cams = viewmats.shape[1]
+            b_ids = torch.arange(batch).repeat_interleave(cams * slots)
+            c_ids = torch.arange(cams).repeat_interleave(slots).repeat(batch)
+            g_ids = torch.arange(slots).repeat(batch * cams)
+            radii = torch.ones((len(g_ids), 2), dtype=torch.int32)
+            conics = covars[..., :3].reshape(-1, 3).repeat_interleave(cams, dim=0)
+            return b_ids, c_ids, g_ids, radii, torch.zeros(len(g_ids), 2), torch.ones(len(g_ids)), conics, None
+
+        def fake_tiles(means2d, radii, depths, tile_size, tw, th, *, packed, n_images, image_ids, gaussian_ids):
+            rows = (radii[:, 0] > 0).nonzero(as_tuple=True)[0]
+            return radii, image_ids[rows], rows
+
+        def fake_raster(means2d, conics, values, opacity, width, height, tile_size, offsets, rows, *, packed):
+            images, n_images = offsets
+            weight = (opacity[rows] + conics[rows].sum(dim=-1) * 0.01)[:, None]
+            pixels = torch.zeros(n_images, values.shape[-1]).index_add(0, images, values[rows] * weight)
+            alpha = torch.zeros(n_images, 1).index_add(0, images, opacity[rows, None])
+            return (pixels[:, None, None].expand(-1, height, width, -1).contiguous(),
+                    alpha[:, None, None].expand(-1, height, width, -1).contiguous())
+
+        fake_gsplat = SimpleNamespace(fully_fused_projection=fake_project, isect_tiles=fake_tiles,
+                                      isect_offset_encode=lambda images, n, tw, th: (images, n),
+                                      rasterize_to_pixels=fake_raster)
+        with (
+            patch.dict(sys.modules, gsplat=fake_gsplat),
+            patch.object(renderer, "_world_covariance_packed", wraps=renderer._world_covariance_packed) as cov_spy,
+        ):
+            terms, _ = cuda_reconstruction_terms(self.collector, losses, decoded, targets, settings, training=True)
+            grads = torch.autograd.grad(terms["rgb"], [field.scale for field in fields])
+        # 2 帧 × 2 个分辨率组，协方差只需每帧计算一次（共 2 次而非 4 次）。
+        self.assertEqual(cov_spy.call_count, 2)
+        self.assertTrue(all(grad.abs().sum().item() > 0 for grad in grads))
 
 
 if __name__ == "__main__":

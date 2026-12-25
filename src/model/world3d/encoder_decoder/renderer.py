@@ -3,8 +3,9 @@
 模块: src/model/world3d/encoder_decoder/renderer.py
 依赖: torch, numpy, 标准库, .checks, .model, .gaussian_features_cuda 与 .gaussian_covariance_cuda（可选 Triton CUDA 后端）, gsplat（可选 CUDA 后端）
 读取配置: —
-对外接口: RenderedViews, camera_matrices, matrix_to_quaternion, eval_sh_colors, render_gaussians,
-    render_gaussian_group, render_packed_gaussian_frames, world_covariance, pack_covariance
+对外接口: RenderedViews, camera_matrices, matrix_to_quaternion, eval_sh_colors, prepare_gsplat_field,
+    render_gaussians, render_gaussian_views, render_gaussian_group, render_packed_gaussian_frames,
+    world_covariance, pack_covariance
 """
 
 from dataclasses import dataclass
@@ -264,7 +265,7 @@ def _rasterize_gsplat(means, quats, scales, opacities, active, sh, semantic, vie
 
 
 def _rasterize_torch(means, rotmats, scales, opacities, active, sh, semantic, viewmats, Ks, width, height,
-                     near_plane, far_plane, sh_degree, chunk_size=128, *, stretch=None):
+                     near_plane, far_plane, sh_degree, chunk_size=128, *, stretch=None, cov_w=None):
     """纯 PyTorch 可微 EWA 3DGS 参考光栅化器，用于 CPU 单元测试与无 CUDA 环境对照。"""
     device = means.device
     num_cams = viewmats.shape[0]
@@ -277,7 +278,7 @@ def _rasterize_torch(means, rotmats, scales, opacities, active, sh, semantic, vi
     valid_z = (z > near_plane) & (z < far_plane)
     z_safe = torch.where(valid_z, z, z.new_ones(()))
 
-    cov_w = world_covariance(scales, rotmats, stretch)
+    cov_w = world_covariance(scales, rotmats, stretch) if cov_w is None else cov_w
     cov_c = r_w2c[:, None] @ cov_w[None, :] @ r_w2c[:, None].mT
 
     fx = Ks[:, 0, 0][:, None]
@@ -436,6 +437,111 @@ def _world_covariance_packed(scale, rotation, stretch, orthonormal, backend):
     return pack_covariance(world_covariance(scale, rotation_matrix(rotation, orthonormal=orthonormal), stretch))
 
 
+@dataclass
+class _PreparedField:
+    means: torch.Tensor
+    quats: torch.Tensor | None
+    scales: torch.Tensor | None
+    covars: torch.Tensor | None
+    opacity: torch.Tensor
+    color: torch.Tensor
+    semantic: torch.Tensor
+
+
+def _resolve_backend(backend, device):
+    if backend == "auto":
+        if device.type == "cuda":
+            if not _has_gsplat():
+                raise ImportError("CUDA 3DGS 训练与渲染需要安装 gsplat，请在训练环境中安装 gsplat")
+            return "gsplat"
+        return "torch"
+    if backend not in ("gsplat", "torch"):
+        raise ValueError(f"不支持的 3DGS 渲染后端: {backend}")
+    return backend
+
+
+def prepare_gsplat_field(field, *, covariance_backend="torch"):
+    """预计算与相机分辨率无关的扁平化高斯参数与 3D 协方差或四元数。"""
+    from .model import rotation_matrix
+
+    with torch.autocast(field.center.device.type, enabled=False):
+        opacity = field.opacity.float().flatten()
+        if not opacity.numel():
+            return None
+        stretch = (field.world_stretch.expand_as(field.scale).reshape(-1, 3).float()
+                   if field.world_stretch is not None else None)
+        center = field.center.flatten(0, -2) if field.center.ndim > 2 else field.center
+        scale = field.scale.flatten(0, -2) if field.scale.ndim > 2 else field.scale
+        rotation = field.rotation.flatten(0, -2) if field.rotation.ndim > 2 else field.rotation
+        color = field.color.flatten(0, -3) if field.color.ndim > 3 else field.color
+        semantic = field.semantic.flatten(0, -2) if field.semantic.ndim > 2 else field.semantic
+        means = center.float()
+        scales = scale.float()
+        rotation_f = rotation.float()
+        if stretch is None:
+            quats = matrix_to_quaternion(rotation_matrix(rotation_f, orthonormal=field.rotation_orthonormal))
+            covars = None
+        else:
+            covars = _world_covariance_packed(scales, rotation_f, stretch, field.rotation_orthonormal,
+                                              covariance_backend)
+            quats = scales = None
+        return _PreparedField(means, quats, scales, covars, opacity, color, semantic)
+
+
+def _render_prepared_gsplat(field, prepared, viewmats, Ks, width, height, *, sh_degree, near_plane, far_plane,
+                            gaussian_frames=None, camera_frames=None, feature_backend="torch"):
+    with torch.autocast(field.center.device.type, enabled=False):
+        if prepared is None:
+            return _empty_frame(field, {"viewmat": viewmats}, height, width)
+        return _rasterize_gsplat(
+            prepared.means, prepared.quats, prepared.scales, prepared.opacity, None,
+            prepared.color, prepared.semantic, viewmats.float(), Ks.float(), width, height,
+            near_plane, far_plane, sh_degree, covars=prepared.covars,
+            gaussian_frames=gaussian_frames, camera_frames=camera_frames,
+            feature_backend=feature_backend,
+        )
+
+
+def render_gaussian_views(field, views, *, sh_degree, near_plane=0.01, far_plane=3.0, backend="auto",
+                          feature_backend="torch", covariance_backend="torch"):
+    """对同一帧高斯跨多个分辨率相机组只计算一次 3D 协方差并逐组渲染。"""
+    from .model import rotation_matrix
+
+    chosen = _resolve_backend(backend, field.center.device)
+    if not field.opacity.numel():
+        return tuple(_empty_frame(field, group, group["rgb"].shape[1], group["rgb"].shape[2]) for group in views)
+    if chosen == "gsplat":
+        prepared = prepare_gsplat_field(field, covariance_backend=covariance_backend)
+        return tuple(
+            _render_prepared_gsplat(
+                field, prepared, group["viewmat"], group["K"], group["rgb"].shape[2], group["rgb"].shape[1],
+                sh_degree=sh_degree, near_plane=near_plane, far_plane=far_plane, feature_backend=feature_backend,
+            )
+            for group in views
+        )
+    with torch.autocast(field.center.device.type, enabled=False):
+        opacity = field.opacity.float().flatten()
+        stretch = (field.world_stretch.expand_as(field.scale).reshape(-1, 3).float()
+                   if field.world_stretch is not None else None)
+        center = field.center.flatten(0, -2) if field.center.ndim > 2 else field.center
+        scale = field.scale.flatten(0, -2) if field.scale.ndim > 2 else field.scale
+        rotation = field.rotation.flatten(0, -2) if field.rotation.ndim > 2 else field.rotation
+        color = field.color.flatten(0, -3) if field.color.ndim > 3 else field.color
+        semantic = field.semantic.flatten(0, -2) if field.semantic.ndim > 2 else field.semantic
+        means = center.float()
+        scales = scale.float()
+        rotmats = rotation_matrix(rotation.float(), orthonormal=field.rotation_orthonormal)
+        cov_w = world_covariance(scales, rotmats, stretch)
+        return tuple(
+            _rasterize_torch(
+                means, rotmats, scales, opacity, None, color, semantic,
+                group["viewmat"].float(), group["K"].float(), group["rgb"].shape[2], group["rgb"].shape[1],
+                near_plane, far_plane, sh_degree, stretch=stretch, cov_w=cov_w,
+            )
+            for group in views
+        )
+
+
 def render_gaussians(center, scale, rotation, opacity, color, semantic, viewmats, Ks, width, height,
                      *, sh_degree, near_plane=0.01, far_plane=3.0, backend="auto", all_active=False,
                      rotation_orthonormal=False, world_stretch=None, gaussian_frames=None, camera_frames=None,
@@ -473,14 +579,7 @@ def render_gaussians(center, scale, rotation, opacity, color, semantic, viewmats
         opacities_a = opacity
         rotation_a = rotation.float()
 
-        chosen = backend
-        if chosen == "auto":
-            if center.is_cuda:
-                if not _has_gsplat():
-                    raise ImportError("CUDA 3DGS 训练与渲染需要安装 gsplat，请在训练环境中安装 gsplat")
-                chosen = "gsplat"
-            else:
-                chosen = "torch"
+        chosen = _resolve_backend(backend, center.device)
         if chosen == "gsplat":
             if stretch is None:
                 quats_a = matrix_to_quaternion(rotation_matrix(rotation_a, orthonormal=rotation_orthonormal))
@@ -512,11 +611,19 @@ def _empty_frame(field, views, height, width):
 
 
 def render_gaussian_group(fields, views, height, width, *, sh_degree, near_plane, far_plane, feature_backend="torch",
-                          covariance_backend="torch"):
+                          covariance_backend="torch", prepared=None):
     """投影并光栅化同分辨率场景组，保留空帧零梯度路径与各自相机数量。"""
     if fields and fields[0].center.is_cuda and torch.is_grad_enabled():
         # gsplat 1.5.3 的 packed 投影反传按场景局部 ID 归并 warp 通道，
         # 逐场景独立启动可保证归约域内 ID 唯一。
+        if prepared is not None:
+            return [
+                _render_prepared_gsplat(
+                    field, ready, view["viewmat"], view["K"], width, height, sh_degree=sh_degree,
+                    near_plane=near_plane, far_plane=far_plane, feature_backend=feature_backend,
+                )
+                for field, view, ready in zip(fields, views, prepared, strict=True)
+            ]
         return [
             render_gaussians(
                 field.center, field.scale, field.rotation, field.opacity, field.color, field.semantic,
@@ -530,9 +637,10 @@ def render_gaussian_group(fields, views, height, width, *, sh_degree, near_plane
     active = [index for index, field in enumerate(fields) if field.opacity.numel()]
     rendered = {}
     if active:
+        active_prepared = None if prepared is None else [prepared[index] for index in active]
         results = _render_nonempty_group([fields[index] for index in active], [views[index] for index in active],
                                          height, width, sh_degree, near_plane, far_plane, feature_backend=feature_backend,
-                                         covariance_backend=covariance_backend)
+                                         covariance_backend=covariance_backend, prepared=active_prepared)
         rendered = dict(zip(active, results, strict=True))
     # 空帧直接沿用单帧渲染的零梯度路径。
     return [rendered[index] if index in rendered else _empty_frame(field, view, height, width)
@@ -558,18 +666,17 @@ def render_packed_gaussian_frames(gaussians, cameras, *, sh_degree, near_plane, 
             groups.setdefault((height, width), []).append(((frame, number), viewmats, intrinsics))
     field = gaussians.field
     gaussian_frames = gaussians.frame_indices.repeat_interleave(field.opacity.shape[1])
+    # 同一批高斯的 3D 协方差与相机分辨率无关，跨分辨率组只计算一次。
+    prepared = prepare_gsplat_field(field, covariance_backend=covariance_backend) if groups else None
     for (height, width), scenes in groups.items():
         indices, views, intrinsics = zip(*scenes, strict=True)
         counts = tuple(len(view) for view in views)
         camera_frames = gaussian_frames.new_tensor([frame for (frame, _), count in zip(indices, counts, strict=True)
                                                     for _ in range(count)])
-        rendered = render_gaussians(
-            field.center, field.scale, field.rotation, field.opacity, field.color, field.semantic,
-            torch.cat(views), torch.cat(intrinsics), width, height, sh_degree=sh_degree,
-            near_plane=near_plane, far_plane=far_plane, backend="gsplat", all_active=True,
-            rotation_orthonormal=field.rotation_orthonormal, world_stretch=field.world_stretch,
-            gaussian_frames=gaussian_frames, camera_frames=camera_frames,
-            feature_backend=feature_backend, covariance_backend=covariance_backend,
+        rendered = _render_prepared_gsplat(
+            field, prepared, torch.cat(views), torch.cat(intrinsics), width, height, sh_degree=sh_degree,
+            near_plane=near_plane, far_plane=far_plane, gaussian_frames=gaussian_frames,
+            camera_frames=camera_frames, feature_backend=feature_backend,
         )
         for (frame, number), rgb, depth, semantic, alpha in zip(
             indices, rendered.rgb.split(counts), rendered.depth.split(counts),
@@ -580,36 +687,46 @@ def render_packed_gaussian_frames(gaussians, cameras, *, sh_degree, near_plane, 
 
 
 def _render_nonempty_group(fields, views, height, width, sh_degree, near_plane, far_plane, *, feature_backend="torch",
-                           covariance_backend="torch"):
+                           covariance_backend="torch", prepared=None):
     from gsplat import fully_fused_projection, isect_offset_encode, isect_tiles, rasterize_to_pixels
 
     from .model import rotation_matrix
 
     with torch.autocast(fields[0].center.device.type, enabled=False):
-        centers = [field.center.flatten(0, 1).float() for field in fields]
+        ready_list = prepared if prepared is not None else (None,) * len(fields)
+        centers = [field.center.flatten(0, 1).float() if ready is None else ready.means
+                   for field, ready in zip(fields, ready_list, strict=True)]
         lengths = [len(center) for center in centers]
         cameras = [len(view["viewmat"]) for view in views]
         means = pad_sequence(centers, batch_first=True)
-        scales = [field.scale.flatten(0, 1).float() for field in fields]
-        rotations = [field.rotation.flatten(0, 1).float() for field in fields]
         valid = torch.arange(means.shape[1], device=means.device) < means.new_tensor(lengths, dtype=torch.long)[:, None]
         stretches = [getattr(field, "world_stretch", None) for field in fields]
         if any(stretch is not None for stretch in stretches):
             covars = []
-            for field, scale, rotation, stretch in zip(fields, scales, rotations, stretches, strict=True):
-                if stretch is not None:
-                    stretch = stretch.expand_as(field.scale).flatten(0, 1).float()
-                covars.append(_world_covariance_packed(scale, rotation, stretch, field.rotation_orthonormal,
-                                                      covariance_backend))
+            for field, stretch, ready in zip(fields, stretches, ready_list, strict=True):
+                if ready is not None and ready.covars is not None:
+                    covars.append(ready.covars)
+                else:
+                    scale = field.scale.flatten(0, 1).float()
+                    rotation = field.rotation.flatten(0, 1).float()
+                    if stretch is not None:
+                        stretch = stretch.expand_as(field.scale).flatten(0, 1).float()
+                    covars.append(_world_covariance_packed(scale, rotation, stretch, field.rotation_orthonormal,
+                                                          covariance_backend))
             covars = pad_sequence(covars, batch_first=True)
             covars = torch.where(valid[..., None], covars, means.new_tensor((1, 0, 0, 1, 0, 1)))
             quats = scales = None
         else:
             covars = None
-            scales = pad_sequence(scales, batch_first=True, padding_value=1)
+            scales = pad_sequence([
+                field.scale.flatten(0, 1).float() if ready is None else ready.scales
+                for field, ready in zip(fields, ready_list, strict=True)
+            ], batch_first=True, padding_value=1)
             quats = pad_sequence([
-                matrix_to_quaternion(rotation_matrix(rotation, orthonormal=field.rotation_orthonormal))
-                for field, rotation in zip(fields, rotations, strict=True)
+                matrix_to_quaternion(rotation_matrix(field.rotation.flatten(0, 1).float(),
+                                                     orthonormal=field.rotation_orthonormal))
+                if ready is None else ready.quats
+                for field, ready in zip(fields, ready_list, strict=True)
             ], batch_first=True)
             quats = torch.where(valid[..., None], quats, means.new_tensor((1, 0, 0, 0)))
         opacity = pad_sequence([field.opacity.flatten().float() for field in fields], batch_first=True)

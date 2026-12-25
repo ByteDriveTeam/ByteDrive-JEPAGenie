@@ -15,8 +15,10 @@ from torch.nn import functional as F
 from data.world3d import FOREGROUND_SEMANTIC_NAMES
 
 from .model import PackedGaussianGrid, normalize_latent, normalize_xyz
-from .renderer import render_gaussians, render_packed_gaussian_frames
+from .renderer import render_gaussian_views, render_gaussians, render_packed_gaussian_frames
 from .sparse import flat_index, voxel_coordinates
+
+_DEFAULT_RENDER_GAUSSIANS = render_gaussians
 
 
 _SEMANTIC_NAMES = ("background", *FOREGROUND_SEMANTIC_NAMES)
@@ -243,14 +245,20 @@ def reconstruction_terms(decoded, targets, settings, profile=None, *, training=F
 
     for item, (groups, fields) in enumerate(zip(views_by_frame, fields_by_frame, strict=True)):
         if rendered_views is None:
-            render_groups = tuple(render_gaussians(
-                fields.center, fields.scale, fields.rotation,
-                fields.opacity, fields.color, fields.semantic,
-                group["viewmat"], group["K"], group["rgb"].shape[2], group["rgb"].shape[1],
-                sh_degree=sh_degree, near_plane=near, far_plane=far, backend=backend,
-                rotation_orthonormal=fields.rotation_orthonormal, all_active=True, world_stretch=fields.world_stretch,
-                feature_backend=feature_backend, covariance_backend=covariance_backend,
-            ) for group in groups)
+            if len(groups) > 1 and render_gaussians is _DEFAULT_RENDER_GAUSSIANS:
+                render_groups = render_gaussian_views(
+                    fields, groups, sh_degree=sh_degree, near_plane=near, far_plane=far, backend=backend,
+                    feature_backend=feature_backend, covariance_backend=covariance_backend,
+                )
+            else:
+                render_groups = tuple(render_gaussians(
+                    fields.center, fields.scale, fields.rotation,
+                    fields.opacity, fields.color, fields.semantic,
+                    group["viewmat"], group["K"], group["rgb"].shape[2], group["rgb"].shape[1],
+                    sh_degree=sh_degree, near_plane=near, far_plane=far, backend=backend,
+                    rotation_orthonormal=fields.rotation_orthonormal, all_active=True, world_stretch=fields.world_stretch,
+                    feature_backend=feature_backend, covariance_backend=covariance_backend,
+                ) for group in groups)
         else:
             rendered = rendered_views[item]
             render_groups = rendered if isinstance(rendered, (tuple, list)) else (rendered,)

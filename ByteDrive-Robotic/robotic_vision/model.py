@@ -28,7 +28,7 @@ def group_views(images, image_sizes):
     for index, size in enumerate(image_sizes):
         groups.setdefault(size, []).append(index)
     for indices in groups.values():
-        yield indices, torch.stack([images[index] for index in indices], dim=1)
+        yield tuple(indices), torch.stack([images[index] for index in indices], dim=1)
 
 
 class FrozenDino(nn.Module):
@@ -159,7 +159,7 @@ class VolumeModel(nn.Module):
         if self.compile_encoder and tokens[0][1].is_cuda:
             if self._compiled_encode is None:
                 compiler = self.collector.load("src.training.compile")
-                if compiler.resolve_compile("auto", tokens.device):
+                if compiler.resolve_compile("auto", tokens[0][1].device):
                     self._compiled_encode = compiler.compile_callable(self._encode, dynamic=False)
             if self._compiled_encode is not None:
                 return self._compiled_encode(tokens, K, view, near_far, bounds, image_sizes, active_views=active_views)

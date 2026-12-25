@@ -21,12 +21,14 @@ def require_batched_renderer():
         raise RuntimeError("CUDA 批量 3DGS 渲染需要 gsplat>=1.5.3,<1.6")
 
 
-def _render_group(renderer, fields, views, height, width, settings):
+def _render_group(renderer, fields, views, height, width, settings, *, prepared=None):
     feature_backend = settings.get("gaussian_feature_backend", "torch")
     options = {} if feature_backend == "torch" else {"feature_backend": feature_backend}
     covariance_backend = settings.get("gaussian_covariance_backend", "torch")
     if covariance_backend != "torch":
         options["covariance_backend"] = covariance_backend
+    if prepared is not None:
+        options["prepared"] = prepared
     return renderer.render_gaussian_group(
         fields, views, height, width, sh_degree=settings["sh_degree"],
         near_plane=settings["depth_near_m"], far_plane=settings["depth_far_m"],
@@ -46,9 +48,16 @@ def cuda_reconstruction_terms(collector, losses, decoded, targets, settings, *, 
         rendered.append([None] * len(views))
         for group_index, view in enumerate(views):
             groups.setdefault(view["rgb"].shape[1:3], []).append(((index, group_index), field, view))
+    prepared_fields = None
+    if len(groups) > 1 and hasattr(renderer, "prepare_gsplat_field"):
+        covariance_backend = settings.get("gaussian_covariance_backend", "torch")
+        prepared_fields = [renderer.prepare_gsplat_field(field, covariance_backend=covariance_backend)
+                           for field in decoded.gaussians]
     for (height, width), items in groups.items():
         indices, fields, views = zip(*items, strict=True)
-        images = _render_group(renderer, fields, views, height, width, settings)
+        extra = ({"prepared": [prepared_fields[index] for index, _ in indices]}
+                 if prepared_fields is not None else {})
+        images = _render_group(renderer, fields, views, height, width, settings, **extra)
         for (index, group_index), output in zip(indices, images, strict=True):
             rendered[index][group_index] = output
 
