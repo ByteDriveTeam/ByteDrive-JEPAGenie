@@ -270,7 +270,7 @@ world3d:
     depth_every: 5  # 每隔多少个输出帧采一次同步点云，末帧总会采，默认 10 Hz
   point_spacing_m: 0.0025  # 两种点云的体素去重间距，也是几何表面采样间距
   max_points: 24576  # 两种点云单次采样的最大点数
-  camera_workspace_margin: 0.06  # 固定机位自动取景时，给视锥增加的比例余量
+  camera_workspace_margin: 0.03  # 固定机位自动取景时，给视锥增加的比例余量
   light_intensity: 1.25  # 八方向环境灯的漫反射倍率
   light_fill: 0.44  # 环境补光强度
   finger_force_resolution: [12, 32]  # [H, W]。每臂两块内侧指腹，通道 Fn / Fu / Fv
@@ -334,9 +334,9 @@ world3d:
   # fit_workspace 仅对固定机位生效，自动替换 lookat 和 fovy。clip_workspace 裁掉框外像素。
   # modalities: [] 关闭相机图像存档，仍可在 point_cloud.cameras 中显式选作深度源。
   cameras:
-    overhead: {mount: world, position: [0, 0, 1.40], lookat: [0, 0, 0], up: [0, 1, 0], fovy: 55, width: 848, height: 480, near: 0.01, far: 2.0, every: 5, modalities: [rgb, depth, seg_semantic], fit_workspace: true, clip_workspace: true}
-    front_left: {mount: world, position: [-0.74, -0.93, 0.74], lookat: [0, 0, 0.05], up: [0, 0, 1], fovy: 52, width: 848, height: 480, near: 0.02, far: 2.5, every: 5, modalities: [rgb, depth, seg_semantic], fit_workspace: true, clip_workspace: true}
-    front_right: {mount: world, position: [0.74, -0.93, 0.74], lookat: [0, 0, 0.05], up: [0, 0, 1], fovy: 52, width: 848, height: 480, near: 0.02, far: 2.5, every: 5, modalities: [rgb, depth, seg_semantic], fit_workspace: true, clip_workspace: true}
+    overhead: {mount: world, position: [0, 0, 2.80], lookat: [0, 0, 0.125], up: [0, 1, 0], fovy: 12.68, width: 512, height: 480, near: 0.01, far: 3.0, every: 5, modalities: [rgb, depth, seg_semantic], fit_workspace: true, clip_workspace: true}
+    front_left: {mount: world, position: [-0.85, 0, 2.65], lookat: [0, 0, 0.125], up: [0, 0, 1], fovy: 14.30, width: 448, height: 480, near: 0.02, far: 3.0, every: 5, modalities: [rgb, depth, seg_semantic], fit_workspace: true, clip_workspace: true}
+    front_right: {mount: world, position: [0.85, 0, 2.65], lookat: [0, 0, 0.125], up: [0, 0, 1], fovy: 14.30, width: 448, height: 480, near: 0.02, far: 3.0, every: 5, modalities: [rgb, depth, seg_semantic], fit_workspace: true, clip_workspace: true}
     # 左右腕部使用相同局部机位。从指间上方斜看抓取区，保持夹爪在画面下沿。
     wrist_left: {mount: left, position: [0.111, 0, 0.063], lookat: [0.189, 0, -0.010], up: [0, 0, 1], fovy: 65, width: 848, height: 480, near: 0.008, far: 1.2, every: 5, modalities: [rgb, depth, seg_semantic], fit_workspace: false, clip_workspace: true}
     wrist_right: {mount: right, position: [0.111, 0, 0.063], lookat: [0.189, 0, -0.010], up: [0, 0, 1], fovy: 65, width: 848, height: 480, near: 0.008, far: 1.2, every: 5, modalities: [rgb, depth, seg_semantic], fit_workspace: false, clip_workspace: true}
@@ -457,7 +457,7 @@ world3d_encoder_decoder:
   noise_std: 0.01  # [-1,1] 工作区坐标中的标准差
   latent_noise_max: 0.15  # 解码前注入 latent 的高斯噪声标准差上限（相对体素通道 RMS，重归一化回单位 RMS）；0 关闭
   latent_noise_prob: 0.75  # 训练期对单个样本注入解码前潜空间噪声的概率（其余样本保持严格干净）；0 关闭
-  render_size: [424, 240]  # [宽, 高]；null 表示保持归档原分辨率
+  render_size: [320, 300]  # [宽, 高]；同帧相机原始尺寸一致时可用 null
   render_cameras: []  # 空列表使用帧内全部具 RGB+Depth+Seg 的相机，也可指定子集
   cameras_per_step: 0  # 0 读取全部可用相机，正整数为每训练帧读盘前确定性抽样的相机数
   packed_gaussians: false  # CUDA 重建中以设备帧索引组织高斯

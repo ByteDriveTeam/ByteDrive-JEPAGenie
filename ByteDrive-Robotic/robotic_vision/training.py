@@ -21,13 +21,12 @@ from .checks import require_cuda
 from .collector import bind_collector
 from .config.schema import GS_SH_DEGREE, normalize_supervision
 from .feature_cache import DinoCache, dino_feature_dtype
-from .model import VisionModel
+from .model import VisionModel, group_views, pack_features
 from .rendering import cuda_reconstruction_terms, require_batched_renderer
 
 
 KIND = "robotic_vision"
-VERSION = 5
-INFERENCE_VERSIONS = (4, VERSION)
+VERSION = 6
 TRAINING_OBJECTIVE_VERSION = 2
 METRICS_VERSION = 3
 OCCUPANCY_HEAD_NAMES = ("decoder_level3", "decoder_level2", "decoder_level1", "encoder_aux_level1")
@@ -47,33 +46,30 @@ def _rgb_augmentation(batch, views, device, options):
     return brightness, color_gain, active
 
 
-def _augment_rgb(rgb, options):
-    """对编码 RGB 应用亮度、颜色增益及单腕遮挡掩码。"""
-    brightness, color_gain, active = _rgb_augmentation(*rgb.shape[:2], rgb.device, options)
-    return (rgb * brightness * color_gain).clamp(0, 1), active
-
-
 def _device_rgb(raw_rgb, device):
     return raw_rgb.to(device, non_blocking=True).movedim(-1, 2).float().div_(255)
 
 
-def _encode_dino(dino, raw_rgb, device, precision, augmentation, *, training, cache):
+def _encode_dino(dino, raw_rgb, sizes, device, precision, augmentation, *, training, cache):
     if training and (augmentation["brightness"] or augmentation["color_gain"]):
         cache = None
     active = None
-    if cache is None:
-        rgb = _device_rgb(raw_rgb, device)
-        if training:
-            rgb, active = _augment_rgb(rgb, augmentation)
-        return dino(rgb).to(dino_feature_dtype(precision)), active
     if training:
-        # 即使增益为零也保持两次随机数抽取，确保腕部遮蔽掩码及后续随机流一致。
-        _, _, active = _rgb_augmentation(*raw_rgb.shape[:2], device, augmentation)
-    tokens = cache.encode_missing(
-        dino, raw_rgb, device, precision,
-        lambda missing: _device_rgb(raw_rgb if len(missing) == len(raw_rgb) else raw_rgb[missing], device),
-    )
-    return tokens, active
+        brightness, color_gain, active = _rgb_augmentation(len(raw_rgb[0]), len(raw_rgb), device, augmentation)
+    features = []
+    for indices, images in group_views(raw_rgb, sizes):
+        if cache is None:
+            rgb = _device_rgb(images, device)
+            if training:
+                rgb = (rgb * brightness * color_gain[:, indices]).clamp_(0, 1)
+            tokens = dino(rgb).to(dino_feature_dtype(precision))
+        else:
+            tokens = cache.encode_missing(
+                dino, images, device, precision,
+                lambda missing: _device_rgb(images if len(missing) == len(images) else images[missing], device),
+            )
+        features.append((indices, tokens))
+    return pack_features(features, len(raw_rgb)), active
 
 
 def reconstruction(model, volume, sample, settings, device, *, backend, training=False, predicted=1.0):
@@ -93,6 +89,7 @@ def _reconstruction_group(model, volume, group, settings, device, *, backend, tr
     losses = volume.collector.load("src.model.world3d.encoder_decoder.losses")
     clouds, bounds, views, encoder = group
     raw_rgb = encoder["rgb"]
+    sizes = tuple(image.shape[1:3] for image in raw_rgb)
     bounds = bounds.to(device, non_blocking=True)
     targets = []
     for (xyz, colors), workspace, frames in zip(clouds, bounds, views, strict=True):
@@ -114,12 +111,12 @@ def _reconstruction_group(model, volume, group, settings, device, *, backend, tr
     precision = _compute_precision(settings, device)
     calibration = [encoder[key].to(device, non_blocking=True) for key in ("K", "viewmat", "near_far")]
     with torch.autocast(device.type, dtype=torch.bfloat16, enabled=precision == "bf16"):
-        tokens, active_views = _encode_dino(model.dino, raw_rgb, device, precision, augmentation,
+        tokens, active_views = _encode_dino(model.dino, raw_rgb, sizes, device, precision, augmentation,
                                            training=training, cache=cache)
         gaussian_options = ({"packed_gaussians": True}
                             if backend == "gsplat" and device.type == "cuda"
                             and settings["training"].get("packed_gaussians", False) else {})
-        output = volume(tokens, *calibration, bounds, raw_rgb.shape[2:4], selected,
+        output = volume(tokens, *calibration, bounds, sizes, selected,
                         active_views=active_views, use_truth=use_truth, **gaussian_options)
 
     supervision = {**settings["supervision"], "sh_degree": GS_SH_DEGREE}
@@ -310,8 +307,8 @@ def _fingerprint(settings):
 
 def _load(path):
     state = torch.load(path, map_location="cpu", weights_only=True)
-    if state.get("kind") != KIND or state.get("version") not in INFERENCE_VERSIONS:
-        raise ValueError("检查点与 ByteDrive-Robotic 视觉模型版本不匹配")
+    if state.get("kind") != KIND or state.get("version") != VERSION:
+        raise ValueError(f"ByteDrive-Robotic 视觉模型需要 v{VERSION} 检查点，请使用新采集数据训练")
     settings = state["settings"]
     settings["supervision"] = normalize_supervision(settings["supervision"])
     return state
@@ -563,7 +560,7 @@ def validate(checkpoint, *, data=None, collector_root=None, dino_weights=None, s
     if state["encoder"] != encoder:
         raise ValueError("验证使用的 DINO 权重与检查点不匹配")
     device = torch.device("cuda")
-    model = VisionModel(settings, anisotropic_voxel_scale=state["version"] >= 5, device=device)
+    model = VisionModel(settings, device=device)
     model.volume.load_state_dict(state["model"])
     cache = DinoCache(dino_cache_dir, encoder) if dino_cache_dir is not None else None
     loader = ArchiveLoader(entries, settings, device, training=False)

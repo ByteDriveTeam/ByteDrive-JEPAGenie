@@ -34,9 +34,9 @@ from robotic_vision.batches import ArchiveLoader, collate_frames
 from robotic_vision.collector import bind_collector
 from robotic_vision.config import ROOT, load_config
 from robotic_vision.feature_cache import DinoCache
-from robotic_vision.model import VisionModel, VolumeModel
+from robotic_vision.model import FrozenDino, VisionModel, VolumeModel
 from robotic_vision.rendering import _render_group, require_batched_renderer
-from robotic_vision.training import (METRICS_VERSION, _augment_rgb, _epoch, _fingerprint, _MetricSums,
+from robotic_vision.training import (METRICS_VERSION, VERSION, _epoch, _fingerprint, _MetricSums, _rgb_augmentation,
                                      _occupancy_counts, _occupancy_rates, _reconstruction_group, _recover_weights,
                                      _summarize, _train, _validation_entries, reconstruction, validate)
 
@@ -49,7 +49,7 @@ class FixtureDino(nn.Module):
         return F.adaptive_avg_pool2d(gray.flatten(0, 1), (2, 2)).unflatten(0, rgb.shape[:2]).expand(-1, -1, 384, -1, -1)
 
 
-def write_archive(path, *, seed, missing_seg=False, size=(32, 24), frames=1):
+def write_archive(path, *, seed, missing_seg=False, size=(32, 24), frames=1, sizes=None):
     collector = bind_collector(load_config()["collector_root"])
     options = collector.load("config").load_config()["storage"]["numeric_export"]
     ArrayArchiveWriter = collector.load("data").ArrayArchiveWriter
@@ -58,8 +58,8 @@ def write_archive(path, *, seed, missing_seg=False, size=(32, 24), frames=1):
     arrays = {"point_cloud/xyz": np.array([[0, 0, 0.05], [0.08, 0, 0.05]], dtype=np.float32),
               "point_cloud/color": np.full((2, 3), 100, dtype=np.uint8)}
     calibration = {}
-    width, height = size
     for index, camera in enumerate((*REQUIRED_CAMERAS, "extra", "preview")):
+        width, height = (sizes or {}).get(camera, size)
         K = [[28, 0, (width - 1) / 2], [0, 28, (height - 1) / 2], [0, 0, 1]]
         calibration[camera] = {"width": width, "height": height, "K": K,
                                "camera_to_world_R": np.eye(3).tolist(),
@@ -207,14 +207,14 @@ class VisionTest(unittest.TestCase):
         torch.testing.assert_close(coords[0, :2, 0], torch.tensor([[8., 8.], [16., 8.]]))
         self.assertEqual(valid.flatten().tolist(), [True, True, False])
         query = (50 + 10 * torch.randn(1, 1, 8)).to(torch.bfloat16).requires_grad_()
-        attention = CalibratedAttention(8, self.settings["model"]["offset_fraction"])
+        attention = CalibratedAttention(8, self.settings["model"]["offset_fractions"])
         features = torch.randn(1, 3, 8, 2, 2)
         with (
             torch.autocast("cpu", dtype=torch.bfloat16),
             patch.object(attention.offsets, "forward", wraps=attention.offsets.forward) as offset,
             patch.object(attention.scores, "forward", wraps=attention.scores.forward) as score,
         ):
-            result = attention(query, features, coords, valid & False, geometry, (24, 32))
+            result = attention(query, features, coords, valid & False, geometry, ((24, 32),) * 3)
         projected = offset.call_args.args[0]
         self.assertIs(projected, score.call_args.args[0])
         torch.testing.assert_close(projected, F.layer_norm(query.float(), (8,)).to(query.dtype))
@@ -223,7 +223,7 @@ class VisionTest(unittest.TestCase):
         torch.testing.assert_close(query.grad, torch.ones_like(query))
 
     def test_sampling_grid_scales_with_native_resolution(self):
-        attention = CalibratedAttention(8, self.settings["model"]["offset_fraction"])
+        attention = CalibratedAttention(8, self.settings["model"]["offset_fractions"])
         query = torch.zeros(1, 1, 8)
         geometry = torch.zeros(1, 3, 1, 13)
         depth_valid = torch.ones(1, 3, 1, dtype=torch.bool)
@@ -231,18 +231,57 @@ class VisionTest(unittest.TestCase):
         with patch("robotic_vision.attention.F.grid_sample", wraps=F.grid_sample) as sample:
             for scale in (1, 2):
                 pixels = torch.tensor([[[[30., 22.]]]]).expand(1, 3, 1, 2) * scale
-                field = torch.randn(1, 3, 8, 3 * scale, 4 * scale)
-                attention(query, field, pixels, depth_valid, geometry, (48 * scale, 64 * scale))
+                field = torch.randn(1, 3, 8, 6 * scale, 8 * scale)
+                attention(query, field, pixels, depth_valid, geometry, ((48 * scale, 64 * scale),) * 3)
                 grids.append(sample.call_args.args[1])
             native_edge = torch.tensor([[[[49., 33.]]]]).expand(1, 3, 1, 2)
             with torch.no_grad():
                 attention.offsets.bias.zero_()
-            result = attention(query, torch.ones(1, 3, 8, 3, 4), native_edge, depth_valid, geometry, (33, 49))
+            result = attention(query, torch.ones(1, 3, 8, 3, 4), native_edge, depth_valid, geometry, ((33, 49),) * 3)
             torch.testing.assert_close(result, query, atol=0, rtol=0)
         torch.testing.assert_close(grids[0], grids[1])
 
+    def test_sampling_uses_dense_patch_centers_and_per_view_bounds(self):
+        attention = CalibratedAttention(8, self.settings["model"]["offset_fractions"])
+        query = torch.zeros(1, 1, 8)
+        features = torch.zeros(1, 3, 8, 60, 106)
+        pixels = torch.tensor([[[[400., 240.]], [[400., 240.]], [[512., 240.]]]])
+        valid = torch.ones(1, 3, 1, dtype=torch.bool)
+        geometry = torch.zeros(1, 3, 1, 13)
+        with patch("robotic_vision.attention.F.grid_sample", wraps=F.grid_sample) as sample:
+            attention(query, features, pixels, valid, geometry, ((480, 848), (480, 848), (480, 512)))
+        grid = sample.call_args.args[1].reshape(1, 3, 4, 1, 4, 2)
+        xy = (grid + 1) * torch.tensor([848, 480]) / 2
+        torch.testing.assert_close(xy[0, 0, 0, 0], torch.tensor([[392., 240.], [408., 240.],
+                                                               [400., 232.], [400., 248.]]))
+        self.assertAlmostEqual(xy[0, 2, 0, 0, 0, 0].item(), 512 - 8.768434, places=3)
+        self.assertTrue((grid[0, 2, 0, 0, 1:] == -2).all())
+
+    def test_frozen_dino_interleaves_actual_stride_eight_patches(self):
+        class PatchBackbone(nn.Module):
+            config = SimpleNamespace(patch_size=16, hidden_size=384, num_register_tokens=4, use_gated_mlp=True)
+
+            def __init__(self):
+                super().__init__()
+                self.weight = nn.Parameter(torch.ones(1))
+
+            def forward(self, pixel_values):
+                patches = F.avg_pool2d(pixel_values[:, :1], 16).flatten(2).transpose(1, 2)
+                markers = patches.new_zeros(patches.shape[0], 5, 1)
+                return SimpleNamespace(last_hidden_state=torch.cat((markers, patches), dim=1).expand(-1, -1, 384))
+
+        with patch("transformers.DINOv3ViTModel.from_pretrained", return_value=PatchBackbone()):
+            model = FrozenDino(self.settings["dino_weights"])
+        rgb = torch.rand(1, 2, 3, 33, 49)
+        normalized = (rgb.flatten(0, 1) - model.mean) / model.std
+        padded = F.pad(normalized[:, :1], (4, 19, 4, 19))
+        expected = F.avg_pool2d(padded, 16, stride=8).unflatten(0, (1, 2))
+        features = model(rgb)
+        self.assertEqual(features.shape, (1, 2, 384, 6, 8))
+        torch.testing.assert_close(features[:, :, :1], expected)
+
     def test_joint_attention_bias_and_wrist_mask(self):
-        attention = CalibratedAttention(8, self.settings["model"]["offset_fraction"])
+        attention = CalibratedAttention(8, self.settings["model"]["offset_fractions"])
         with torch.no_grad():
             attention.offsets.bias.zero_()
             attention.bias_query.weight.zero_()
@@ -256,27 +295,29 @@ class VisionTest(unittest.TestCase):
         query = torch.zeros(1, 1, 8)
         pixels = torch.full((1, 3, 1, 2), 8.)
         depth_valid = torch.ones(1, 3, 1, dtype=torch.bool)
-        field = torch.zeros(1, 3, 8, 1, 1)
+        field = torch.zeros(1, 3, 8, 2, 2)
         field[0, 0, 0] = 1
         geometry = torch.zeros(1, 3, 1, 13)
-        baseline = attention(query, field, pixels, depth_valid, geometry, (16, 16))
+        baseline = attention(query, field, pixels, depth_valid, geometry, ((16, 16),) * 3)
         geometry[0, 0, 0, -1] = 1
-        preferred = attention(query, field, pixels, depth_valid, geometry, (16, 16))
+        preferred = attention(query, field, pixels, depth_valid, geometry, ((16, 16),) * 3)
         self.assertGreater(preferred[0, 0, 0].item(), baseline[0, 0, 0].item())
-        swapped = attention(query, field.flip(1), pixels, depth_valid, geometry, (16, 16))
+        swapped = attention(query, field.flip(1), pixels, depth_valid, geometry, ((16, 16),) * 3)
         torch.testing.assert_close(swapped, baseline)
         active = torch.tensor([[False, True, True]])
-        masked = attention(query, field, pixels, depth_valid, geometry, (16, 16), active)
+        masked = attention(query, field, pixels, depth_valid, geometry, ((16, 16),) * 3, active)
         torch.testing.assert_close(masked, query, atol=0, rtol=0)
 
     def test_augmentation_gain_and_single_wrist_dropout(self):
         rgb = torch.full((12, 3, 3, 2, 2), 0.5)
-        common, active = _augment_rgb(rgb, {"brightness": 0.2, "color_gain": 0., "wrist_dropout": 1.})
+        brightness, gain, active = _rgb_augmentation(12, 3, rgb.device, {"brightness": 0.2, "color_gain": 0., "wrist_dropout": 1.})
+        common = rgb * brightness * gain
         torch.testing.assert_close(common, common[:, :1, :1].expand_as(common))
         self.assertTrue(active[:, 2].all())
         self.assertTrue((active.sum(dim=1) == 2).all())
         self.assertTrue(((common >= 0.4) & (common <= 0.6)).all())
-        color, active = _augment_rgb(rgb, {"brightness": 0., "color_gain": 0.05, "wrist_dropout": 0.})
+        brightness, gain, active = _rgb_augmentation(12, 3, rgb.device, {"brightness": 0., "color_gain": 0.05, "wrist_dropout": 0.})
+        color = rgb * brightness * gain
         self.assertTrue(active.all())
         self.assertGreater(color[0, :, :, 0, 0].std().item(), 0)
         self.assertTrue(((color >= 0.475) & (color <= 0.525)).all())
@@ -293,7 +334,7 @@ class VisionTest(unittest.TestCase):
         levels = torch.tensor([0., 1e-6, 1., 20.]).view(1, 1, 2, 2, 1)
         channels = torch.linspace(-2, 2, 16).view(1, 16, 1, 1, 1)
         raw = (levels * channels).to(torch.bfloat16).requires_grad_()
-        rgb = torch.rand(1, 3, 3, 32, 32)
+        rgb = (torch.rand(1, 3, 32, 32), torch.rand(1, 3, 32, 32), torch.rand(1, 3, 24, 16))
         K = torch.tensor([[[[32., 0., 16.], [0., 32., 16.], [0., 0., 1.]]]]).expand(-1, 3, -1, -1)
         view = torch.eye(4).view(1, 1, 4, 4).expand(-1, 3, -1, -1)
         near_far = torch.tensor([[[0.01, 3.0]]]).expand(-1, 3, -1)
@@ -349,7 +390,7 @@ class VisionTest(unittest.TestCase):
         names = ("volume.centers1", "volume.centers2", "dino.mean", "dino.std")
         original = {name: model.get_buffer(name).clone() for name in names}
         self.assertTrue(set(names).isdisjoint(model.state_dict()))
-        rgb = torch.rand(1, 3, 3, 33, 49)
+        rgb = tuple(torch.rand(1, 3, 33, width) for width in (49, 49, 40))
         K = torch.tensor([[[[30., 0., 24.5], [0., 30., 16.5], [0., 0., 1.]]]]).expand(-1, 3, -1, -1)
         view = torch.eye(4).view(1, 1, 4, 4).expand(-1, 3, -1, -1)
         near_far = torch.tensor([[[0.01, 3.0]]]).expand(-1, 3, -1)
@@ -404,7 +445,7 @@ class VisionTest(unittest.TestCase):
         root = settings["collector_root"]
         with TemporaryDirectory() as directory:
             directory = Path(directory)
-            write_archive(directory / "one.h5", seed=1)
+            write_archive(directory / "one.h5", seed=1, sizes={"overhead": (24, 24)})
             write_archive(directory / "two.h5", seed=2)
             write_archive(directory / "partial_modalities.h5", seed=3, missing_seg=True)
             entries, counts = discover(directory, root)
@@ -423,8 +464,8 @@ class VisionTest(unittest.TestCase):
                 dataset.close()
         _, _, _, views, encoder = sample
         self.assertEqual(views["rgb"].shape, (6, 12, 16, 3))
-        self.assertEqual(encoder["rgb"].shape, (3, 24, 32, 3))
-        np.testing.assert_allclose(encoder["rgb"][:, 0, 0, 0], [40, 64, 88], atol=1, rtol=0)
+        self.assertEqual(tuple(image.shape for image in encoder["rgb"]), ((24, 32, 3), (24, 32, 3), (24, 24, 3)))
+        np.testing.assert_allclose([image[0, 0, 0] for image in encoder["rgb"]], [40, 64, 88], atol=1, rtol=0)
         np.testing.assert_allclose(encoder["K"][0], [[28, 0, 16], [0, 28, 12], [0, 0, 1]])
         model = nn.Module()
         model.dino = FixtureDino()
@@ -439,7 +480,7 @@ class VisionTest(unittest.TestCase):
             terms, metrics = reconstruction(model, volume, sample, settings, torch.device("cpu"),
                                             backend="torch", training=True, predicted=0)
         torch.testing.assert_close(render.call_args.args[1][0].views["rgb"], torch.from_numpy(views["rgb"]).float() / 255)
-        self.assertEqual(dino.call_args.args[0].shape, (1, 3, 3, 24, 32))
+        self.assertEqual([call.args[0].shape for call in dino.call_args_list], [(1, 2, 3, 24, 32), (1, 1, 3, 24, 24)])
         self.assertEqual((len(raster.call_args.args[6]), *raster.call_args.args[8:10]), (6, 16, 12))
         self.assertTrue(raster.call_args.kwargs["all_active"])
         self.assertTrue(raster.call_args.kwargs["rotation_orthonormal"])
@@ -483,7 +524,8 @@ class VisionTest(unittest.TestCase):
         size = settings["training"]["render_size"]
         with TemporaryDirectory() as directory:
             path = Path(directory) / "native.h5"
-            write_archive(path, seed=1, size=(848, 480))
+            write_archive(path, seed=1, size=(848, 480),
+                          sizes={"overhead": (512, 480), "front_left": (448, 480), "front_right": (448, 480)})
             entries, _ = discover(path, root)
             dataset = ArchiveDataset(entries, root, open_files=1, render_size=size)
             try:
@@ -493,10 +535,11 @@ class VisionTest(unittest.TestCase):
             with ViewCloudFrames(entries, render_size=size) as reference:
                 for name, array in reference[0][3].items():
                     np.testing.assert_array_equal(views[name], array)
-        self.assertEqual(encoder["rgb"].shape, (3, 480, 848, 3))
-        self.assertEqual(views["rgb"].shape, (6, 240, 424, 3))
+        self.assertEqual(tuple(image.shape for image in encoder["rgb"]),
+                         ((480, 848, 3), (480, 848, 3), (480, 512, 3)))
+        self.assertEqual(views["rgb"].shape, (6, 300, 320, 3))
         np.testing.assert_allclose(encoder["K"][0], [[28, 0, 424], [0, 28, 240], [0, 0, 1]])
-        np.testing.assert_allclose(views["K"][4], [[14, 0, 212], [0, 14, 120], [0, 0, 1]])
+        np.testing.assert_allclose(views["K"][4], [[28 * 320 / 848, 0, 160], [0, 17.5, 150], [0, 0, 1]])
 
     def test_single_read_keeps_native_and_rendered_views(self):
         collector = self.settings["collector_root"]
@@ -719,7 +762,7 @@ class VisionTest(unittest.TestCase):
             restored.add({"changed": torch.tensor(1.), "depth": torch.tensor(1.)}, 1, per_frame[0])
 
     def test_validation_precision_matches_checkpoint_or_explicit_override(self):
-        state = {"version": 5, "settings": deepcopy(self.settings), "model": {}, "progress": {}, "encoder": {}}
+        state = {"version": VERSION, "settings": deepcopy(self.settings), "model": {}, "progress": {}, "encoder": {}}
         state["settings"]["training"]["precision"] = "bf16"
         with (
             patch("robotic_vision.training._load", side_effect=lambda path: deepcopy(state)),
@@ -736,10 +779,7 @@ class VisionTest(unittest.TestCase):
             for override, expected in ((None, "bf16"), ("fp32", "fp32")):
                 self.assertEqual(validate("weights.pt", precision=override)["precision"], expected)
                 require.assert_called_with(expected)
-                self.assertTrue(build.call_args.kwargs["anisotropic_voxel_scale"])
-            state["version"] = 4
-            validate("legacy.pt")
-            self.assertFalse(build.call_args.kwargs["anisotropic_voxel_scale"])
+                self.assertEqual(build.call_args.kwargs["device"], torch.device("cuda"))
 
     def test_dino_cache_uses_bf16_storage_and_separate_precision_keys(self):
         raw = torch.arange(24, dtype=torch.uint8).view(2, 3, 2, 2)
@@ -793,7 +833,7 @@ class VisionTest(unittest.TestCase):
     def test_gaussian_opacity_uses_3dws_range_and_soft_bound_penalty(self):
         options = self.settings["supervision"]
         volume = VolumeModel({"channels": [4, 4, 4], "level1_size": [4, 4, 4],
-                              "offset_fraction": self.settings["model"]["offset_fraction"]},
+                              "offset_fractions": self.settings["model"]["offset_fractions"]},
                              options, self.settings["collector_root"])
         features = torch.zeros(1, 4, *volume.sizes[0])
         bounds = torch.tensor([[[0., 0., 0.], [1., 1., 1.]]])
@@ -1012,7 +1052,7 @@ class VisionTest(unittest.TestCase):
         with TemporaryDirectory() as directory:
             root = Path(directory)
             write_archive(root / "one.h5", seed=1, frames=2)
-            write_archive(root / "two.h5", seed=2, size=(48, 32))
+            write_archive(root / "two.h5", seed=2, size=(48, 32), sizes={"overhead": (32, 32)})
             entries, _ = discover(root, settings["collector_root"])
             loader = ArchiveLoader(entries, settings, device, training=False)
             try:
@@ -1036,25 +1076,26 @@ class VisionTest(unittest.TestCase):
                 for group in first:
                     _reconstruction_group(model, volume, group, settings, device, backend="torch",
                                           training=False, predicted=1, cache=cache)
-                self.assertEqual([call.args[0].shape[0] for call in encode.call_args_list], [2, 1])
+                self.assertEqual([call.args[0].shape[:2] for call in encode.call_args_list], [(2, 3), (1, 2), (1, 1)])
                 self.assertEqual([call.args[0].shape[0] for call in forward.call_args_list], [2, 1])
                 self.assertTrue(all(call.args[0].dtype == torch.bfloat16 for call in forward.call_args_list))
-                _reconstruction_group(model, volume, first[0], settings, device, backend="torch",
-                                      training=False, predicted=1, cache=cache)
-                self.assertEqual(encode.call_count, 2)
+                for group in first:
+                    _reconstruction_group(model, volume, group, settings, device, backend="torch",
+                                          training=False, predicted=1, cache=cache)
+                self.assertEqual(encode.call_count, 3)
                 _reconstruction_group(model, volume, first[0], settings, device, backend="torch",
                                       training=True, predicted=0.5, cache=cache)
-                self.assertEqual(encode.call_count, 3)
+                self.assertEqual(encode.call_count, 4)
                 self.assertEqual(forward.call_args.kwargs["use_truth"].shape, (2,))
                 self.assertEqual(forward.call_args.args[0].dtype, torch.bfloat16)
                 settings["training"]["augmentation"].update(brightness=0., color_gain=0.)
                 _reconstruction_group(model, volume, first[0], settings, device, backend="torch",
                                       training=True, predicted=0, cache=cache)
-                self.assertEqual(encode.call_count, 3)
+                self.assertEqual(encode.call_count, 4)
                 different_weights = DinoCache(root / "cache", {"weights": "different"})
                 _reconstruction_group(model, volume, first[0], settings, device, backend="torch",
                                       training=False, predicted=1, cache=different_weights)
-                self.assertEqual(encode.call_count, 4)
+                self.assertEqual(encode.call_count, 5)
 
     def test_resume_from_step_with_accumulation_tail(self):
         settings = deepcopy(self.settings)
@@ -1350,7 +1391,7 @@ class VisionTest(unittest.TestCase):
 
     def test_calibrated_attention_cpu_fallback_for_cuda_backends(self):
         torch.manual_seed(0)
-        ref = CalibratedAttention(16, 0.1, backend="torch")
+        ref = CalibratedAttention(16, (0.1,) * 3, backend="torch")
         tokens = torch.randn(1, 3, 16, 4, 4)
         grid = torch.rand(1, 5, 3)
         bounds = torch.tensor([[[-0.4, -0.4, 0.0], [0.4, 0.4, 0.4]]])
@@ -1359,11 +1400,11 @@ class VisionTest(unittest.TestCase):
         near_far = torch.tensor([[[0.01, 3.0]]]).expand(1, 3, 2)
         pixels, in_depth, geometry = project_centers(grid, K, view, near_far, bounds)
         query = torch.randn(1, 5, 16)
-        ref_out = ref(query, tokens, pixels, in_depth, geometry, (64, 64))
+        ref_out = ref(query, tokens, pixels, in_depth, geometry, ((64, 64),) * 3)
         for backend in ("cuda", "cuda_fused"):
-            alt = CalibratedAttention(16, 0.1, backend=backend)
+            alt = CalibratedAttention(16, (0.1,) * 3, backend=backend)
             alt.load_state_dict(ref.state_dict())
-            got = alt(query, tokens, pixels, in_depth, geometry, (64, 64))
+            got = alt(query, tokens, pixels, in_depth, geometry, ((64, 64),) * 3)
             torch.testing.assert_close(got, ref_out, rtol=0, atol=0)
 
     def test_archive_loader_validation_workers_and_validate_num_workers(self):

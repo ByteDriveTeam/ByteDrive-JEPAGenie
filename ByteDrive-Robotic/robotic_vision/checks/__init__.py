@@ -3,12 +3,19 @@
 
 def validate_inputs(rgb, K, world_to_camera, near_far, bounds):
     """检查公开图像编码接口的批次、相机轴和设备。"""
-    if rgb.ndim != 5 or rgb.shape[1:3] != (3, 3) or min(rgb.shape) < 1 or not rgb.is_floating_point():
-        raise ValueError("RGB 应为 [B,3,3,H,W] 浮点张量，视角顺序是左腕、右腕、顶部")
-    batch = rgb.shape[0]
+    import torch
+
+    if not isinstance(rgb, (tuple, list)) or len(rgb) != 3 or any(
+            not isinstance(image, torch.Tensor) or image.ndim != 4 or image.shape[1] != 3
+            or min(image.shape) < 1 or not image.is_floating_point() for image in rgb):
+        raise ValueError("RGB 应为三个 [B,3,H,W] 浮点张量，视角顺序是左腕、右腕、顶视")
+    batch = rgb[0].shape[0]
+    device = rgb[0].device
+    if any(image.shape[0] != batch or image.device != device for image in rgb):
+        raise ValueError("三路 RGB 须使用相同的批次大小和设备")
     fields = ((K, (batch, 3, 3, 3)), (world_to_camera, (batch, 3, 4, 4)),
               (near_far, (batch, 3, 2)), (bounds, (batch, 2, 3)))
-    if any(item.shape != shape or item.device != rgb.device or not item.is_floating_point()
+    if any(item.shape != shape or item.device != device or not item.is_floating_point()
            for item, shape in fields):
         raise ValueError("标定和工作区须使用与 RGB 匹配的批次、形状、设备以及浮点类型")
 

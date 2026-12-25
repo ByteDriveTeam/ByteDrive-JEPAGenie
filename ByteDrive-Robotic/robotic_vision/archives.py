@@ -22,7 +22,7 @@ ARCHIVE_INDEX = project_path("output/cache/archive-index")
 def discover(path, collector_root, *, cache_dir=None, refresh=False):
     """返回合格回合索引和不合格模态统计。"""
     index = bind_collector(collector_root).load("data.world3d.view_index")
-    entries, counts = index.scan_view_episodes(path, REQUIRED_CAMERAS, include_extra=True, same_size=True,
+    entries, counts = index.scan_view_episodes(path, REQUIRED_CAMERAS, include_extra=True,
                                                strict_cloud_pair=False, cache_dir=cache_dir, refresh=refresh)
     for entry in entries:
         del entry["mtime_ns"]

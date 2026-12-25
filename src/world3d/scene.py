@@ -114,16 +114,29 @@ def environment_lights(settings):
 
 
 def fit_workspace_camera(camera,workspace,margin):
-    """保持安装位置，以任务盒的八角点求包含工作区的透视视角。"""
+    """在八角点全部入镜的条件下选取更紧凑的相机朝向和视场。"""
+    position=np.asarray(camera['position'])
     center=np.mean(workspace,axis=0)
-    rotation=camera_frame(camera['position'],center,camera['up'])
+    rotation=camera_frame(position,center,camera['up'])
     corners=np.array(list(product(*zip(*workspace))))
-    coordinates=(corners-np.asarray(camera['position']))@rotation
+    relative=corners-position
+    coordinates=relative@rotation
     forward=-coordinates[:,2]
     if np.any(forward<=0):
         raise ValueError('相机无法覆盖工作区：有角点位于相机平面上或后方')
-    tangent=np.max(np.abs(coordinates[:,:2])/forward[:,None],axis=0)
-    half_angle=np.arctan(max(tangent[1],tangent[0]*camera['height']/camera['width'])*(1+margin))
+    aspect=np.array([camera['width']/camera['height'],1.0])
+    slopes=coordinates[:,:2]/forward[:,None]
+    required=np.max(np.abs(slopes)/aspect)
+    angles=np.arctan(slopes)
+    # 在角度域居中，避免透视使近端角点占用过多边距。
+    aim=np.tan((angles.min(axis=0)+angles.max(axis=0))*0.5)
+    candidate=position+rotation@np.r_[aim,-1.0]
+    centered=relative@camera_frame(position,candidate,camera['up'])
+    if np.all(centered[:,2]<0):
+        centered_required=np.max(np.abs(centered[:,:2]/centered[:,2,None])/aspect)
+        if centered_required<required:
+            center,required=candidate,centered_required
+    half_angle=np.arctan(required*(1+margin))
     return {**camera,'lookat':center.tolist(),'fovy':float(np.rad2deg(2*half_angle))}
 
 

@@ -3,7 +3,7 @@
 模块: robotic_vision/model.py
 依赖: torch, transformers, ByteDrive-JEPAGenie
 读取配置: model, supervision, collector_root, dino_weights
-对外接口: FrozenDino, VolumeModel, VisionModel
+对外接口: FrozenDino, VolumeModel, VisionModel, group_views, pack_features
 """
 
 import math
@@ -12,13 +12,35 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-from .attention import CalibratedAttention, FP32LayerNorm, project_centers
+from .attention import DINO_FEATURE_STRIDE, CalibratedAttention, FP32LayerNorm, project_centers
 from .checks import require_cuda_bf16, validate_inputs
 from .collector import bind_collector
 from .config.schema import GS_OCTANTS, GS_SEMANTIC_CLASSES, GS_SH_DEGREE
 
 
 _ENCODER_DECODER = "src.model.world3d.encoder_decoder"
+_DINO_PATCH_SIZE = 16
+
+
+def group_views(images, image_sizes):
+    """把同尺寸原图按视角堆叠，供冻结 DINO 批量前向。"""
+    groups = {}
+    for index, size in enumerate(image_sizes):
+        groups.setdefault(size, []).append(index)
+    for indices in groups.values():
+        yield indices, torch.stack([images[index] for index in indices], dim=1)
+
+
+def pack_features(groups, count):
+    """恢复视角顺序并在特征图右下侧补齐，保留原图坐标原点。"""
+    views = [None] * count
+    for indices, tokens in groups:
+        for index, token in zip(indices, tokens.unbind(1), strict=True):
+            views[index] = token
+    height = max(view.shape[-2] for view in views)
+    width = max(view.shape[-1] for view in views)
+    return torch.stack([F.pad(view, (0, width - view.shape[-1], 0, height - view.shape[-2]))
+                        for view in views], dim=1)
 
 
 class FrozenDino(nn.Module):
@@ -30,7 +52,8 @@ class FrozenDino(nn.Module):
 
         self.backbone = DINOv3ViTModel.from_pretrained(path, local_files_only=True).requires_grad_(False)
         config = self.backbone.config
-        if (config.patch_size, config.hidden_size, config.num_register_tokens, config.use_gated_mlp) != (16, 384, 4, True):
+        if (config.patch_size, config.hidden_size, config.num_register_tokens, config.use_gated_mlp) != (
+                _DINO_PATCH_SIZE, 384, 4, True):
             raise ValueError("需要本地 DINOv3 ViT-S/16+ 权重")
         self._init_image_stats(next(self.backbone.parameters()).device)
         self.eval()
@@ -52,21 +75,31 @@ class FrozenDino(nn.Module):
 
     @torch.no_grad()
     def forward(self, rgb):
+        """交织四组错位的 16 像素 patch，特征中心以 8 像素间隔排列。"""
         batch, views, _, height, width = rgb.shape
         images = (rgb.float().flatten(0, 1) - self.mean) / self.std
-        images = F.pad(images, (0, (-width) % 16, 0, (-height) % 16))
+        patch_size = _DINO_PATCH_SIZE
+        images = F.pad(images, (0, (-width) % patch_size, 0, (-height) % patch_size))
+        height, width = images.shape[-2:]
+        stride = DINO_FEATURE_STRIDE
+        pad = (patch_size - stride) // 2
+        images = F.pad(images, (pad, pad, pad, pad))
         weight_dtype = next(self.backbone.parameters()).dtype
-        tokens = self.backbone(pixel_values=images.to(weight_dtype)).last_hidden_state[:, 5:]
-        patch_h, patch_w = images.shape[-2] // 16, images.shape[-1] // 16
-        return tokens.transpose(1, 2).reshape(batch, views, 384, patch_h, patch_w)
+        phases = []
+        for dy in (0, stride):
+            for dx in (0, stride):
+                crop = images[..., dy:dy + height, dx:dx + width].contiguous().to(weight_dtype)
+                phases.append(self.backbone(pixel_values=crop).last_hidden_state[:, 5:])
+        patch_h, patch_w = height // patch_size, width // patch_size
+        tokens = torch.stack(phases, dim=1).reshape(batch, views, 2, 2, patch_h, patch_w, 384)
+        return tokens.permute(0, 1, 6, 4, 2, 5, 3).reshape(batch, views, 384, patch_h * 2, patch_w * 2)
 
 
 class VolumeModel(nn.Module):
     """三轮 Level 2 查询、Level 3 bottleneck 以及两级解码器。"""
 
-    def __init__(self, model, supervision, collector_root, *, anisotropic_voxel_scale=True):
+    def __init__(self, model, supervision, collector_root):
         super().__init__()
-        self.anisotropic_voxel_scale = anisotropic_voxel_scale
         self.collector = bind_collector(collector_root)
         self.compile_encoder = model.get("compile_encoder", False)
         self._compiled_encode = None
@@ -79,7 +112,7 @@ class VolumeModel(nn.Module):
         self.query = nn.Parameter(torch.empty(math.prod(self.sizes[1]), c2))
         nn.init.normal_(self.query, std=0.02)
         self.attention = nn.ModuleList(
-            CalibratedAttention(c2, model["offset_fraction"], backend=model.get("attention_backend", "torch"))
+            CalibratedAttention(c2, model["offset_fractions"], backend=model.get("attention_backend", "torch"))
             for _ in range(3)
         )
         self.refine_queries = nn.ModuleList(nn.Sequential(*(DenseBlock(c2, 4, 3) for _ in range(3)))
@@ -123,7 +156,7 @@ class VolumeModel(nn.Module):
         self._init_centers()
         return self
 
-    def encode(self, tokens, K, view, near_far, bounds, image_size, *, active_views=None):
+    def encode(self, tokens, K, view, near_far, bounds, image_sizes, *, active_views=None):
         """返回用于辅助 Occ 的 Level 2 特征和用于解码与控制的 Level 3 特征。"""
         if self.compile_encoder and tokens.is_cuda:
             if self._compiled_encode is None:
@@ -131,10 +164,10 @@ class VolumeModel(nn.Module):
                 if compiler.resolve_compile("auto", tokens.device):
                     self._compiled_encode = compiler.compile_callable(self._encode, dynamic=False)
             if self._compiled_encode is not None:
-                return self._compiled_encode(tokens, K, view, near_far, bounds, image_size, active_views=active_views)
-        return self._encode(tokens, K, view, near_far, bounds, image_size, active_views=active_views)
+                return self._compiled_encode(tokens, K, view, near_far, bounds, image_sizes, active_views=active_views)
+        return self._encode(tokens, K, view, near_far, bounds, image_sizes, active_views=active_views)
 
-    def _encode(self, tokens, K, view, near_far, bounds, image_size, *, active_views):
+    def _encode(self, tokens, K, view, near_far, bounds, image_sizes, *, active_views):
         normalize_latent = self.collector.load(_ENCODER_DECODER).normalize_latent
 
         batch, views = tokens.shape[:2]
@@ -144,7 +177,7 @@ class VolumeModel(nn.Module):
         pixels, in_depth, geometry = project_centers(self.centers2, K, view, near_far, bounds)
         query = self.query.to(values.dtype).unsqueeze(0).expand(batch, -1, -1)
         for attention, refine in zip(self.attention, self.refine_queries, strict=True):
-            query = attention(query, values, pixels, in_depth, geometry, image_size, active_views)
+            query = attention(query, values, pixels, in_depth, geometry, image_sizes, active_views)
             level2 = refine(query.transpose(1, 2).unflatten(-1, self.sizes[1]).contiguous())
             query = level2.flatten(2).transpose(1, 2)
         level3 = self.level3(self.down(level2))
@@ -174,19 +207,17 @@ class VolumeModel(nn.Module):
             semantic_start = 13 + self.sh_count * 3
             color = raw[..., 13:semantic_start].unflatten(-1, (self.sh_count, 3))
             semantic = raw[..., semantic_start:].softmax(-1)
-            stretch = (geometry.voxel_scales(bounds.float(), self.sizes[0])[frame, None]
-                       if self.anisotropic_voxel_scale else None)
+            stretch = geometry.voxel_scales(bounds.float(), self.sizes[0])[frame, None]
             fields = (center, scale, rotation, opacity, color, semantic)
             if not hasattr(geometry, "PackedGaussianGrid"):
                 if packed:
                     raise RuntimeError("packed_gaussians 需要更新 collector_root 中的主项目")
                 counts = [len(voxel)] if len(bounds) == 1 else selected.sum(1).tolist()
-                stretches = (None,) * len(counts) if stretch is None else stretch.split(counts)
                 return tuple(geometry.GaussianGrid(*values, rotation_orthonormal=True, opacity_logits=logits,
-                                                   **({"world_stretch": metric} if metric is not None else {}))
+                                                   world_stretch=metric)
                              for values, logits, metric in zip(
                                  zip(*(value.split(counts) for value in fields), strict=True),
-                                 opacity_logits.split(counts), stretches, strict=True,
+                                 opacity_logits.split(counts), stretch.split(counts), strict=True,
                              ))
             field = geometry.GaussianGrid(*fields, rotation_orthonormal=True, opacity_logits=opacity_logits,
                                           world_stretch=stretch)
@@ -207,12 +238,12 @@ class VolumeModel(nn.Module):
             active = torch.where(use_truth[:, None, None, None], selected, logits[-1].detach() > 0)
         return geometry.DecoderOutput(logits, self._gaussians(features[-1], bounds, active, packed=packed_gaussians))
 
-    def forward(self, tokens, K, view, near_far, bounds, image_size, selected=None, *, active_views=None, use_truth=None,
+    def forward(self, tokens, K, view, near_far, bounds, image_sizes, selected=None, *, active_views=None, use_truth=None,
                 packed_gaussians=False):
         """执行完整体积编码、Occ 和 GS 解码。"""
         geometry = self.collector.load(_ENCODER_DECODER + ".model")
 
-        level2, level3 = self.encode(tokens, K, view, near_far, bounds, image_size, active_views=active_views)
+        level2, level3 = self.encode(tokens, K, view, near_far, bounds, image_sizes, active_views=active_views)
         options = {} if use_truth is None else {"use_truth": use_truth}
         if packed_gaussians:
             options["packed_gaussians"] = True
@@ -224,10 +255,9 @@ class VolumeModel(nn.Module):
 class VisionModel(nn.Module):
     """组合冻结图像 backbone 和可训练体素模型。"""
 
-    def __init__(self, settings, *, anisotropic_voxel_scale=True, device=None):
+    def __init__(self, settings, *, device=None):
         super().__init__()
-        self.volume = VolumeModel(settings["model"], settings["supervision"], settings["collector_root"],
-                                  anisotropic_voxel_scale=anisotropic_voxel_scale)
+        self.volume = VolumeModel(settings["model"], settings["supervision"], settings["collector_root"])
         self.dino = FrozenDino(settings["dino_weights"])
         if device is not None:
             device = torch.device(device)
@@ -238,10 +268,16 @@ class VisionModel(nn.Module):
 
     def encode(self, rgb, K, world_to_camera, near_far, bounds):
         """返回控制模型的 Level 3 特征，RGB 范围为 [0,1]。"""
-        validate_inputs(rgb, K, world_to_camera, near_far, bounds)
-        return self.volume.encode(self.dino(rgb), K, world_to_camera, near_far, bounds, rgb.shape[-2:])[1]
+        tokens, sizes = self._features(rgb, K, world_to_camera, near_far, bounds)
+        return self.volume.encode(tokens, K, world_to_camera, near_far, bounds, sizes)[1]
 
     def forward(self, rgb, K, world_to_camera, near_far, bounds):
         """返回全部 Occ 及基于预测 Occupancy 的稀疏 GS。"""
+        tokens, sizes = self._features(rgb, K, world_to_camera, near_far, bounds)
+        return self.volume(tokens, K, world_to_camera, near_far, bounds, sizes)
+
+    def _features(self, rgb, K, world_to_camera, near_far, bounds):
         validate_inputs(rgb, K, world_to_camera, near_far, bounds)
-        return self.volume(self.dino(rgb), K, world_to_camera, near_far, bounds, rgb.shape[-2:])
+        sizes = tuple(image.shape[-2:] for image in rgb)
+        return pack_features(((indices, self.dino(images)) for indices, images in group_views(rgb, sizes)),
+                             len(rgb)), sizes

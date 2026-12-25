@@ -6,7 +6,7 @@ dino_weights: model/dinov3-vits16plus-pretrain-lvd1689m
 model:
   level1_size: [48, 48, 24]  # XYZ
   channels: [128, 192, 256]  # Level 1 到 Level 3
-  offset_fraction: 0.06666666666666667  # 原图短边的最大偏移比例
+  offset_fractions: [0.06666666666666667, 0.06666666666666667, 0.07307028275173728]  # 左腕、右腕、顶视相对原图短边的单轴偏移上限
   attention_backend: torch  # NVIDIA GPU 可选 cuda（聚合）或 cuda_fused（采样与聚合）
   compile_encoder: false  # 在支持 Triton 的 CUDA 上编译体素编码器
   dino_weight_dtype: fp32  # CUDA 上可选 bf16 常驻冻结权重
@@ -27,7 +27,7 @@ training:
   open_files_per_worker: 16
   validation_fraction: 0.1
   precision: bf16
-  render_size: [424, 240]  # GS 监督的 [宽, 高]，null 使用原始分辨率
+  render_size: [320, 300]  # GS 监督的 [宽, 高]；同帧相机原始尺寸一致时可用 null
   learning_rate: 0.0003
   weight_decay: 0.001
   warmup_fraction: 0.05

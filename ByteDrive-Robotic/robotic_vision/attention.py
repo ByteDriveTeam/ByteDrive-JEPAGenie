@@ -2,8 +2,8 @@
 
 模块: robotic_vision/attention.py
 依赖: torch, .attention_cuda（可选 Triton CUDA 后端）, .attention_sampling_cuda（可选 Triton CUDA 后端）
-读取配置: model.channels, model.offset_fraction, model.attention_backend
-对外接口: project_centers, CalibratedAttention, FP32LayerNorm
+读取配置: model.channels, model.offset_fractions, model.attention_backend
+对外接口: DINO_FEATURE_STRIDE, project_centers, CalibratedAttention, FP32LayerNorm
 """
 
 import math
@@ -11,6 +11,8 @@ import math
 import torch
 from torch import nn
 from torch.nn import functional as F
+
+DINO_FEATURE_STRIDE = 8
 
 
 def project_centers(grid, K, view, near_far, bounds):
@@ -94,14 +96,14 @@ class CalibratedAttention(nn.Module):
     heads = 4
     cameras = 3
     points = 4
-    def __init__(self, channels, offset_fraction, *, backend="torch"):
+    def __init__(self, channels, offset_fractions, *, backend="torch"):
         super().__init__()
         slots = self.cameras * self.heads * self.points
         self.query_norm = FP32LayerNorm(channels)
         self.offsets = nn.Linear(channels, slots * 2)
         self.scores = nn.Linear(channels, slots)
         self.output = nn.Linear(channels, channels, bias=False)
-        self.offset_fraction = offset_fraction
+        self.offset_fractions = tuple(offset_fractions)
         self.backend = backend
         self.bias_dim = min(8, channels // self.heads)
         self.bias_query = nn.Linear(channels, self.heads * self.bias_dim)
@@ -114,7 +116,7 @@ class CalibratedAttention(nn.Module):
             pattern = self.offsets.bias.new_tensor([[-1, 0], [1, 0], [0, -1], [0, 1]])
             self.offsets.bias.copy_((pattern * math.atanh(0.25)).flatten().repeat(self.cameras * self.heads))
 
-    def forward(self, query, features, pixels, in_depth, geometry, image_size, active_views=None):
+    def forward(self, query, features, pixels, in_depth, geometry, image_sizes, active_views=None):
         batch, views, channels, patch_h, patch_w = features.shape
         count = query.shape[1]
         heads, points = self.heads, self.points
@@ -127,16 +129,19 @@ class CalibratedAttention(nn.Module):
         bias_query = bias_query.unflatten(-1, (heads, self.bias_dim)).permute(0, 1, 3, 4, 2)
         field = features.reshape(batch * views * heads, dim, patch_h, patch_w)
         field = torch.cat((field, self.bias_key(field)), dim=1)
-        image_h, image_w = image_size
         with torch.autocast(query.device.type, enabled=False):
-            radius = self.offset_fraction * min(image_h, image_w)
+            sizes = pixels.new_tensor(image_sizes)
+            height, width = sizes.unbind(-1)
+            radius = pixels.new_tensor(self.offset_fractions) * sizes.amin(-1)
+            radius = radius.view(1, views, 1, 1, 1, 1)
             offsets = offsets.float().permute(0, 2, 3, 1, 4, 5).tanh() * radius
             xy = pixels[:, :, None, :, None] + offsets
             x, y = xy.unbind(-1)
-            valid = in_depth[:, :, None, :, None] & (x >= 0) & (x < image_w) & (y >= 0) & (y < image_h)
+            valid = (in_depth[:, :, None, :, None] & (x >= 0) & (y >= 0)
+                     & (x < width.view(1, views, 1, 1, 1)) & (y < height.view(1, views, 1, 1, 1)))
             if active_views is not None:
                 valid = valid & active_views[:, :, None, None, None]
-            axes = xy.new_tensor([patch_w * 16, patch_h * 16])
+            axes = xy.new_tensor([patch_w * DINO_FEATURE_STRIDE, patch_h * DINO_FEATURE_STRIDE])
             grid = (2 * xy / axes - 1).masked_fill(~valid.unsqueeze(-1), -2)
             backend = self.backend if field.is_cuda and 0 < dim <= 128 and batch and count else "torch"
             result = _sample_and_aggregate(field, grid, bias_query, weights, valid, dim, backend)

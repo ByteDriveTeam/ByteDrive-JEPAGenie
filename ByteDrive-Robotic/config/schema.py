@@ -48,7 +48,11 @@ def validate_config(settings):
             _number(value, f"model.{field}", 1, integer=True)
     if any(size % 4 for size in model["level1_size"]) or model["channels"][1] % 4:
         raise ValueError("Level 1 三轴尺寸和 Level 2 通道数必须分别被 4 整除")
-    _number(model["offset_fraction"], "model.offset_fraction", 0, 1)
+    fractions = model["offset_fractions"]
+    if not isinstance(fractions, list) or len(fractions) != 3:
+        raise ValueError("model.offset_fractions 需要左腕、右腕、顶视三个数值")
+    for value in fractions:
+        _number(value, "model.offset_fractions", 0, 1)
     if model.get("attention_backend", "torch") not in ("torch", "cuda", "cuda_fused"):
         raise ValueError("model.attention_backend 需要 torch、cuda 或 cuda_fused")
     if type(model.get("compile_encoder", False)) is not bool:

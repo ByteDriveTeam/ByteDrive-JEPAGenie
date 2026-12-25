@@ -27,7 +27,7 @@ class DinoCache:
     def __init__(self, directory, fingerprint):
         self.directory = Path(directory)
         self.encoder = json.dumps({
-            "format": 2,
+            "format": 3,  # 四相交织后的 8 像素 DINO 特征网格
             "weights": fingerprint,
             "torch": torch.__version__,
             "transformers": version("transformers"),

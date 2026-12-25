@@ -452,21 +452,27 @@ def test_world3d_shared_bounds_accept_task_overrides_and_preserve_legacy_recordi
 
 def test_fixed_camera_fits_task_workspace_in_its_aspect_ratio():
     cfg=load_config()['world3d']
+    expected={'overhead':(512,480,12.682),'front_left':(448,480,14.298),
+              'front_right':(448,480,14.298)}
     for task in cfg['limits']:
         workspace=world3d_workspace(cfg,task)
         np.testing.assert_array_equal(workspace,[cfg['workspace']['lower'],cfg['workspace']['upper']])
         np.testing.assert_array_equal(np.sum(workspace,axis=0)[:2],[0,0])
         corners=np.array(list(product(*zip(*workspace))))
-        for camera in cfg['cameras'].values():
+        for name,camera in cfg['cameras'].items():
             if camera['mount']!='world':
                 continue
             fitted=fit_workspace_camera(camera,workspace,cfg['camera_workspace_margin'])
+            width,height,fovy=expected[name]
+            assert (fitted['width'],fitted['height'])==(width,height)
+            assert fitted['fovy']==pytest.approx(fovy,abs=.002)
             assert fitted['position']==camera['position']
             rotation=camera_frame(fitted['position'],fitted['lookat'],fitted['up'])
             points=(corners-np.asarray(fitted['position']))@rotation
             tangent=np.max(np.abs(points[:,:2]/points[:,2,None]),axis=0)
             frame=np.tan(np.deg2rad(fitted['fovy']/2))*np.array([camera['width']/camera['height'],1])
             assert np.all(tangent<=frame)
+            assert np.all((-points[:,2]>=camera['near']) & (-points[:,2]<=camera['far']))
             assert np.max(tangent/frame)>.93
 
 

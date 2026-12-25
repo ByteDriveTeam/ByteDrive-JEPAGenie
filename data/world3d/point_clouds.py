@@ -300,7 +300,7 @@ class ViewCloudFrames(AbstractContextManager):
         if native_rgb_cameras:
             images, intrinsics = zip(*(native[name] for name in native_rgb_cameras), strict=True)
             selected = [cameras.index(name) for name in native_rgb_cameras]
-            encoder_views = {"rgb": np.stack(images), "K": np.stack(intrinsics),
+            encoder_views = {"rgb": images, "K": np.stack(intrinsics),
                              "viewmat": views["viewmat"][selected], "near_far": views["near_far"][selected]}
             return xyz, rgb, bounds, views, encoder_views
         return xyz, rgb, bounds, views

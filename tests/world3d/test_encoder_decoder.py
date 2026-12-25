@@ -2041,7 +2041,7 @@ def test_frame_stride_periodic_validation_and_compile_decode(tmp_path, monkeypat
 
     preset = load_config("config/world3d-train-4h.yaml")
     assert preset["world3d_encoder_decoder"]["frame_stride"] == 5
-    assert preset["world3d_encoder_decoder"]["render_size"] == [424, 240]
+    assert preset["world3d_encoder_decoder"]["render_size"] == [320, 300]
     assert preset["world3d_world_model"]["stream_non_overlapping"] is True
 
 

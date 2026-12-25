@@ -18,13 +18,17 @@ def collate_frames(samples):
     """按编码分辨率堆叠图像和标定，保留每帧的变长监督数据。"""
     groups = {}
     for xyz, colors, bounds, views, encoder in samples:
-        groups.setdefault(encoder["rgb"].shape[1:3], []).append((xyz, colors, bounds, views, encoder))
+        sizes = tuple(image.shape[:2] for image in encoder["rgb"])
+        groups.setdefault(sizes, []).append((xyz, colors, bounds, views, encoder))
     batches = []
     for group in groups.values():
         xyz, colors, bounds, views, encoders = zip(*group, strict=True)
         clouds = tuple((torch.as_tensor(points), torch.as_tensor(rgb)) for points, rgb in zip(xyz, colors, strict=True))
         cameras = tuple({key: torch.as_tensor(value) for key, value in view.items()} for view in views)
-        encoder = {key: torch.stack([torch.as_tensor(frame[key]) for frame in encoders]) for key in encoders[0]}
+        encoder = {key: torch.stack([torch.as_tensor(frame[key]) for frame in encoders])
+                   for key in ("K", "viewmat", "near_far")}
+        encoder["rgb"] = tuple(torch.stack([torch.as_tensor(image) for image in camera])
+                               for camera in zip(*(frame["rgb"] for frame in encoders), strict=True))
         batches.append((clouds, torch.stack([torch.as_tensor(workspace) for workspace in bounds]), cameras, encoder))
     return batches
 

@@ -43,7 +43,7 @@
 - `src/recording/collector.py` — 协调持续采集、目标事件、CPU 回合调度和 CUDA 批量步进。
 - `src/world3d/__init__.py` — 导出 ALOHA 双臂点云数据采集入口。
 - `src/world3d/collector.py` — 调度 CPU 或 CUDA 多任务采集并按配额发布双臂、多模态回合。
-- `src/world3d/scene.py` — 组装并随机化 ALOHA 任务初态、按工作区取景的相机和环境光。
+- `src/world3d/scene.py` — 组装并随机化 ALOHA 任务初态、按工作区八角点取景的相机和环境光。
 - `src/world3d/control.py` — 解算有界双臂动作并输出关节控制，读取两个内侧指腹的接触确认抓持。
 - `src/world3d/tasks.py` — 定义任务分阶段策略、失败恢复、分段偏好随机动作及物理成功条件。
 - `src/world3d/failures.py` — 构造额外的策略性失败阶段，读取物体位移、接触和任务指标确认故障。
@@ -140,7 +140,7 @@
 
 - `config/checks/world3d_encoder_decoder.py` — 校验点云自编码器的网格、3DGS 渲染头、潜空间去噪、相机采样、对数深度阈值、损失权重与训练设置。
 - `data/world3d/__init__.py` — 导出 3DWS 回合划分、点云帧读取与多视角渲染帧读取接口。
-- `data/world3d/point_clouds.py` — 划分点云与多视角回合，按训练索引读取原图与对齐监督。
+- `data/world3d/point_clouds.py` — 划分点云与多视角回合，按训练索引读取各路原图与对齐监督。
 - `data/world3d/view_index.py` — 校验 3DWS 多视角归档的标定及编码包头，并维护逐归档索引。
 - `src/model/world3d/__init__.py` — 标识 3DWS 模型包。
 - `src/model/world3d/encoder_decoder/__init__.py` — 导出点云自编码器、3DGS 渲染器及稀疏解码结果。
@@ -260,14 +260,14 @@
 - `ByteDrive-Robotic/robotic_vision/__init__.py` — 显式注册子项目配置包。
 - `ByteDrive-Robotic/robotic_vision/__main__.py` — 提供数据检查、训练和验证命令行入口。
 - `ByteDrive-Robotic/robotic_vision/archives.py` — 索引主项目原始回合并读取同帧编码与渲染监督数据。
-- `ByteDrive-Robotic/robotic_vision/attention.py` — 执行相机标定投影、多视角可变形注意力与后端分发。
+- `ByteDrive-Robotic/robotic_vision/attention.py` — 执行相机标定投影、按各路原图范围掩码的可变形注意力与后端分发。
 - `ByteDrive-Robotic/robotic_vision/attention_cuda.py` — 融合标定注意力采样值加权聚合的 Triton CUDA 算子。
 - `ByteDrive-Robotic/robotic_vision/attention_sampling_cuda.py` — 融合双线性采样与注意力加权归约的 Triton CUDA 算子。
 - `ByteDrive-Robotic/robotic_vision/batches.py` — 按原始分辨率组批，管理持久 worker、预取与恢复顺序。
 - `ByteDrive-Robotic/robotic_vision/checks/__init__.py` — 校验视觉模型张量接口及 CUDA/gsplat 运行环境。
 - `ByteDrive-Robotic/robotic_vision/collector.py` — 在私有命名空间中加载显式指定的主项目源码树。
 - `ByteDrive-Robotic/robotic_vision/feature_cache.py` — 按 RGB 内容、权重与计算精度缓存冻结 DINO 特征并支持按需编码。
-- `ByteDrive-Robotic/robotic_vision/model.py` — 实现 DINO 特征提取、体素 Encoder/Decoder、Occ 与稀疏 3DGS。
+- `ByteDrive-Robotic/robotic_vision/model.py` — 实现 8 px DINO 特征提取、体素 Encoder/Decoder、Occ 与稀疏 3DGS。
 - `ByteDrive-Robotic/robotic_vision/rendering.py` — 复用主项目批量渲染器与 3DWS 重建损失。
 - `ByteDrive-Robotic/robotic_vision/training.py` — 运行视觉重建训练、验证、EMA、验证预取及步级续训。
 - `ByteDrive-Robotic/tests/test_vision.py` — 覆盖导入隔离、配置、模型、归档、缓存、CPU 回退及续训契约。

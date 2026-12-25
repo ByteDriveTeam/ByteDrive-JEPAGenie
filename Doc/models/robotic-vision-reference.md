@@ -4,7 +4,7 @@
 
 ## 数据契约与主项目复用
 
-通过 `collector_root` 复用 ByteDrive-JEPAGenie 的已完成 `world3d` 紧凑 v3 回合。训练和验证按任务与回合种子划分。样本要求同一源帧的融合 XYZ/RGB 点云及五路标准相机（`wrist_left`、`wrist_right`、`overhead`、`front_left`、`front_right`）的 `rgb`、`depth`、`depth_valid`、`seg_class` 和标定。同帧其他提供四个模态及标定的相机也参与 GS 监督。同帧所有监督相机需要相同原始分辨率，不同回合可以使用不同分辨率。
+通过 `collector_root` 复用 ByteDrive-JEPAGenie 的已完成 `world3d` 紧凑 v3 回合。训练和验证按任务与回合种子划分。样本要求同一源帧的融合 XYZ/RGB 点云及五路标准相机（`wrist_left`、`wrist_right`、`overhead`、`front_left`、`front_right`）的 `rgb`、`depth`、`depth_valid`、`seg_class` 和标定。同帧其他提供四个模态及标定的相机也参与 GS 监督。同一帧可包含不同原始分辨率的相机，归档读取按每路原尺寸和标定配对。
 
 归档和 3DWS 模块在与 `collector_root` 对应的私有 Python 命名空间中加载（`robotic_vision/collector.py`）。宿主进程可继续使用自己的顶层 `config`、`data` 和 `src`，子项目配置通过 `robotic_vision.config` 访问。
 
@@ -14,11 +14,11 @@
 
 每个 worker 共用一套归档句柄。编码原图和缩放后的渲染监督来自同一次 RGB 解码，同帧只读取一次标定。句柄上限由 `training.open_files_per_worker` 控制。
 
-归档内参以整数像素中心记录，读取器转换为以 `(0.5, 0.5)` 表示左上像素中心的内参。归档 OpenGL 相机到世界位姿转换成 OpenCV 世界到相机变换。工作区与轴向深度均为米。DINO 使用归档原始 RGB 和原始尺度的内参，遇到不整除 patch 尺寸的图像只在右下补齐，采样有效性使用原尺寸。GS 监督沿用主项目的 `ViewCloudFrames`，按 `training.render_size` 同步转换监督图像、深度、语义、有效掩码和渲染内参（默认 `[424, 240]`，设为 `null` 时保留原尺寸）。
+归档内参以整数像素中心记录，读取器转换为以 `(0.5, 0.5)` 表示左上像素中心的内参。归档 OpenGL 相机到世界位姿转换成 OpenCV 世界到相机变换。工作区与轴向深度均为米。DINO 以原尺寸 RGB 和原始尺度的内参运行。16×16 patch 权重用于四次错位编码，四组特征交织后中心相隔 8 px，位于图像坐标 4、12、20… px。训练和推理都对同尺寸视角组批，随后在特征图右下侧补齐。有效性掩码使用每路原始尺寸。GS 监督沿用主项目的 `ViewCloudFrames`，按 `training.render_size` 同步转换监督图像、深度、语义、有效掩码和渲染内参（默认 `[320, 300]`，同帧各路原始尺寸一致时可设为 `null`）。
 
 ## 模型结构与接口
 
-`VisionModel.encode(rgb, K, world_to_camera, near_far, bounds)` 接收 `[B,3,3,H,W]` 的 `[0,1]` 浮点 RGB。视角轴依次为左腕、右腕、顶部。标定形状分别为 `[B,3,3,3]`、`[B,3,4,4]`、`[B,3,2]`，工作区形状为 `[B,2,3]`。输出为逐体素无仿射 RMSNorm（`eps=1e-5`）之后的 FP32 Level 3 特征 `[B,256,12,12,6]`，也用于 Decoder。每轮注意力的偏移和权重投影共用按通道归一化的查询，残差路径传递原始查询。初始化时使用 `robotic_vision.config.load_config()`。训练后通过检查点的 `model` 字段加载 `model.volume` 的 EMA 权重。
+`VisionModel.encode(rgb, K, world_to_camera, near_far, bounds)` 接收按左腕、右腕、顶视排列的三个 `[B,3,H,W]` 浮点 RGB 张量，值域为 `[0,1]`，各路高宽可不同。标定形状分别为 `[B,3,3,3]`、`[B,3,4,4]`、`[B,3,2]`，工作区形状为 `[B,2,3]`。输出为逐体素无仿射 RMSNorm（`eps=1e-5`）之后的 FP32 Level 3 特征 `[B,256,12,12,6]`，也用于 Decoder。每轮注意力的偏移和权重投影共用按通道归一化的查询，残差路径传递原始查询。初始化时使用 `robotic_vision.config.load_config()`。训练后通过检查点的 `model` 字段加载 `model.volume` 的 EMA 权重。
 
 可以在推理前用 `.half()` 或 `.to(torch.bfloat16)` 转换模型权重。体素中心、DINO 图像均值和标准差会在目标设备上以 FP32 重建。相机投影、LayerNorm 计算、Level 3 输出和 GS 参数化也使用 FP32。传入的相机标定和工作区应保留 FP32，梯度关闭的推理由调用方使用 `torch.no_grad()` 或 `torch.inference_mode()`。
 
@@ -28,7 +28,7 @@
 | 2 | 24×24×12 | 192 | 三轮标定查询，每轮 3 层 3D ConvNeXt |
 | 3 | 12×12×6 | 256 | 一次压缩后的 6 层 3D ConvNeXt，输出给控制模型和解码器 |
 
-注意力每轴的偏移上限按原图短边缩放，默认是 `min(H,W)/15`。例如 64×48 与 848×480 的上限分别是 3.2 与 32 像素，原图范围用于屏蔽越界采样。三轮共用从标定计算的相机中心、朝向、世界坐标视线和归一化对数轴向深度。每个采样点的图像特征投影与查询、几何投影做缩放点积，在 softmax 前加入注意力分数。
+每个查询在每轮预测 4 头 × 3 相机 × 4 点的二维偏移和基础分数。偏移经 tanh 后按 `model.offset_fractions` 与各路短边相乘，默认双腕每轴上限 32 px，顶视上限 35.07 px。四向采样的初始偏移为上限的四分之一。每头在三路共 12 个候选点上联合做 softmax。三轮共用从标定计算的相机中心、朝向、世界坐标视线和归一化对数轴向深度。每个采样点的图像特征投影与查询、几何投影做缩放点积，在 softmax 前加入注意力分数。
 
 ### 可选 Triton CUDA 后端
 
@@ -52,7 +52,7 @@
 - 训练的三路编码 RGB 共用一个 `[0.8, 1.2]` 亮度增益，再乘各视角各通道的 `[0.95, 1.05]` 独立增益，每帧以 20% 概率屏蔽一只随机腕部相机。GS 监督与验证不使用增强。
 - `training.dino_cache_dir` 默认关闭。`DinoCache.encode_missing` 仅在缓存未命中时调用预处理生成 RGB 输入，并将新编码张量转为连续内存布局以匹配命中张量内核路径。在亮度和颜色增益均为 0 时，训练与同精度验证共享缓存，同时保留两次随机数抽取以确保腕部 dropout 随机流一致。
 - `training.precision`（`fp32` / `bf16`）同时用于 CUDA 训练与逐轮验证；独立验证可通过 `--precision` 覆盖，并可通过 `--num-workers` 覆盖验证 DataLoader 进程数。
-- 新训练使用 v5 权重与训练目标版本 2，复用主项目 3DWS v18 的世界三轴缩放协方差。v4 权重验证沿用原尺度语义，直接构造旧模型时传 `VisionModel(..., anisotropic_voxel_scale=False)`。
+- 新训练使用 v6 权重与训练目标版本 2，复用主项目 3DWS v18 的世界三轴缩放协方差。8 px DINO 特征以格式 3 独立缓存。
 - 单个 Gaussian 不透明度为 `0.5 + 0.5 * sigmoid(logit)`，默认初值 `0.52`，软边界 `[0.505, 0.999]` 在 logit 空间以权重 `0.001` 惩罚越界平方。
 
 ## 迁移、扩训与指标口径

@@ -44,9 +44,9 @@ world3d:
 .\.venv\Scripts\python.exe -B -m src.cli collect-3d --config cloth-random.yaml
 ```
 
-默认物理步进为 600 Hz，物理快照和 `robot/` 数组以 50 Hz 记录。默认五路 848×480 RGB-D 与深度点云每 5 个记录帧采样一次，常规采样率为 10 Hz。已启用的相机和点云在终止帧也会补采。
+默认物理步进为 600 Hz，物理快照和 `robot/` 数组以 50 Hz 记录。默认五路 RGB-D 与深度点云每 5 个记录帧采样一次，常规采样率为 10 Hz。已启用的相机和点云在终止帧也会补采。
 
-默认机位包括顶视、左右前视和左右腕部。RGB 由 Godot 渲染，深度由 MuJoCo OpenGL 渲染。每路可分别覆盖尺寸、间隔、`mount`、位置、朝向和模态，也可新增名称。`modalities: []` 关闭该相机的图像存档。固定相机默认围绕任务框取景，`fit_workspace: false` 使用手动 `lookat` 与 `fovy`；`clip_workspace` 可逐相机控制画面裁剪。[论文相机布置](https://jwang771.github.io/3dworldsimulator/#how-it-works) · [公开数据采集规格](https://github.com/jwang771/3d-world-simulator/blob/main/docs/data.md#datasets)
+顶视使用 512×480，左右固定斜俯视使用 448×480，归档相机名沿用 `front_left` 和 `front_right`。双腕使用 848×480。三路固定相机覆盖完整任务工作区，视锥余量为 3%。RGB 由 Godot 渲染，深度由 MuJoCo OpenGL 渲染。每路可分别覆盖尺寸、间隔、`mount`、位置、朝向和模态，也可新增名称。`modalities: []` 关闭该相机的图像存档。固定相机默认围绕任务框取景，`fit_workspace: false` 使用手动 `lookat` 与 `fovy`；`clip_workspace` 可逐相机控制画面裁剪。[论文相机布置](https://jwang771.github.io/3dworldsimulator/#how-it-works) · [公开数据采集规格](https://github.com/jwang771/3d-world-simulator/blob/main/docs/data.md#datasets)
 
 `world3d.workspace.lower/upper` 设置六项任务共用的世界 XYZ 边界，单位是米，默认在 X/Y 上对称。个别任务可用 `world3d.limits.<任务名>.lower/upper` 覆盖任一侧边界。有效范围决定末端活动边界、固定相机自动取景和点云裁剪。
 
