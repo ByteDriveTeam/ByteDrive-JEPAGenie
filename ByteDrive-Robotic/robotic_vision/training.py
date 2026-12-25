@@ -21,12 +21,12 @@ from .checks import require_cuda
 from .collector import bind_collector
 from .config.schema import GS_SH_DEGREE, normalize_supervision
 from .feature_cache import DinoCache, dino_feature_dtype
-from .model import VisionModel, group_views, pack_features
+from .model import VisionModel, group_views
 from .rendering import cuda_reconstruction_terms, require_batched_renderer
 
 
 KIND = "robotic_vision"
-VERSION = 6
+VERSION = 7
 TRAINING_OBJECTIVE_VERSION = 2
 METRICS_VERSION = 3
 OCCUPANCY_HEAD_NAMES = ("decoder_level3", "decoder_level2", "decoder_level1", "encoder_aux_level1")
@@ -69,7 +69,7 @@ def _encode_dino(dino, raw_rgb, sizes, device, precision, augmentation, *, train
                 lambda missing: _device_rgb(images if len(missing) == len(images) else images[missing], device),
             )
         features.append((indices, tokens))
-    return pack_features(features, len(raw_rgb)), active
+    return tuple(features), active
 
 
 def reconstruction(model, volume, sample, settings, device, *, backend, training=False, predicted=1.0):
@@ -93,8 +93,12 @@ def _reconstruction_group(model, volume, group, settings, device, *, backend, tr
     bounds = bounds.to(device, non_blocking=True)
     targets = []
     for (xyz, colors), workspace, frames in zip(clouds, bounds, views, strict=True):
-        frames = {key: value.to(device, non_blocking=True) for key, value in frames.items()}
-        frames["rgb"] = frames["rgb"].float().div_(255)
+        views_by_size = []
+        for group in (frames,) if isinstance(frames, dict) else frames:
+            group = {key: value.to(device, non_blocking=True) for key, value in group.items()}
+            group["rgb"] = group["rgb"].float().div_(255)
+            views_by_size.append(group)
+        frames = views_by_size[0] if len(views_by_size) == 1 else tuple(views_by_size)
         target = losses.RenderTargets(xyz.to(device, non_blocking=True), colors.to(device, non_blocking=True),
                                       volume.sizes, workspace, views=frames)
         target.occupied.append(target.occupied[-1])

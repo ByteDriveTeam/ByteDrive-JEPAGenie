@@ -40,15 +40,17 @@ def cuda_reconstruction_terms(collector, losses, decoded, targets, settings, *, 
     if not isinstance(decoded.gaussians, tuple) or not hasattr(renderer, "render_gaussian_group"):
         return losses.reconstruction_terms(decoded, targets, settings, training=training, backend="gsplat")
     groups = {}
+    rendered = []
     for index, (field, target) in enumerate(zip(decoded.gaussians, targets, strict=True)):
-        groups.setdefault(target.views["rgb"].shape[1:3], []).append((index, field, target.views))
-
-    rendered = [None] * len(targets)
+        views = target.view_groups
+        rendered.append([None] * len(views))
+        for group_index, view in enumerate(views):
+            groups.setdefault(view["rgb"].shape[1:3], []).append(((index, group_index), field, view))
     for (height, width), items in groups.items():
         indices, fields, views = zip(*items, strict=True)
         images = _render_group(renderer, fields, views, height, width, settings)
-        for index, output in zip(indices, images, strict=True):
-            rendered[index] = output
+        for (index, group_index), output in zip(indices, images, strict=True):
+            rendered[index][group_index] = output
 
     return losses.reconstruction_terms(decoded, targets, settings, training=training, backend="gsplat",
                                        rendered_views=rendered)

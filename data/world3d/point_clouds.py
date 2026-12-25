@@ -240,20 +240,14 @@ class ViewCloudFrames(AbstractContextManager):
         rgb = archive.array(frame, RGB)
         bounds = np.array(entry["bounds"], np.float32)
         calibration = archive.metadata(frame)["calibration"]
-        if self.render_size is None:
-            sizes = {(int(calibration[name]["width"]), int(calibration[name]["height"])) for name in cameras}
-            if len(sizes) > 1:
-                raise ValueError(
-                    f"{entry['path']} 帧 {frame} 各相机分辨率不一致，请在配置中设置 render_size"
-                )
         if 0 < camera_limit < len(cameras):
             rng = np.random.default_rng([epoch_seed, index])
             cameras = [cameras[i] for i in rng.choice(len(cameras), size=camera_limit, replace=False)]
         if any(name not in cameras for name in native_rgb_cameras):
             raise ValueError(f"{entry['path']} 帧 {frame} 缺少请求的原图相机")
 
-        view_rgbs, view_depths, view_valids, view_segs = [], [], [], []
-        viewmats, ks, near_fars = [], [], []
+        groups = []
+        size = None
         native = {}
         for name in cameras:
             cam_cal = calibration[name]
@@ -263,9 +257,10 @@ class ViewCloudFrames(AbstractContextManager):
             cam_valid = np.asarray(archive.array(frame, f"{name}/depth_valid"), dtype=bool)
             cam_seg = archive.array(frame, f"{name}/seg_class")
             src_h, src_w = cam_depth.shape
+            near_far = (float(cam_cal["near"]), float(cam_cal["far"]))
             if name in native_rgb_cameras:
                 native_k = k_mat if (src_w, src_h) == (dst_w, dst_h) else camera_matrices(cam_cal)[1]
-                native[name] = (cam_rgb, native_k)
+                native[name] = (cam_rgb, native_k, viewmat, near_far)
             if (src_w, src_h) != (dst_w, dst_h):
                 cam_rgb = np.asarray(
                     Image.fromarray(cam_rgb).resize((dst_w, dst_h), Image.Resampling.BILINEAR),
@@ -280,28 +275,21 @@ class ViewCloudFrames(AbstractContextManager):
             # 最近邻选出的标签才需要做类别映射。
             cam_seg = _remap_semantic(cam_seg, lookup)
             cam_seg = np.where(cam_valid, cam_seg, np.int64(0))
-            view_rgbs.append(cam_rgb)
-            view_depths.append(cam_depth)
-            view_valids.append(cam_valid)
-            view_segs.append(cam_seg)
-            viewmats.append(viewmat)
-            ks.append(k_mat)
-            near_fars.append((float(cam_cal["near"]), float(cam_cal["far"])))
+            # 只合并相邻同尺寸相机，组批时还能按尺寸跨帧合并传输。
+            if size != (dst_h, dst_w):
+                size = (dst_h, dst_w)
+                groups.append([])
+            groups[-1].append((cam_rgb, cam_depth, cam_valid, cam_seg, viewmat, k_mat,
+                               np.asarray(near_far, dtype=np.float32)))
 
-        views = {
-            "rgb": np.stack(view_rgbs),
-            "depth": np.stack(view_depths),
-            "depth_valid": np.stack(view_valids),
-            "seg": np.stack(view_segs),
-            "viewmat": np.stack(viewmats),
-            "K": np.stack(ks),
-            "near_far": np.asarray(near_fars, dtype=np.float32),
-        }
+        keys = ("rgb", "depth", "depth_valid", "seg", "viewmat", "K", "near_far")
+        grouped = tuple(dict(zip(keys, (np.stack(field) for field in zip(*group, strict=True)), strict=True))
+                        for group in groups)
+        views = grouped[0] if len(grouped) == 1 else grouped
         if native_rgb_cameras:
-            images, intrinsics = zip(*(native[name] for name in native_rgb_cameras), strict=True)
-            selected = [cameras.index(name) for name in native_rgb_cameras]
+            images, intrinsics, viewmats, near_fars = zip(*(native[name] for name in native_rgb_cameras), strict=True)
             encoder_views = {"rgb": images, "K": np.stack(intrinsics),
-                             "viewmat": views["viewmat"][selected], "near_far": views["near_far"][selected]}
+                             "viewmat": np.stack(viewmats), "near_far": np.asarray(near_fars, dtype=np.float32)}
             return xyz, rgb, bounds, views, encoder_views
         return xyz, rgb, bounds, views
 

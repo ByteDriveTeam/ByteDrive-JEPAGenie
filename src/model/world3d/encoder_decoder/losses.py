@@ -74,6 +74,11 @@ class RenderTargets:
             label[keys] = True
             self.occupied.append(label.reshape(shape))
 
+    @property
+    def view_groups(self):
+        """返回按图像大小堆叠的相机组，保留帧内相机顺序。"""
+        return (self.views,) if isinstance(self.views, dict) else self.views
+
 
 PointTargets = RenderTargets
 
@@ -160,6 +165,26 @@ def _occupancy_loss(prediction, label, focal_gamma, dice_weight):
     return occ_term.mean(), scores.detach(), labels, positives
 
 
+def _pixels(groups):
+    return groups[0].flatten(0, 2) if len(groups) == 1 else torch.cat([group.flatten(0, 2) for group in groups])
+
+
+def _select_cameras(groups, selection):
+    if len(groups) == 1:
+        return ({key: value[selection] for key, value in groups[0].items()},)
+    count = sum(len(group["rgb"]) for group in groups)
+    indices = torch.arange(count, device=groups[0]["rgb"].device)[selection]
+    selected = []
+    start = 0
+    for group in groups:
+        end = start + len(group["rgb"])
+        local = indices[(indices >= start) & (indices < end)] - start
+        if len(local):
+            selected.append({key: value[local] for key, value in group.items()})
+        start = end
+    return tuple(selected)
+
+
 def reconstruction_terms(decoded, targets, settings, profile=None, *, training=False, backend="auto",
                          camera_indices=None, rendered_views=None):
     """计算多视角损失及逐帧平均统计，带下划线的统计量用于跨批次汇总。"""
@@ -194,16 +219,15 @@ def reconstruction_terms(decoded, targets, settings, profile=None, *, training=F
     covariance_backend = settings.get("gaussian_covariance_backend", "torch")
     gaussians = decoded.gaussians
     packed = isinstance(gaussians, PackedGaussianGrid)
+    views_by_frame = [target.view_groups for target in targets]
+    if any(not groups for groups in views_by_frame):
+        raise ValueError("3DGS 渲染监督需要 RenderTargets.views")
+    if camera_indices is not None:
+        views_by_frame = [_select_cameras(groups, selection)
+                          for groups, selection in zip(views_by_frame, camera_indices, strict=True)]
     if packed and rendered_views is None:
-        cameras = []
-        for item, target in enumerate(targets):
-            views = target.views
-            if views is None:
-                raise ValueError("3DGS 渲染监督需要 RenderTargets.views")
-            viewmat, intrinsics = views["viewmat"], views["K"]
-            if camera_indices is not None:
-                viewmat, intrinsics = viewmat[camera_indices[item]], intrinsics[camera_indices[item]]
-            cameras.append((viewmat, intrinsics, *views["rgb"].shape[1:3]))
+        cameras = [tuple((group["viewmat"], group["K"], *group["rgb"].shape[1:3]) for group in groups)
+                   for groups in views_by_frame]
         rendered_views = render_packed_gaussian_frames(
             gaussians, cameras, sh_degree=sh_degree, near_plane=near, far_plane=far, feature_backend=feature_backend,
             covariance_backend=covariance_backend,
@@ -217,77 +241,70 @@ def reconstruction_terms(decoded, targets, settings, profile=None, *, training=F
     seg_intersections, seg_unions = [], []
     class_ids = torch.arange(len(_SEMANTIC_NAMES), device=decoded.occupancy[-1].device)
 
-    for item, (target, fields) in enumerate(zip(targets, fields_by_frame, strict=True)):
-        views = target.views
-        if views is None:
-            raise ValueError("3DGS 渲染监督需要 RenderTargets.views")
-        cam_rgb = views["rgb"]
-        cam_depth = views["depth"]
-        cam_valid = views["depth_valid"]
-        cam_seg = views["seg"]
-        viewmat = views["viewmat"]
-        k_mat = views["K"]
-        if camera_indices is not None:
-            sel = camera_indices[item]
-            cam_rgb = cam_rgb[sel]
-            cam_depth = cam_depth[sel]
-            cam_valid = cam_valid[sel]
-            cam_seg = cam_seg[sel]
-            viewmat = viewmat[sel]
-            k_mat = k_mat[sel]
-
-        num_cams, height, width, _ = cam_rgb.shape
-        rendered = rendered_views[item] if rendered_views is not None else render_gaussians(
-            fields.center, fields.scale, fields.rotation,
-            fields.opacity, fields.color, fields.semantic,
-            viewmat, k_mat, width, height,
-            sh_degree=sh_degree, near_plane=near, far_plane=far, backend=backend,
-            rotation_orthonormal=fields.rotation_orthonormal, all_active=True, world_stretch=fields.world_stretch,
-            feature_backend=feature_backend, covariance_backend=covariance_backend,
-        )
-
-        class_masks = cam_seg[..., None] == class_ids
-        pixel_weights = _class_weights(class_masks.sum(dim=(0, 1, 2)))[cam_seg]
-
-        scene_mask = (cam_seg > 0)[..., None].float()
-        scene_rgb = cam_rgb * scene_mask
-        if training and settings["random_background"]:
-            bg = torch.rand((num_cams, 1, 1, 3), device=cam_rgb.device, dtype=torch.float32)
-            pred_rgb = rendered.rgb + (1.0 - rendered.alpha[..., None]) * bg
-            gt_rgb = scene_rgb + (1.0 - scene_mask) * bg
+    for item, (groups, fields) in enumerate(zip(views_by_frame, fields_by_frame, strict=True)):
+        if rendered_views is None:
+            render_groups = tuple(render_gaussians(
+                fields.center, fields.scale, fields.rotation,
+                fields.opacity, fields.color, fields.semantic,
+                group["viewmat"], group["K"], group["rgb"].shape[2], group["rgb"].shape[1],
+                sh_degree=sh_degree, near_plane=near, far_plane=far, backend=backend,
+                rotation_orthonormal=fields.rotation_orthonormal, all_active=True, world_stretch=fields.world_stretch,
+                feature_backend=feature_backend, covariance_backend=covariance_backend,
+            ) for group in groups)
         else:
-            pred_rgb = rendered.rgb
-            gt_rgb = scene_rgb
-
-        rgb_loss = ((pred_rgb - gt_rgb).abs().mean(dim=-1) * pixel_weights).sum()
-        if ssim_w > 0:
-            ssim = ssim_loss(pred_rgb, gt_rgb, pixel_weights=pixel_weights,
-                             backend=settings.get("ssim_backend", "torch"))
-            rgb_loss = (1.0 - ssim_w) * rgb_loss + ssim_w * ssim
+            rendered = rendered_views[item]
+            render_groups = rendered if isinstance(rendered, (tuple, list)) else (rendered,)
+        cam_depth, cam_valid, cam_seg = (_pixels([group[key] for group in groups])
+                                        for key in ("depth", "depth_valid", "seg"))
+        depth, alpha, semantic = (_pixels([getattr(group, key) for group in render_groups])
+                                  for key in ("depth", "alpha", "semantic"))
+        class_masks = cam_seg[:, None] == class_ids
+        pixel_weights = _class_weights(class_masks.sum(dim=0))[cam_seg]
+        weights_by_size = pixel_weights.split([group["seg"].numel() for group in groups])
+        counts = [len(group["rgb"]) for group in groups]
+        backgrounds = (torch.rand((sum(counts), 1, 1, 3), device=cam_seg.device, dtype=torch.float32).split(counts)
+                       if training and settings["random_background"] else (None,) * len(groups))
+        rgb_loss = 0.0
+        squared_errors = []
+        for group, rendered, weights, background in zip(groups, render_groups, weights_by_size, backgrounds, strict=True):
+            scene_mask = (group["seg"] > 0)[..., None].float()
+            scene_rgb = group["rgb"] * scene_mask
+            with torch.no_grad():
+                squared_errors.append((rendered.rgb - scene_rgb).square())
+            pred_rgb, gt_rgb = rendered.rgb, scene_rgb
+            if background is not None:
+                pred_rgb = pred_rgb + (1.0 - rendered.alpha[..., None]) * background
+                gt_rgb = gt_rgb + (1.0 - scene_mask) * background
+            weights = weights.reshape_as(group["seg"])
+            group_loss = ((pred_rgb - gt_rgb).abs().mean(dim=-1) * weights).sum()
+            if ssim_w > 0:
+                ssim = ssim_loss(pred_rgb, gt_rgb, pixel_weights=weights, backend=settings.get("ssim_backend", "torch"))
+                group_loss = (1.0 - ssim_w) * group_loss + ssim_w * ssim
+            rgb_loss = rgb_loss + group_loss
         rgb_losses.append(rgb_loss)
 
         foreground_depth = cam_valid & (cam_seg > 0)
         coverage_mask = foreground_depth | (cam_seg == 0)
         reference_masks = class_masks[..., 1:] & foreground_depth[..., None]
-        reference_counts = reference_masks.sum(dim=(0, 1, 2))
+        reference_counts = reference_masks.sum(dim=0)
         coverage_counts = torch.cat(((cam_seg == 0).sum().reshape(1), reference_counts))
         coverage_weights = _class_weights(coverage_counts)[cam_seg] * coverage_mask
-        coverage_error = (foreground_depth.to(rendered.alpha.dtype) - rendered.alpha).abs()
+        coverage_error = (foreground_depth.to(alpha.dtype) - alpha).abs()
         coverage_losses.append((coverage_error * coverage_weights).sum())
 
         depth_mask = (
-            foreground_depth & (rendered.alpha.detach() > _DEPTH_ALPHA_THRESHOLD)
-            & (rendered.depth.detach() > 0.0)
+            foreground_depth & (alpha.detach() > _DEPTH_ALPHA_THRESHOLD)
+            & (depth.detach() > 0.0)
         )
         hit_masks = class_masks[..., 1:] & depth_mask[..., None]
-        depth_counts = hit_masks.sum(dim=(0, 1, 2))
+        depth_counts = hit_masks.sum(dim=0)
         depth_class_weights = F.pad(_class_weights(depth_counts), (1, 0))
-        depth_mask_f = depth_mask.to(rendered.depth.dtype)
+        depth_mask_f = depth_mask.to(depth.dtype)
         # 乘以分离的 alpha 权重精确抵消 expected_depth = acc_depth / alpha 反传中的 1/alpha 放大；
         # 全程使用稠密掩码算子避免 CUDA depth_mask.any() 与布尔索引触发 GPU-CPU 同步。
-        depth_weights = depth_class_weights[cam_seg] * rendered.alpha.detach().clamp(0.0, 1.0) * depth_mask_f
-        near_fill = rendered.depth.new_full((), near)
-        pred_depth_safe = torch.where(depth_mask, rendered.depth, near_fill).clamp(near, far)
+        depth_weights = depth_class_weights[cam_seg] * alpha.detach().clamp(0.0, 1.0) * depth_mask_f
+        near_fill = depth.new_full((), near)
+        pred_depth_safe = torch.where(depth_mask, depth, near_fill).clamp(near, far)
         gt_depth_safe = torch.where(depth_mask, cam_depth, near_fill).clamp(near, far)
         depth_errors = F.smooth_l1_loss(
             pred_depth_safe.log(),
@@ -300,8 +317,8 @@ def reconstruction_terms(decoded, targets, settings, profile=None, *, training=F
 
         # 仅限制上界，保留 alpha -> 1 时 1 - alpha <= 0 处回传到 alpha 的梯度；
         # _safe_nll 已对 <= 1e-6 使用线性外推，无需对 semantic 做 clamp_min(0.0) 以免在 0 处截断梯度。
-        bg_prob = (1.0 - rendered.alpha).clamp_max(1.0)[..., None]
-        probs = torch.cat((bg_prob, rendered.semantic), dim=-1)
+        bg_prob = (1.0 - alpha).clamp_max(1.0)[..., None]
+        probs = torch.cat((bg_prob, semantic), dim=-1)
         target_prob = probs.gather(-1, cam_seg[..., None]).squeeze(-1)
         seg_losses.append((_safe_nll(target_prob) * pixel_weights).sum())
         if training and not packed:
@@ -310,21 +327,21 @@ def reconstruction_terms(decoded, targets, settings, profile=None, *, training=F
                                   if logits is not None else fields.opacity.sum() * 0.0)
 
         with torch.no_grad():
-            squared_error = (rendered.rgb - scene_rgb).square()
+            squared_error = _pixels(squared_errors)
             psnrs.append(-10.0 * squared_error.mean().clamp_min(1e-8).log10())
             # 工作前景使用真值中的双臂与物体，桌面仍属于渲染场景。
             foreground = cam_seg > 1
             foreground_errors.append((squared_error.sum(dim=-1) * foreground).sum().double())
             foreground_values.append(foreground.sum() * squared_error.shape[-1])
-            depth_diff = torch.where(depth_mask, (rendered.depth - cam_depth).abs(), rendered.depth.new_zeros(()))
+            depth_diff = torch.where(depth_mask, (depth - cam_depth).abs(), depth.new_zeros(()))
             depth_maes.append(depth_diff.sum() / depth_mask.sum().clamp_min(1) * 1000.0)
-            depth_errors_mm = (depth_diff[..., None] * hit_masks).sum(dim=(0, 1, 2)).double() * 1000
+            depth_errors_mm = (depth_diff[..., None] * hit_masks).sum(dim=0).double() * 1000
             depth_stats.append(torch.stack((reference_counts, depth_counts, depth_errors_mm)))
             predicted_seg = probs.argmax(-1)
             seg_accs.append((predicted_seg == cam_seg).float().mean())
             predicted_masks = predicted_seg[..., None] == class_ids
-            seg_intersections.append((predicted_masks & class_masks).sum(dim=(0, 1, 2)))
-            seg_unions.append((predicted_masks | class_masks).sum(dim=(0, 1, 2)))
+            seg_intersections.append((predicted_masks & class_masks).sum(dim=0))
+            seg_unions.append((predicted_masks | class_masks).sum(dim=0))
 
     totals = {
         "rgb": torch.stack(rgb_losses).mean(),

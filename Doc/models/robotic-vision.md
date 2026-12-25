@@ -8,7 +8,7 @@ The `ByteDrive-Robotic/` subproject lives inside this repository and trains cali
 
 - **Encoding inputs**: left wrist, right wrist, and overhead RGB as three `[B,3,H,W]` tensors at archive resolution, with integer-pixel-center intrinsics converted to `(0.5, 0.5)` pixel centers, OpenCV world-to-camera extrinsics, axial near/far planes, and metric workspace bounds.
 - **Model output**: FP32 Level 3 volume features `[B,256,12,12,6]` after per-voxel affine-free RMSNorm (`eps=1e-5`).
-- **Training supervision**: occupancy from the fused point cloud and multi-view 3DGS supervision from every synchronized view providing `rgb`, `depth`, `depth_valid`, `seg_class`, and calibration (default `training.render_size: [320, 300]`, or `null` when all views in a frame have the same native resolution).
+- **Training supervision**: occupancy from the fused point cloud and multi-view 3DGS supervision from every synchronized view providing `rgb`, `depth`, `depth_valid`, `seg_class`, and calibration (default `training.render_size: null` keeps views at their native resolutions).
 - **Pretrained backbone**: Python 3.12 with local `ByteDrive-Robotic/model/dinov3-vits16plus-pretrain-lvd1689m` weights from [facebook/dinov3-vits16plus-pretrain-lvd1689m](https://huggingface.co/facebook/dinov3-vits16plus-pretrain-lvd1689m).
 
 ## Run from `ByteDrive-Robotic/`

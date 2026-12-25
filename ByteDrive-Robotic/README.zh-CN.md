@@ -18,7 +18,7 @@
 
 `validate` 使用保存的验证划分。迁移归档后用 `--data DIR --saved-split` 恢复原验证回合，单独传入 `--data DIR` 会评估该目录下全部合格回合。可传 `--num-workers N` 覆盖验证 DataLoader 进程数。
 
-CUDA 训练默认每微批并行 2 帧、累积 4 次，每 50 次优化更新写入 `steps.jsonl`，每 500 次更新 `last.pt`。通过 `train --resume` 从 v6 检查点保存的帧位置恢复。编码器交织四组错位 DINO 特征，以 8 px 间隔采样。
+CUDA 训练默认每微批并行 2 帧、累积 4 次，每 50 次优化更新写入 `steps.jsonl`，每 500 次更新 `last.pt`。通过 `train --resume` 从 v7 检查点保存的帧位置恢复。编码器对原图内的四组错位 DINO 特征进行交织，以 8 px 间隔采样。
 
 验证默认跟随训练精度，独立验证可传 `--precision fp32` 或 `--precision bf16` 覆盖。可用 `training.dino_cache_dir` 指定特征缓存目录，独立验证可传 `--dino-cache-dir`。关闭训练的亮度和颜色增益后，训练和同精度验证可以共享缓存。
 

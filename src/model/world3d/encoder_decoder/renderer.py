@@ -23,6 +23,7 @@ from .checks import supports_triton_cuda
 _ALPHA_THRESHOLD = 1.0 / 255.0
 _MAX_ALPHA = 0.999
 _EPS2D = 0.3
+_TORCH_RASTER_TILE = 64
 _DEPTH_ALPHA_MIN = 1e-6
 
 _SH_C0 = 0.28209479177387814
@@ -344,38 +345,77 @@ def _rasterize_torch(means, rotmats, scales, opacities, active, sh, semantic, vi
     feature_indices = torch.zeros_like(order)
     feature_indices[visible_cameras, visible_columns] = torch.arange(1, len(features), device=device)
 
-    t_running = torch.ones((num_cams, height, width), device=device, dtype=means.dtype)
-    acc_feat = torch.zeros((num_cams, height, width, num_feats), device=device, dtype=means.dtype)
-    acc_depth = torch.zeros((num_cams, height, width), device=device, dtype=means.dtype)
-    acc_alpha = torch.zeros((num_cams, height, width), device=device, dtype=means.dtype)
+    def composite(camera_ids, indices, feature_ids, x, y):
+        t_running = torch.ones((len(camera_ids), *x.shape), device=device, dtype=means.dtype)
+        acc_feat = torch.zeros((len(camera_ids), *x.shape, num_feats), device=device, dtype=means.dtype)
+        acc_depth = torch.zeros((len(camera_ids), *x.shape), device=device, dtype=means.dtype)
+        acc_alpha = torch.zeros((len(camera_ids), *x.shape), device=device, dtype=means.dtype)
 
-    for start in range(0, max_valid, chunk_size):
-        idx = order[:, start:start + chunk_size]
-        valid_c = on_screen[cam_ids, idx]
-        px_c = px[cam_ids, idx][:, None, None, :]
-        py_c = py[cam_ids, idx][:, None, None, :]
-        dx = xx[None, :, :, None] - px_c
-        dy = yy[None, :, :, None] - py_c
-        ic00 = inv_cov00[cam_ids, idx][:, None, None, :]
-        ic01 = inv_cov01[cam_ids, idx][:, None, None, :]
-        ic11 = inv_cov11[cam_ids, idx][:, None, None, :]
-        power = -0.5 * (ic00 * dx * dx + 2.0 * ic01 * dx * dy + ic11 * dy * dy)
-        alpha_g = (opacities[idx][:, None, None, :] * torch.exp(power.clamp_max(0.0))).clamp_max(_MAX_ALPHA)
-        keep = valid_c[:, None, None, :] & (alpha_g >= _ALPHA_THRESHOLD)
-        alpha_g = torch.where(keep, alpha_g, alpha_g.new_zeros(()))
-        one_minus = 1.0 - alpha_g
-        if idx.shape[1] > 1:
-            prefix = torch.cumprod(one_minus[..., :-1], dim=-1)
-            t_excl = torch.cat((torch.ones_like(one_minus[..., :1]), prefix), dim=-1)
-        else:
-            t_excl = torch.ones_like(one_minus)
-        weights = t_running[..., None] * t_excl * alpha_g
-        feat_c = features[feature_indices[:, start:start + chunk_size]]
-        z_c = z[cam_ids, idx][:, None, None, :]
-        acc_feat = acc_feat + torch.einsum("chwg,cgf->chwf", weights, feat_c)
-        acc_depth = acc_depth + (weights * z_c).sum(dim=-1)
-        acc_alpha = acc_alpha + weights.sum(dim=-1)
-        t_running = t_running * one_minus.prod(dim=-1)
+        for start in range(0, indices.shape[1], chunk_size):
+            idx = indices[:, start:start + chunk_size]
+            valid_c = on_screen[camera_ids, idx]
+            px_c = px[camera_ids, idx][:, None, None, :]
+            py_c = py[camera_ids, idx][:, None, None, :]
+            dx = x[None, :, :, None] - px_c
+            dy = y[None, :, :, None] - py_c
+            ic00 = inv_cov00[camera_ids, idx][:, None, None, :]
+            ic01 = inv_cov01[camera_ids, idx][:, None, None, :]
+            ic11 = inv_cov11[camera_ids, idx][:, None, None, :]
+            power = -0.5 * (ic00 * dx * dx + 2.0 * ic01 * dx * dy + ic11 * dy * dy)
+            alpha_g = (opacities[idx][:, None, None, :] * torch.exp(power.clamp_max(0.0))).clamp_max(_MAX_ALPHA)
+            keep = valid_c[:, None, None, :] & (alpha_g >= _ALPHA_THRESHOLD)
+            alpha_g = torch.where(keep, alpha_g, alpha_g.new_zeros(()))
+            one_minus = 1.0 - alpha_g
+            if idx.shape[1] > 1:
+                prefix = torch.cumprod(one_minus[..., :-1], dim=-1)
+                t_excl = torch.cat((torch.ones_like(one_minus[..., :1]), prefix), dim=-1)
+            else:
+                t_excl = torch.ones_like(one_minus)
+            weights = t_running[..., None] * t_excl * alpha_g
+            feat_c = features[feature_ids[:, start:start + chunk_size]]
+            z_c = z[camera_ids, idx][:, None, None, :]
+            acc_feat = acc_feat + torch.einsum("chwg,cgf->chwf", weights, feat_c)
+            acc_depth = acc_depth + (weights * z_c).sum(dim=-1)
+            acc_alpha = acc_alpha + weights.sum(dim=-1)
+            t_running = t_running * one_minus.prod(dim=-1)
+
+        if not indices.numel():
+            zero = (px.sum() + py.sum() + inv_cov00.sum() + inv_cov01.sum() + inv_cov11.sum()
+                    + opacities.sum() + features.sum() + z.sum()) * 0.0
+            acc_feat, acc_depth, acc_alpha = acc_feat + zero, acc_depth + zero, acc_alpha + zero
+        return acc_feat, acc_depth, acc_alpha
+
+    tile = _TORCH_RASTER_TILE
+    if width * height <= 4 * tile * tile:
+        acc_feat, acc_depth, acc_alpha = composite(cam_ids, order, feature_indices, xx, yy)
+    else:
+        # 原图分块使用实际 alpha 阈值的包围盒，避免保留全图的反向缓存。
+        with torch.no_grad():
+            cutoff = 2 * (opacities / _ALPHA_THRESHOLD).clamp_min(1).log()
+            reliable = (cov00 * cov11 - cov01.square()) >= 1e-6
+            rx = torch.where(reliable, (cutoff * cov00).clamp_min(0).sqrt() + 0.5, torch.inf)
+            ry = torch.where(reliable, (cutoff * cov11).clamp_min(0).sqrt() + 0.5, torch.inf)
+            left, right = px - rx, px + rx
+            top, bottom = py - ry, py + ry
+
+        cameras = []
+        for camera in range(num_cams):
+            camera_order = order[camera]
+            visible = on_screen[camera, camera_order]
+            rows = []
+            for y0 in range(0, height, tile):
+                y1 = min(y0 + tile, height)
+                in_row = visible & (top[camera, camera_order] <= y1) & (bottom[camera, camera_order] >= y0)
+                blocks = []
+                for x0 in range(0, width, tile):
+                    x1 = min(x0 + tile, width)
+                    inside = in_row & (left[camera, camera_order] <= x1) & (right[camera, camera_order] >= x0)
+                    blocks.append(composite(cam_ids[camera:camera + 1], camera_order[inside][None],
+                                            feature_indices[camera, inside][None],
+                                            xx[y0:y1, x0:x1], yy[y0:y1, x0:x1]))
+                rows.append(tuple(torch.cat(parts, dim=2) for parts in zip(*blocks, strict=True)))
+            cameras.append(tuple(torch.cat(parts, dim=1) for parts in zip(*rows, strict=True)))
+        acc_feat, acc_depth, acc_alpha = (torch.cat(parts, dim=0) for parts in zip(*cameras, strict=True))
 
     expected_depth = _expected_depth(acc_depth, acc_alpha)
     return RenderedViews(
@@ -503,19 +543,25 @@ def render_packed_gaussian_frames(gaussians, cameras, *, sh_degree, near_plane, 
                                   covariance_backend="torch"):
     """渲染按设备索引组织的批量场景，并在 tile 相交前完成相机与场景关联。
 
-    cameras 为按源帧顺序排列的 (viewmat, K, height, width) 元组。
+    cameras 按源帧排列，每帧为单相机组元组或多个同尺寸相机组元组。
     gsplat 在共享数组上完成投影后，通过将跨帧配对的 radii 置零剔除无效组合。
     """
     groups = {}
-    for frame, (viewmats, intrinsics, height, width) in enumerate(cameras):
-        groups.setdefault((height, width), []).append((frame, viewmats, intrinsics))
-    outputs = [None] * len(cameras)
+    outputs = []
+    single = []
+    for frame, per_frame in enumerate(cameras):
+        is_single = isinstance(per_frame[0], torch.Tensor)
+        single.append(is_single)
+        per_frame = (per_frame,) if is_single else per_frame
+        outputs.append([None] * len(per_frame))
+        for number, (viewmats, intrinsics, height, width) in enumerate(per_frame):
+            groups.setdefault((height, width), []).append(((frame, number), viewmats, intrinsics))
     field = gaussians.field
     gaussian_frames = gaussians.frame_indices.repeat_interleave(field.opacity.shape[1])
     for (height, width), scenes in groups.items():
         indices, views, intrinsics = zip(*scenes, strict=True)
         counts = tuple(len(view) for view in views)
-        camera_frames = gaussian_frames.new_tensor([index for index, count in zip(indices, counts, strict=True)
+        camera_frames = gaussian_frames.new_tensor([frame for (frame, _), count in zip(indices, counts, strict=True)
                                                     for _ in range(count)])
         rendered = render_gaussians(
             field.center, field.scale, field.rotation, field.opacity, field.color, field.semantic,
@@ -525,12 +571,12 @@ def render_packed_gaussian_frames(gaussians, cameras, *, sh_degree, near_plane, 
             gaussian_frames=gaussian_frames, camera_frames=camera_frames,
             feature_backend=feature_backend, covariance_backend=covariance_backend,
         )
-        for index, rgb, depth, semantic, alpha in zip(
+        for (frame, number), rgb, depth, semantic, alpha in zip(
             indices, rendered.rgb.split(counts), rendered.depth.split(counts),
             rendered.semantic.split(counts), rendered.alpha.split(counts), strict=True,
         ):
-            outputs[index] = RenderedViews(rgb, depth, semantic, alpha)
-    return outputs
+            outputs[frame][number] = RenderedViews(rgb, depth, semantic, alpha)
+    return [groups[0] if is_single else tuple(groups) for groups, is_single in zip(outputs, single, strict=True)]
 
 
 def _render_nonempty_group(fields, views, height, width, sh_degree, near_plane, far_plane, *, feature_backend="torch",

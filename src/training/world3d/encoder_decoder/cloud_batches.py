@@ -62,7 +62,7 @@ class CloudOrder(Sampler):
 
 
 def _collate(clouds):
-    has_views = bool(clouds) and len(clouds[0]) == 4 and isinstance(clouds[0][3], dict)
+    has_views = bool(clouds) and len(clouds[0]) == 4 and isinstance(clouds[0][3], (dict, tuple))
     has_previous = bool(clouds) and len(clouds[0]) == 4 and not has_views
     xyz, rgb, bounds, lengths = [], [], [], []
     prev_xyz, prev_lengths = [], []
@@ -70,8 +70,9 @@ def _collate(clouds):
     for item, cloud in enumerate(clouds):
         if has_views:
             points, colors, workspace = (torch.from_numpy(values) for values in cloud[:3])
-            views = cloud[3]
-            view_groups.setdefault(views["rgb"].shape[1:3], []).append((item, views))
+            groups = (cloud[3],) if isinstance(cloud[3], dict) else cloud[3]
+            for number, views in enumerate(groups):
+                view_groups.setdefault(views["rgb"].shape[1:3], []).append(((item, number), views))
         elif has_previous:
             points, colors, workspace, prev_points = (torch.from_numpy(values) for values in cloud)
         else:

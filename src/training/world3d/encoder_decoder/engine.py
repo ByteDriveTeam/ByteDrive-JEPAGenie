@@ -35,7 +35,7 @@ from .cloud_batches import SAMPLING_KEYS, CloudOrder, cloud_loader
 
 VERSION = 18
 INFERENCE_VERSIONS = (17, VERSION)
-TRAINING_OBJECTIVE_VERSION = 15
+TRAINING_OBJECTIVE_VERSION = 16
 
 
 def select_device(name):
@@ -84,13 +84,15 @@ def _batch(batch, device, sizes):
         value.to(device=device, non_blocking=value.is_pinned())
         for value in (xyz, rgb, bounds)
     )
-    views_list = [None] * len(lengths)
+    by_frame = [{} for _ in lengths]
     for items, counts, fields in packed_views:
         views = {key: value.to(device=device, non_blocking=value.is_pinned()) for key, value in fields.items()}
         views["rgb"] = views["rgb"].float().div_(255.0)
         split_fields = [value.split(counts) for value in views.values()]
-        for item, values in zip(items, zip(*split_fields, strict=True), strict=True):
-            views_list[item] = dict(zip(views, values, strict=True))
+        for (item, number), values in zip(items, zip(*split_fields, strict=True), strict=True):
+            by_frame[item][number] = dict(zip(views, values, strict=True))
+    views_list = [tuple(groups[index] for index in sorted(groups)) or None for groups in by_frame]
+    views_list = [groups[0] if groups is not None and len(groups) == 1 else groups for groups in views_list]
     return [RenderTargets(points, colors, sizes, workspace, views=views)
             for points, colors, workspace, views in zip(
                 xyz.split(lengths), rgb.split(lengths), bounds, views_list, strict=True)]

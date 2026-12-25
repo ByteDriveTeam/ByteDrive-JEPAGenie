@@ -1168,7 +1168,7 @@ def test_camera_subset_is_read_before_decode_and_packed_for_transfer(tmp_path, m
     with ViewCloudFrames(episodes, render_size=cfg["render_size"]) as ds:
         indexed = [(0, seed, 2), (2, seed, 2), (1, seed, 2)]
         batch = next(iter(cloud_loader(ds, cfg, device, indexed)))
-        assert [(items, sizes) for items, sizes, _ in batch[4]] == [((0, 2), [2, 1]), ((1,), [2])]
+        assert [(items, sizes) for items, sizes, _ in batch[4]] == [(((0, 0), (2, 0)), [2, 1]), (((1, 0),), [2])]
         transferred = []
         to = torch.Tensor.to
 
@@ -1721,7 +1721,7 @@ def test_epoch_rotation_mid_epoch_resume_and_reload(tmp_path):
     left = torch.load(continued["checkpoint"], weights_only=True)
     right = torch.load(uninterrupted["checkpoint"], weights_only=True)
     assert left["version"] == right["version"] == 18
-    assert left["training_objective_version"] == right["training_objective_version"] == 15
+    assert left["training_objective_version"] == right["training_objective_version"] == 16
     assert left["settings"]["latent_channels"] == 16
     assert continued["step"] == uninterrupted["step"] == 12
     assert all(torch.equal(tensor, right["model"][name]) for name, tensor in left["model"].items())
@@ -2041,7 +2041,7 @@ def test_frame_stride_periodic_validation_and_compile_decode(tmp_path, monkeypat
 
     preset = load_config("config/world3d-train-4h.yaml")
     assert preset["world3d_encoder_decoder"]["frame_stride"] == 5
-    assert preset["world3d_encoder_decoder"]["render_size"] == [320, 300]
+    assert preset["world3d_encoder_decoder"]["render_size"] is None
     assert preset["world3d_world_model"]["stream_non_overlapping"] is True
 
 
@@ -2983,6 +2983,14 @@ def test_render_gaussian_group_and_packed_frames_with_mock_gsplat(monkeypatch):
     assert out[1].alpha.count_nonzero().item() == 0
     torch.testing.assert_close(out[2].semantic[0, 0, 0], torch.tensor([0.0, 0.0, 0.6, 0.0]))
 
+    mixed = [(cameras[0], cameras[1]), (cameras[1],), (cameras[2],)]
+    out = renderer.render_packed_gaussian_frames(packed, mixed, sh_degree=1, near_plane=0.01, far_plane=3.0)
+    assert [tuple(view.rgb.shape[:3] for view in frame) for frame in out] == [
+        ((2, 2, 2), (1, 1, 1)), ((1, 1, 1),), ((1, 2, 2),),
+    ]
+    torch.testing.assert_close(out[0][1].alpha[0, 0, 0], torch.tensor(1.2))
+    assert not out[1][0].alpha.any()
+
     # 2) render_gaussian_group：保留空帧零梯度路径并还原各帧相机数。
     fields = [make_field(1, sem_index=0), make_field(0), make_field(1, sem_index=2)]
     inputs = [tuple(val.requires_grad_() for val in (f.center, f.scale, f.rotation, f.opacity, f.color, f.semantic))
@@ -3026,6 +3034,37 @@ def test_render_gaussian_group_and_packed_frames_with_mock_gsplat(monkeypatch):
     monkeypatch.setattr(losses, "render_gaussians", lambda *_a, **_kw: pytest.fail("不应重复调用 render_gaussians"))
     totals, _metrics = reconstruction_terms(decoded, [target], cfg, rendered_views=pre)
     assert math.isfinite(float(totals["rgb"]))
+
+    # 每帧按真实像素归约，大图中的四个像素不能与小图的一个像素等权。
+    small = {key: value[:, :1, :1] if key in ("rgb", "depth", "depth_valid", "seg") else value
+             for key, value in target.views.items()}
+    target.views = (target.views, small)
+    rgb = torch.full((1, 1, 1, 3), 0.7, requires_grad=True)
+    other = RenderedViews(rgb, torch.ones(1, 1, 1), torch.full((1, 1, 1, 4), 0.25), torch.full((1, 1, 1), 0.5))
+    totals, _ = reconstruction_terms(decoded, [target], {**cfg, "ssim_weight": 0}, rendered_views=[(*pre, other)])
+    torch.testing.assert_close(totals["rgb"], torch.tensor((4 * 0.2 + 0.7) / 5))
+    torch.testing.assert_close(torch.autograd.grad(totals["rgb"], rgb)[0], torch.full_like(rgb, 1 / 15))
+
+
+def test_native_torch_raster_tiles_match_full_image_and_gradients(monkeypatch):
+    center = torch.tensor([[[-0.18, 0.02, 1.2]], [[0.16, -0.08, 1.3]]], requires_grad=True)
+    scale = torch.tensor([[[0.08, 0.03, 0.05]], [[0.07, 0.04, 0.06]]], requires_grad=True)
+    rotation = torch.tensor([[[0.8, 0.6, 0, -0.6, 0.8, 0]]]).expand(2, 1, 6)
+    opacity = torch.tensor([[0.6], [0.8]], requires_grad=True)
+    color = torch.zeros(2, 1, 1, 3, requires_grad=True)
+    semantic = torch.ones(2, 1, 4) / 4
+    view = torch.eye(4)[None]
+    K = torch.tensor([[[40., 0., 17.], [0., 40., 13.], [0., 0., 1.]]])
+
+    def run(tile):
+        monkeypatch.setattr(renderer, "_TORCH_RASTER_TILE", tile)
+        result = render_gaussians(center, scale, rotation, opacity, color, semantic, view, K, 34, 26,
+                                  sh_degree=0, backend="torch", all_active=True, rotation_orthonormal=True)
+        outputs = (result.rgb, result.alpha, result.depth, result.semantic)
+        grads = torch.autograd.grad(sum(value.sum() for value in outputs), (center, scale, opacity, color))
+        return outputs, grads
+
+    torch.testing.assert_close(run(8), run(64), rtol=5e-5, atol=2e-5)
 
 
 def test_triton_and_cuda_backends_fallback_safely_on_cpu(tmp_path):

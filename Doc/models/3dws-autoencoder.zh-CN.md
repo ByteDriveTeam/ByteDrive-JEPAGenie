@@ -22,9 +22,9 @@ Encoder 将每个视图的点云打包，通过样本前缀偏移和带批索引
 
 启动时校验多视角归档的帧标定、数组形状和 dtype，并在 `output/cache/3dws-view-index` 复用逐归档索引。文件元数据或相机筛选规则改变时重扫相应归档。分布式训练由 rank 0 建立划分并广播，错误信息指向文件及出错的帧和字段。压缩载荷在读取时校验。
 
-训练目标 v15 包含 RGB、深度、语义、四级占用、双视图一致性、覆盖损失和不透明度软边界正则。覆盖损失惩罚漏画有效前景和向背景多画。期望深度回归使用可靠命中像素，日志按类别报告深度覆盖率与命中 MAE。默认前 10% 用真值占用，10%–40% 按帧增加预测网格概率，随后使用预测网格。验证和推理始终使用预测网格。
+训练目标 v16 包含 RGB、深度、语义、四级占用、双视图一致性、覆盖损失和不透明度软边界正则。覆盖损失惩罚漏画有效前景和向背景多画。期望深度回归使用可靠命中像素，日志按类别报告深度覆盖率与命中 MAE。默认前 10% 用真值占用，10%–40% 按帧增加预测网格概率，随后使用预测网格。验证和推理始终使用预测网格。
 
-使用 `train-3dws-encoder-decoder` 从兼具点云与多视角图像的原始归档训练（默认 `render_size: [320, 300]`）。`last.pt` 保存完整训练状态，用 `--resume latest` 精确续训。最近十份 `epoch_XXXXXX.pt` 和 `best.pt` 保存用于验证的 EMA 权重及元数据。默认每轮保存一次（`checkpoint_every_epochs: 1`），常规权重独立于验证成绩保存。`best.pt` 依据以最终目标权重计量的最低验证损失更新，选优包含启用的周期验证和 `--max-steps` 停止时的验证。推理和 v4 latent 缓存生成（`encoding_revision: 6`）支持 v17 和 v18 检查点。v17 沿用原尺度，v18 按世界 XYZ 对旋转后的高斯做协方差变换。精确续训要求 v18 检查点、v15 训练目标及匹配的训练配置。`cameras_per_step > 0` 时，每帧在读盘前确定性抽取相机，两份增强视图共用该子集。验证及 `cameras_per_step: 0` 使用全部可用相机。
+使用 `train-3dws-encoder-decoder` 从兼具点云与多视角图像的原始归档训练（默认 `render_size: null`，各路相机保持原尺寸）。`last.pt` 保存完整训练状态，用 `--resume latest` 精确续训。最近十份 `epoch_XXXXXX.pt` 和 `best.pt` 保存用于验证的 EMA 权重及元数据。默认每轮保存一次（`checkpoint_every_epochs: 1`），常规权重独立于验证成绩保存。`best.pt` 依据以最终目标权重计量的最低验证损失更新，选优包含启用的周期验证和 `--max-steps` 停止时的验证。推理和 v4 latent 缓存生成（`encoding_revision: 6`）支持 v17 和 v18 检查点。v17 沿用原尺度，v18 按世界 XYZ 对旋转后的高斯做协方差变换。精确续训要求 v18 检查点、v16 训练目标及匹配的训练配置。`cameras_per_step > 0` 时，每帧在读盘前确定性抽取相机，两份增强视图共用该子集。验证及 `cameras_per_step: 0` 使用全部可用相机。
 
 CUDA 默认使用 BF16 autocast，几何、6D 旋转正交化与损失使用 FP32。CPU 使用 FP32。学习率在计划优化器更新步数的前 5% 预热，随后余弦衰减。可用 YAML 中每 rank 的 `accumulation_steps` 增大有效批量。训练默认打乱每回合的 64 帧块，再混洗每组 8 块内的帧。每 rank 有 4 个持久 worker，各预取 2 批。设 `num_workers: 0` 可同步加载，用 `validation_num_workers` 覆盖验证进程数（默认 `null` 时上限为 `min(2, num_workers)`），设 `prefetch_validation: true` 在首个训练批后预启动首轮验证迭代器，新训练可设 `shuffle_mode: global` 做全局置换。可选运行时开关（`packed_gaussians`、`sparse_depthwise_backend`、`point_qk_backend`、`gaussian_feature_backend`、`ssim_backend`）默认均为保守的 `false`/`torch`，不支持的设备自动回退 PyTorch，且允许在续训时调整。[训练依赖](../usage/setup.zh-CN.md#训练依赖) · [默认配置](../../config/default.yaml)
 

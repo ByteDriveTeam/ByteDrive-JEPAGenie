@@ -71,25 +71,6 @@ def _aggregate_values(sampled, weights):
     return (sampled * weights).sum((1, 5)).flatten(1, 2).transpose(1, 2)
 
 
-def _sample_and_aggregate(field, grid, bias_query, scores, valid, dim, backend):
-    batch, views, heads, count, points = grid.shape[:-1]
-    if backend == "cuda_fused":
-        from .attention_sampling_cuda import sample_weighted_values
-
-        # 注意力偏置仍需在各采样位置读取可学习键向量。
-        keys = _sample_values(field[:, dim:], grid, batch, views, heads, count, points)
-        weights = _attention_weights(keys, bias_query, scores, valid, keys.shape[3])
-        return sample_weighted_values(field[:, :dim], grid, weights)
-    sampled = _sample_values(field, grid, batch, views, heads, count, points)
-    sampled, keys = sampled.split((dim, field.shape[1] - dim), dim=3)
-    weights = _attention_weights(keys, bias_query, scores, valid, keys.shape[3])
-    if backend == "cuda":
-        from .attention_cuda import aggregate_values
-
-        return aggregate_values(sampled, weights)
-    return _aggregate_values(sampled, weights)
-
-
 class CalibratedAttention(nn.Module):
     """四头、每相机四点的带像素边界掩码的注意力。"""
 
@@ -117,18 +98,19 @@ class CalibratedAttention(nn.Module):
             self.offsets.bias.copy_((pattern * math.atanh(0.25)).flatten().repeat(self.cameras * self.heads))
 
     def forward(self, query, features, pixels, in_depth, geometry, image_sizes, active_views=None):
-        batch, views, channels, patch_h, patch_w = features.shape
-        count = query.shape[1]
+        batch, views, count = pixels.shape[:3]
+        channels = query.shape[-1]
         heads, points = self.heads, self.points
         dim = channels // heads
+        if isinstance(features, torch.Tensor):
+            features = ((tuple(range(views)), features),)
         normalized = self.query_norm(query)
         offsets = self.offsets(normalized).view(batch, count, views, heads, points, 2)
         weights = self.scores(normalized).view(batch, count, views, heads, points)
         geometry_bias = self.bias_geometry(geometry.to(self.bias_geometry.weight.dtype))
         bias_query = self.bias_query(normalized).unsqueeze(1) + geometry_bias
         bias_query = bias_query.unflatten(-1, (heads, self.bias_dim)).permute(0, 1, 3, 4, 2)
-        field = features.reshape(batch * views * heads, dim, patch_h, patch_w)
-        field = torch.cat((field, self.bias_key(field)), dim=1)
+        backend = self.backend if query.is_cuda and 0 < dim <= 128 and batch and count else "torch"
         with torch.autocast(query.device.type, enabled=False):
             sizes = pixels.new_tensor(image_sizes)
             height, width = sizes.unbind(-1)
@@ -141,8 +123,41 @@ class CalibratedAttention(nn.Module):
                      & (x < width.view(1, views, 1, 1, 1)) & (y < height.view(1, views, 1, 1, 1)))
             if active_views is not None:
                 valid = valid & active_views[:, :, None, None, None]
-            axes = xy.new_tensor([patch_w * DINO_FEATURE_STRIDE, patch_h * DINO_FEATURE_STRIDE])
-            grid = (2 * xy / axes - 1).masked_fill(~valid.unsqueeze(-1), -2)
-            backend = self.backend if field.is_cuda and 0 < dim <= 128 and batch and count else "torch"
-            result = _sample_and_aggregate(field, grid, bias_query, weights, valid, dim, backend)
+        sampled_groups = []
+        keys_by_view = [None] * views
+        for indices, group in features:
+            patch_h, patch_w = group.shape[-2:]
+            field = group.reshape(batch * len(indices) * heads, dim, patch_h, patch_w)
+            key_field = self.bias_key(field)
+            with torch.autocast(query.device.type, enabled=False):
+                extent = xy.new_tensor([patch_w, patch_h])
+                # 首个真实 patch 中心在 8 px，边缘带复用最近中心而不混入零值。
+                centers = torch.minimum((xy[:, indices] / DINO_FEATURE_STRIDE - 1).clamp_min(0), extent - 1)
+                grid = (2 * (centers + 0.5) / extent - 1).masked_fill(~valid[:, indices].unsqueeze(-1), -2)
+                sample_args = (grid, batch, len(indices), heads, count, points)
+                if backend == "cuda_fused":
+                    keys = _sample_values(key_field, *sample_args)
+                    values = field
+                else:
+                    sampled = _sample_values(torch.cat((field, key_field), dim=1), *sample_args)
+                    values, keys = sampled.split((dim, self.bias_dim), dim=3)
+            for index, key in zip(indices, keys.unbind(1), strict=True):
+                keys_by_view[index] = key
+            sampled_groups.append((indices, grid, values))
+
+        with torch.autocast(query.device.type, enabled=False):
+            weights = _attention_weights(torch.stack(keys_by_view, dim=1), bias_query, weights, valid, self.bias_dim)
+            if backend == "cuda_fused":
+                from .attention_sampling_cuda import sample_weighted_values
+
+                result = sum(sample_weighted_values(values, grid, weights[..., indices, :].contiguous())
+                             for indices, grid, values in sampled_groups)
+            else:
+                aggregate = _aggregate_values
+                if backend == "cuda":
+                    from .attention_cuda import aggregate_values
+
+                    aggregate = aggregate_values
+                result = sum(aggregate(values, weights[..., indices, :].contiguous())
+                             for indices, _, values in sampled_groups)
         return query + self.output(result.to(query.dtype))

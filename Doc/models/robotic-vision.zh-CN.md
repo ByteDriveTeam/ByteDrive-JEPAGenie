@@ -8,7 +8,7 @@
 
 - **编码输入**：左腕、右腕和顶视三路原尺寸 `[B,3,H,W]` RGB 张量，以及整数像素中心内参（读取时转换为左上像素中心 `(0.5, 0.5)`）、OpenCV 世界到相机外参、轴向近远裁剪面与米制工作区边界。
 - **模型输出**：经逐体素无仿射 RMSNorm（`eps=1e-5`）后的 FP32 Level 3 体素特征 `[B,256,12,12,6]`。
-- **训练监督**：融合点云四级占用监督，以及同帧所有具备 `rgb`、`depth`、`depth_valid`、`seg_class` 和标定的相机 3DGS 监督（默认 `training.render_size: [320, 300]`，同帧各路原始尺寸一致时可设为 `null`）。
+- **训练监督**：融合点云四级占用监督，以及同帧所有具备 `rgb`、`depth`、`depth_valid`、`seg_class` 和标定的相机 3DGS 监督（默认 `training.render_size: null`，各路使用原尺寸并按尺寸组渲染）。
 - **预训练骨干**：Python 3.12 及位于 `ByteDrive-Robotic/model/dinov3-vits16plus-pretrain-lvd1689m` 的本地 [facebook/dinov3-vits16plus-pretrain-lvd1689m](https://huggingface.co/facebook/dinov3-vits16plus-pretrain-lvd1689m) 权重。
 
 ## 在 `ByteDrive-Robotic/` 目录运行

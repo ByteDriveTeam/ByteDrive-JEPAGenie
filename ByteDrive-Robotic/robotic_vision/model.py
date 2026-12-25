@@ -3,7 +3,7 @@
 模块: robotic_vision/model.py
 依赖: torch, transformers, ByteDrive-JEPAGenie
 读取配置: model, supervision, collector_root, dino_weights
-对外接口: FrozenDino, VolumeModel, VisionModel, group_views, pack_features
+对外接口: FrozenDino, VolumeModel, VisionModel, group_views
 """
 
 import math
@@ -29,18 +29,6 @@ def group_views(images, image_sizes):
         groups.setdefault(size, []).append(index)
     for indices in groups.values():
         yield indices, torch.stack([images[index] for index in indices], dim=1)
-
-
-def pack_features(groups, count):
-    """恢复视角顺序并在特征图右下侧补齐，保留原图坐标原点。"""
-    views = [None] * count
-    for indices, tokens in groups:
-        for index, token in zip(indices, tokens.unbind(1), strict=True):
-            views[index] = token
-    height = max(view.shape[-2] for view in views)
-    width = max(view.shape[-1] for view in views)
-    return torch.stack([F.pad(view, (0, width - view.shape[-1], 0, height - view.shape[-2]))
-                        for view in views], dim=1)
 
 
 class FrozenDino(nn.Module):
@@ -75,24 +63,32 @@ class FrozenDino(nn.Module):
 
     @torch.no_grad()
     def forward(self, rgb):
-        """交织四组错位的 16 像素 patch，特征中心以 8 像素间隔排列。"""
+        """交织完全落在原图内的四组 patch，首个特征中心为 (8, 8)。"""
         batch, views, _, height, width = rgb.shape
-        images = (rgb.float().flatten(0, 1) - self.mean) / self.std
         patch_size = _DINO_PATCH_SIZE
-        images = F.pad(images, (0, (-width) % patch_size, 0, (-height) % patch_size))
-        height, width = images.shape[-2:]
+        if min(height, width) < patch_size:
+            raise ValueError(f"DINO 图像高宽必须至少为 {patch_size} 像素")
+        images = (rgb.float().flatten(0, 1) - self.mean) / self.std
         stride = DINO_FEATURE_STRIDE
-        pad = (patch_size - stride) // 2
-        images = F.pad(images, (pad, pad, pad, pad))
         weight_dtype = next(self.backbone.parameters()).dtype
-        phases = []
-        for dy in (0, stride):
-            for dx in (0, stride):
-                crop = images[..., dy:dy + height, dx:dx + width].contiguous().to(weight_dtype)
-                phases.append(self.backbone(pixel_values=crop).last_hidden_state[:, 5:])
-        patch_h, patch_w = height // patch_size, width // patch_size
-        tokens = torch.stack(phases, dim=1).reshape(batch, views, 2, 2, patch_h, patch_w, 384)
-        return tokens.permute(0, 1, 6, 4, 2, 5, 3).reshape(batch, views, 384, patch_h * 2, patch_w * 2)
+        dense_h = (height - patch_size) // stride + 1
+        dense_w = (width - patch_size) // stride + 1
+        features = None
+        for vertical in range(2):
+            dy = vertical * stride
+            patch_h = (height - dy) // patch_size
+            for horizontal in range(2):
+                dx = horizontal * stride
+                patch_w = (width - dx) // patch_size
+                if not (patch_h and patch_w):
+                    continue
+                crop = images[..., dy:dy + patch_h * patch_size, dx:dx + patch_w * patch_size]
+                tokens = self.backbone(pixel_values=crop.contiguous().to(weight_dtype)).last_hidden_state[:, 5:]
+                if features is None:
+                    features = tokens.new_empty((batch, views, 384, dense_h, dense_w))
+                features[..., vertical::2, horizontal::2] = tokens.transpose(1, 2).reshape(
+                    batch, views, 384, patch_h, patch_w)
+        return features
 
 
 class VolumeModel(nn.Module):
@@ -158,7 +154,9 @@ class VolumeModel(nn.Module):
 
     def encode(self, tokens, K, view, near_far, bounds, image_sizes, *, active_views=None):
         """返回用于辅助 Occ 的 Level 2 特征和用于解码与控制的 Level 3 特征。"""
-        if self.compile_encoder and tokens.is_cuda:
+        if isinstance(tokens, torch.Tensor):
+            tokens = ((tuple(range(tokens.shape[1])), tokens),)
+        if self.compile_encoder and tokens[0][1].is_cuda:
             if self._compiled_encode is None:
                 compiler = self.collector.load("src.training.compile")
                 if compiler.resolve_compile("auto", tokens.device):
@@ -170,12 +168,14 @@ class VolumeModel(nn.Module):
     def _encode(self, tokens, K, view, near_far, bounds, image_sizes, *, active_views):
         normalize_latent = self.collector.load(_ENCODER_DECODER).normalize_latent
 
-        batch, views = tokens.shape[:2]
-        if not torch.is_autocast_enabled(tokens.device.type):
-            tokens = tokens.to(self.values.weight.dtype)
-        values = self.values(tokens.flatten(0, 1)).unflatten(0, (batch, views))
+        batch = tokens[0][1].shape[0]
+        values = []
+        for indices, group in tokens:
+            if not torch.is_autocast_enabled(group.device.type):
+                group = group.to(self.values.weight.dtype)
+            values.append((indices, self.values(group.flatten(0, 1)).unflatten(0, (batch, len(indices)))))
         pixels, in_depth, geometry = project_centers(self.centers2, K, view, near_far, bounds)
-        query = self.query.to(values.dtype).unsqueeze(0).expand(batch, -1, -1)
+        query = self.query.to(values[0][1].dtype).unsqueeze(0).expand(batch, -1, -1)
         for attention, refine in zip(self.attention, self.refine_queries, strict=True):
             query = attention(query, values, pixels, in_depth, geometry, image_sizes, active_views)
             level2 = refine(query.transpose(1, 2).unflatten(-1, self.sizes[1]).contiguous())
@@ -279,5 +279,4 @@ class VisionModel(nn.Module):
     def _features(self, rgb, K, world_to_camera, near_far, bounds):
         validate_inputs(rgb, K, world_to_camera, near_far, bounds)
         sizes = tuple(image.shape[-2:] for image in rgb)
-        return pack_features(((indices, self.dino(images)) for indices, images in group_views(rgb, sizes)),
-                             len(rgb)), sizes
+        return tuple((indices, self.dino(images)) for indices, images in group_views(rgb, sizes)), sizes

@@ -24,12 +24,16 @@ def collate_frames(samples):
     for group in groups.values():
         xyz, colors, bounds, views, encoders = zip(*group, strict=True)
         clouds = tuple((torch.as_tensor(points), torch.as_tensor(rgb)) for points, rgb in zip(xyz, colors, strict=True))
-        cameras = tuple({key: torch.as_tensor(value) for key, value in view.items()} for view in views)
+        cameras = []
+        for frame in views:
+            groups = (frame,) if isinstance(frame, dict) else frame
+            converted = tuple({key: torch.as_tensor(value) for key, value in view.items()} for view in groups)
+            cameras.append(converted[0] if len(converted) == 1 else converted)
         encoder = {key: torch.stack([torch.as_tensor(frame[key]) for frame in encoders])
                    for key in ("K", "viewmat", "near_far")}
         encoder["rgb"] = tuple(torch.stack([torch.as_tensor(image) for image in camera])
                                for camera in zip(*(frame["rgb"] for frame in encoders), strict=True))
-        batches.append((clouds, torch.stack([torch.as_tensor(workspace) for workspace in bounds]), cameras, encoder))
+        batches.append((clouds, torch.stack([torch.as_tensor(workspace) for workspace in bounds]), tuple(cameras), encoder))
     return batches
 
 
