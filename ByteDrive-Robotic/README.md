@@ -18,7 +18,7 @@ Pass `--config` to `check-data` or `train` to override [defaults](config/default
 
 `validate` uses the saved split. Use `--data DIR --saved-split` to locate that split after moving the archives, or use `--data DIR` to evaluate every eligible episode in DIR. Pass `--num-workers N` to override validation DataLoader workers.
 
-CUDA training defaults to 2 frames per microbatch and 4 accumulation steps. It writes `steps.jsonl` every 50 updates and updates `last.pt` every 500 updates. Run `train --resume` with a v7 checkpoint to continue at the saved frame position. The encoder interleaves four shifted DINO passes to sample real image patches at 8 px intervals.
+CUDA training defaults to 2 frames per microbatch and 4 accumulation steps. It writes `steps.jsonl` every 50 updates and updates `last.pt` every 500 updates. Run `train --resume` with a v8 checkpoint to continue at the saved frame position. The encoder runs a single DINO pass per resolution group to sample real 16×16 image patches at 16 px intervals.
 
 Validation follows the training precision. Pass `--precision fp32` or `--precision bf16` for standalone validation. Set `training.dino_cache_dir` during training, or pass `--dino-cache-dir` for standalone validation. Training and validation at the same precision share cached features when brightness and color gain are both disabled for training.
 

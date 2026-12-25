@@ -19,7 +19,6 @@ from .config.schema import GS_OCTANTS, GS_SEMANTIC_CLASSES, GS_SH_DEGREE
 
 
 _ENCODER_DECODER = "src.model.world3d.encoder_decoder"
-_DINO_PATCH_SIZE = 16
 
 
 def group_views(images, image_sizes):
@@ -41,7 +40,7 @@ class FrozenDino(nn.Module):
         self.backbone = DINOv3ViTModel.from_pretrained(path, local_files_only=True).requires_grad_(False)
         config = self.backbone.config
         if (config.patch_size, config.hidden_size, config.num_register_tokens, config.use_gated_mlp) != (
-                _DINO_PATCH_SIZE, 384, 4, True):
+                DINO_FEATURE_STRIDE, 384, 4, True):
             raise ValueError("需要本地 DINOv3 ViT-S/16+ 权重")
         self._init_image_stats(next(self.backbone.parameters()).device)
         self.eval()
@@ -63,32 +62,17 @@ class FrozenDino(nn.Module):
 
     @torch.no_grad()
     def forward(self, rgb):
-        """交织完全落在原图内的四组 patch，首个特征中心为 (8, 8)。"""
+        """提取完全落在原图内的 16×16 patch，首个特征中心为 (8, 8)。"""
         batch, views, _, height, width = rgb.shape
-        patch_size = _DINO_PATCH_SIZE
+        patch_size = DINO_FEATURE_STRIDE
         if min(height, width) < patch_size:
             raise ValueError(f"DINO 图像高宽必须至少为 {patch_size} 像素")
         images = (rgb.float().flatten(0, 1) - self.mean) / self.std
-        stride = DINO_FEATURE_STRIDE
+        patch_h, patch_w = height // patch_size, width // patch_size
+        crop = images[..., :patch_h * patch_size, :patch_w * patch_size]
         weight_dtype = next(self.backbone.parameters()).dtype
-        dense_h = (height - patch_size) // stride + 1
-        dense_w = (width - patch_size) // stride + 1
-        features = None
-        for vertical in range(2):
-            dy = vertical * stride
-            patch_h = (height - dy) // patch_size
-            for horizontal in range(2):
-                dx = horizontal * stride
-                patch_w = (width - dx) // patch_size
-                if not (patch_h and patch_w):
-                    continue
-                crop = images[..., dy:dy + patch_h * patch_size, dx:dx + patch_w * patch_size]
-                tokens = self.backbone(pixel_values=crop.contiguous().to(weight_dtype)).last_hidden_state[:, 5:]
-                if features is None:
-                    features = tokens.new_empty((batch, views, 384, dense_h, dense_w))
-                features[..., vertical::2, horizontal::2] = tokens.transpose(1, 2).reshape(
-                    batch, views, 384, patch_h, patch_w)
-        return features
+        tokens = self.backbone(pixel_values=crop.contiguous().to(weight_dtype)).last_hidden_state[:, 5:]
+        return tokens.transpose(1, 2).reshape(batch, views, 384, patch_h, patch_w)
 
 
 class VolumeModel(nn.Module):

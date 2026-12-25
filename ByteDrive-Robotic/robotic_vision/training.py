@@ -26,7 +26,7 @@ from .rendering import cuda_reconstruction_terms, require_batched_renderer
 
 
 KIND = "robotic_vision"
-VERSION = 7
+VERSION = 8
 TRAINING_OBJECTIVE_VERSION = 2
 METRICS_VERSION = 3
 OCCUPANCY_HEAD_NAMES = ("decoder_level3", "decoder_level2", "decoder_level1", "encoder_aux_level1")

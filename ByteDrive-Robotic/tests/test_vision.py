@@ -46,7 +46,7 @@ class FixtureDino(nn.Module):
 
     def forward(self, rgb):
         gray = rgb.mean(dim=2, keepdim=True)
-        return F.avg_pool2d(gray.flatten(0, 1), 16, stride=8).unflatten(0, rgb.shape[:2]).expand(-1, -1, 384, -1, -1)
+        return F.avg_pool2d(gray.flatten(0, 1), 16, stride=16).unflatten(0, rgb.shape[:2]).expand(-1, -1, 384, -1, -1)
 
 
 def write_archive(path, *, seed, missing_seg=False, size=(32, 24), frames=1, sizes=None, textured=False):
@@ -234,32 +234,32 @@ class VisionTest(unittest.TestCase):
         with patch("robotic_vision.attention.F.grid_sample", wraps=F.grid_sample) as sample:
             for scale in (1, 2):
                 pixels = torch.tensor([[[[30., 22.]]]]).expand(1, 3, 1, 2) * scale
-                field = torch.randn(1, 3, 8, 6 * scale - 1, 8 * scale - 1)
+                field = torch.randn(1, 3, 8, 3 * scale, 4 * scale)
                 attention(query, field, pixels, depth_valid, geometry, ((48 * scale, 64 * scale),) * 3)
                 extent = torch.tensor([field.shape[-1], field.shape[-2]])
-                grids.append(((sample.call_args.args[1] + 1) * extent * 0.5 + 0.5) * 8)
+                grids.append(((sample.call_args.args[1] + 1) * extent * 0.5) * 16)
             native_edge = torch.tensor([[[[49., 33.]]]]).expand(1, 3, 1, 2)
             with torch.no_grad():
                 attention.offsets.bias.zero_()
-            result = attention(query, torch.ones(1, 3, 8, 3, 4), native_edge, depth_valid, geometry, ((33, 49),) * 3)
+            result = attention(query, torch.ones(1, 3, 8, 2, 3), native_edge, depth_valid, geometry, ((33, 49),) * 3)
             torch.testing.assert_close(result, query, atol=0, rtol=0)
         torch.testing.assert_close(grids[0] * 2, grids[1])
 
-    def test_sampling_uses_dense_patch_centers_and_per_view_bounds(self):
+    def test_sampling_uses_patch_centers_and_per_view_bounds(self):
         attention = CalibratedAttention(8, self.settings["model"]["offset_fractions"])
         query = torch.zeros(1, 1, 8)
-        features = (((0, 1), torch.zeros(1, 2, 8, 59, 105)), ((2,), torch.zeros(1, 1, 8, 59, 63)))
+        features = (((0, 1), torch.zeros(1, 2, 8, 30, 53)), ((2,), torch.zeros(1, 1, 8, 30, 32)))
         pixels = torch.tensor([[[[400., 240.]], [[400., 240.]], [[512., 240.]]]])
         valid = torch.ones(1, 3, 1, dtype=torch.bool)
         geometry = torch.zeros(1, 3, 1, 13)
         with patch("robotic_vision.attention.F.grid_sample", wraps=F.grid_sample) as sample:
             attention(query, features, pixels, valid, geometry, ((480, 848), (480, 848), (480, 512)))
         wrist_grid = sample.call_args_list[0].args[1].reshape(1, 2, 4, 1, 4, 2)
-        xy = ((wrist_grid + 1) * torch.tensor([105, 59]) / 2 + 0.5) * 8
+        xy = ((wrist_grid + 1) * torch.tensor([53, 30]) / 2) * 16
         torch.testing.assert_close(xy[0, 0, 0, 0], torch.tensor([[392., 240.], [408., 240.],
                                                                [400., 232.], [400., 248.]]))
         top_grid = sample.call_args_list[1].args[1].reshape(1, 4, 1, 4, 2)
-        top_xy = ((top_grid + 1) * torch.tensor([63, 59]) / 2 + 0.5) * 8
+        top_xy = ((top_grid + 1) * torch.tensor([32, 30]) / 2) * 16
         self.assertAlmostEqual(top_xy[0, 0, 0, 0, 0].item(), 512 - 8.768434, places=3)
         self.assertTrue((top_grid[0, 0, 0, 1:] == -2).all())
         with torch.no_grad():
@@ -267,30 +267,41 @@ class VisionTest(unittest.TestCase):
         pixels.fill_(1.0)
         with patch("robotic_vision.attention.F.grid_sample", wraps=F.grid_sample) as sample:
             attention(query, features, pixels, valid, geometry, ((480, 848), (480, 848), (480, 512)))
-        first_center = ((sample.call_args_list[1].args[1] + 1) * torch.tensor([63, 59]) / 2 + 0.5) * 8
+        first_center = ((sample.call_args_list[1].args[1] + 1) * torch.tensor([32, 30]) / 2) * 16
         torch.testing.assert_close(first_center, torch.full_like(first_center, 8.0))
+        pixels[0, 2, 0] = torch.tensor([510.0, 478.0])
+        with patch("robotic_vision.attention.F.grid_sample", wraps=F.grid_sample) as sample:
+            attention(query, features, pixels, valid, geometry, ((480, 848), (480, 848), (480, 512)))
+        last_center = ((sample.call_args_list[1].args[1] + 1) * torch.tensor([32, 30]) / 2) * 16
+        torch.testing.assert_close(last_center, torch.tensor([504.0, 472.0]).expand_as(last_center))
 
-    def test_frozen_dino_interleaves_actual_stride_eight_patches(self):
+    def test_frozen_dino_extracts_single_pass_stride_sixteen_patches(self):
         class PatchBackbone(nn.Module):
             config = SimpleNamespace(patch_size=16, hidden_size=384, num_register_tokens=4, use_gated_mlp=True)
 
             def __init__(self):
                 super().__init__()
                 self.weight = nn.Parameter(torch.ones(1))
+                self.calls = 0
 
             def forward(self, pixel_values):
+                self.calls += 1
                 patches = F.avg_pool2d(pixel_values[:, :1], 16).flatten(2).transpose(1, 2)
                 markers = patches.new_zeros(patches.shape[0], 5, 1)
                 return SimpleNamespace(last_hidden_state=torch.cat((markers, patches), dim=1).expand(-1, -1, 384))
 
-        with patch("transformers.DINOv3ViTModel.from_pretrained", return_value=PatchBackbone()):
+        backbone = PatchBackbone()
+        with patch("transformers.DINOv3ViTModel.from_pretrained", return_value=backbone):
             model = FrozenDino(self.settings["dino_weights"])
         rgb = torch.rand(1, 2, 3, 33, 49)
         normalized = (rgb.flatten(0, 1) - model.mean) / model.std
-        expected = F.avg_pool2d(normalized[:, :1], 16, stride=8).unflatten(0, (1, 2))
+        expected = F.avg_pool2d(normalized[:, :1], 16, stride=16).unflatten(0, (1, 2))
         features = model(rgb)
-        self.assertEqual(features.shape, (1, 2, 384, 3, 5))
+        self.assertEqual(backbone.calls, 1)
+        self.assertEqual(features.shape, (1, 2, 384, 2, 3))
         torch.testing.assert_close(features[:, :, :1], expected)
+        with self.assertRaises(ValueError):
+            model(torch.rand(1, 2, 3, 15, 32))
 
     def test_joint_attention_bias_and_wrist_mask(self):
         attention = CalibratedAttention(8, self.settings["model"]["offset_fractions"])

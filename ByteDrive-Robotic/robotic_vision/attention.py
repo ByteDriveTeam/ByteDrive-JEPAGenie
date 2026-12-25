@@ -12,7 +12,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-DINO_FEATURE_STRIDE = 8
+DINO_FEATURE_STRIDE = 16
 
 
 def project_centers(grid, K, view, near_far, bounds):
@@ -142,8 +142,8 @@ class CalibratedAttention(nn.Module):
             key_field = self.bias_key(field)
             with torch.autocast(query.device.type, enabled=False):
                 extent = xy.new_tensor([patch_w, patch_h])
-                # 首个真实 patch 中心在 8 px，边缘带复用最近中心而不混入零值。
-                centers = torch.minimum((xy[:, indices] / DINO_FEATURE_STRIDE - 1).clamp_min(0), extent - 1)
+                # 首个真实 16×16 patch 中心在 8 px（间隔 16 px），边缘带复用最近中心而不混入零值。
+                centers = torch.minimum((xy[:, indices] / DINO_FEATURE_STRIDE - 0.5).clamp_min(0), extent - 1)
                 grid = (2 * (centers + 0.5) / extent - 1).masked_fill(~valid[:, indices].unsqueeze(-1), -2)
                 sample_args = (grid, batch, len(indices), heads, count, points)
                 if backend == "cuda_fused":

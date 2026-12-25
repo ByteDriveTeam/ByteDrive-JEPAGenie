@@ -267,7 +267,7 @@
 - `ByteDrive-Robotic/robotic_vision/checks/__init__.py` — 校验视觉模型张量接口及 CUDA/gsplat 运行环境。
 - `ByteDrive-Robotic/robotic_vision/collector.py` — 在私有命名空间中加载显式指定的主项目源码树。
 - `ByteDrive-Robotic/robotic_vision/feature_cache.py` — 按 RGB 内容、权重与计算精度缓存冻结 DINO 特征并支持按需编码。
-- `ByteDrive-Robotic/robotic_vision/model.py` — 实现 8 px 原生 DINO 特征提取、体素 Encoder/Decoder、Occ 与稀疏 3DGS。
+- `ByteDrive-Robotic/robotic_vision/model.py` — 实现 16 px 原生 DINO 特征提取、体素 Encoder/Decoder、Occ 与稀疏 3DGS。
 - `ByteDrive-Robotic/robotic_vision/rendering.py` — 复用主项目批量渲染器与 3DWS 重建损失。
 - `ByteDrive-Robotic/robotic_vision/training.py` — 运行视觉重建训练、验证、EMA、验证预取及步级续训。
 - `ByteDrive-Robotic/tests/test_vision.py` — 覆盖导入隔离、配置、模型、归档、缓存、CPU 回退及续训契约。
