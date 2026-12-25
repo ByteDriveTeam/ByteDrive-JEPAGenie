@@ -142,13 +142,17 @@ def _model(settings, encoder, *, activation_checkpointing=False):
                       activation_checkpointing=activation_checkpointing)
 
 
-def load_model(path, device="auto"):
-    """恢复预测器及其对应 Encoder 的 SHA256 摘要。"""
+def load_model(path, device="auto", *, compile_online=False):
+    """恢复预测器及其 Encoder 摘要，按需编译 CUDA 上的在线单步推理。"""
     state = _load(project_path(path))
     model = _model(state["settings"], state["encoder"])
     model.load_state_dict(state["model"])
     model.encoder_sha256 = state["encoder"]["sha256"]
-    return model.to(select_device(device)).eval()
+    device = select_device(device)
+    model.to(device).eval()
+    if compile_online and resolve_compile("auto", device) and model.prepare_flex_attention():
+        model.forward_step = compile_callable(model.forward_step, dynamic=False)
+    return model
 
 
 def _report(totals, counts):

@@ -146,6 +146,7 @@
 - `src/model/world3d/encoder_decoder/__init__.py` — 导出点云自编码器、3DGS 渲染器及稀疏解码结果。
 - `src/model/world3d/encoder_decoder/checks/__init__.py` — 校验点云、latent、编解码工作区输入及 Triton CUDA 运行能力。
 - `src/model/world3d/encoder_decoder/gaussian_features_cuda.py` — 聚集并打包一阶球谐可见 3DGS 属性的 Triton CUDA 算子。
+- `src/model/world3d/encoder_decoder/gaussian_covariance_cuda.py` — 融合已正交化旋转、轴尺度和工作区伸缩，计算打包协方差及其梯度。
 - `src/model/world3d/encoder_decoder/sparse.py` — 实现双序 3D 莫顿序列化、10 维无特征分解局部几何特征、序列化局部注意力块、可复用稀疏规则表及体素池化和降采样。
 - `src/model/world3d/encoder_decoder/sparse_cuda.py` — 复用稀疏和稠密体素深度卷积的 Triton 前向与反向核。
 - `src/model/world3d/encoder_decoder/point_qk_cuda.py` — 融合逐头 Q/K 归一化与部分 3D 旋转位置编码的 Triton CUDA 算子。

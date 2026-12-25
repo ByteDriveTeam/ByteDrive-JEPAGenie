@@ -8,6 +8,8 @@ model:
   channels: [128, 192, 256]  # Level 1 到 Level 3
   offset_fraction: 0.06666666666666667  # 原图短边的最大偏移比例
   attention_backend: torch  # NVIDIA GPU 可选 cuda（聚合）或 cuda_fused（采样与聚合）
+  compile_encoder: false  # 在支持 Triton 的 CUDA 上编译体素编码器
+  dino_weight_dtype: fp32  # CUDA 上可选 bf16 常驻冻结权重
 
 training:
   seed: 0
@@ -45,6 +47,7 @@ supervision:
   ssim_weight: 0.2
   ssim_backend: torch  # cuda 显式启用父项目的专用 CUDA 算子
   gaussian_feature_backend: torch  # triton 启用父项目的多模态渲染特征融合
+  gaussian_covariance_backend: torch  # triton 启用父项目的 FP32 协方差融合
   random_background: true
   depth_near_m: 0.01
   depth_far_m: 3.0

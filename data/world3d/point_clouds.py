@@ -261,7 +261,7 @@ class ViewCloudFrames(AbstractContextManager):
             cam_rgb = archive.array(frame, f"{name}/rgb")
             cam_depth = archive.array(frame, f"{name}/depth").astype(np.float32, copy=False)
             cam_valid = np.asarray(archive.array(frame, f"{name}/depth_valid"), dtype=bool)
-            cam_seg = _remap_semantic(archive.array(frame, f"{name}/seg_class"), lookup)
+            cam_seg = archive.array(frame, f"{name}/seg_class")
             src_h, src_w = cam_depth.shape
             if name in native_rgb_cameras:
                 native_k = k_mat if (src_w, src_h) == (dst_w, dst_h) else camera_matrices(cam_cal)[1]
@@ -277,6 +277,8 @@ class ViewCloudFrames(AbstractContextManager):
                 cam_seg = cam_seg[rows, cols]
             cam_valid = cam_valid & np.isfinite(cam_depth) & (cam_depth > 0.0)
             cam_depth = np.where(cam_valid, cam_depth, np.float32(0.0))
+            # 最近邻选出的标签才需要做类别映射。
+            cam_seg = _remap_semantic(cam_seg, lookup)
             cam_seg = np.where(cam_valid, cam_seg, np.int64(0))
             view_rgbs.append(cam_rgb)
             view_depths.append(cam_depth)

@@ -2886,6 +2886,24 @@ def test_packed_gaussian_grid_equivalence_and_opacity_loss():
     torch.testing.assert_close(rendered_packed.alpha, rendered_ref.alpha, rtol=0, atol=0)
 
 
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_packed_world_covariance_outputs_and_gradients(device):
+    from src.model.world3d.encoder_decoder.checks import supports_triton_cuda
+
+    if device == "cuda" and (not torch.cuda.is_available() or not supports_triton_cuda(torch.device(device))):
+        pytest.skip("需要支持 Triton 的 CUDA 设备")
+    torch.manual_seed(13)
+    rotation = encoder_model.orthonormalize_6d(torch.randn(257, 6, device=device)).requires_grad_()
+    scale, stretch = [(0.1 + torch.rand(257, 3, device=device)).requires_grad_() for _ in range(2)]
+    grad = torch.randn_like(rotation)
+    expected = renderer._world_covariance_packed(scale, rotation, stretch, True, "torch")
+    actual = renderer._world_covariance_packed(scale, rotation, stretch, True, "triton")
+    torch.testing.assert_close(actual, expected, rtol=2e-5, atol=2e-6)
+    inputs = (scale, rotation, stretch)
+    torch.testing.assert_close(torch.autograd.grad(actual, inputs, grad),
+                               torch.autograd.grad(expected, inputs, grad), rtol=2e-5, atol=2e-6)
+
+
 def test_render_gaussian_group_and_packed_frames_with_mock_gsplat(monkeypatch):
     def make_field(count, *, sem_index=0):
         center = torch.zeros(count, 1, 3)

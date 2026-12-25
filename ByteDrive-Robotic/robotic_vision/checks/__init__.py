@@ -25,3 +25,12 @@ def require_cuda(precision):
         import gsplat  # noqa: F401
     except ImportError as error:
         raise RuntimeError("正式训练与验证需要安装 requirements-cuda.txt 中的 gsplat") from error
+
+
+def require_cuda_bf16(device):
+    """确认指定 CUDA 设备支持 BF16 权重常驻。"""
+    import torch
+
+    with torch.cuda.device(device):
+        if not torch.cuda.is_bf16_supported(including_emulation=False):
+            raise RuntimeError("当前 CUDA 设备不支持 BF16 冻结权重，请选择 model.dino_weight_dtype: fp32")

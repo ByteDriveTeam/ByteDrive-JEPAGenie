@@ -191,6 +191,7 @@ def reconstruction_terms(decoded, targets, settings, profile=None, *, training=F
     ssim_w = float(settings["ssim_weight"])
     sh_degree = int(settings["sh_degree"])
     feature_backend = settings.get("gaussian_feature_backend", "torch")
+    covariance_backend = settings.get("gaussian_covariance_backend", "torch")
     gaussians = decoded.gaussians
     packed = isinstance(gaussians, PackedGaussianGrid)
     if packed and rendered_views is None:
@@ -205,6 +206,7 @@ def reconstruction_terms(decoded, targets, settings, profile=None, *, training=F
             cameras.append((viewmat, intrinsics, *views["rgb"].shape[1:3]))
         rendered_views = render_packed_gaussian_frames(
             gaussians, cameras, sh_degree=sh_degree, near_plane=near, far_plane=far, feature_backend=feature_backend,
+            covariance_backend=covariance_backend,
         )
     fields_by_frame = (None,) * batch_size if packed else gaussians
 
@@ -241,7 +243,7 @@ def reconstruction_terms(decoded, targets, settings, profile=None, *, training=F
             viewmat, k_mat, width, height,
             sh_degree=sh_degree, near_plane=near, far_plane=far, backend=backend,
             rotation_orthonormal=fields.rotation_orthonormal, all_active=True, world_stretch=fields.world_stretch,
-            feature_backend=feature_backend,
+            feature_backend=feature_backend, covariance_backend=covariance_backend,
         )
 
         class_masks = cam_seg[..., None] == class_ids

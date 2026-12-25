@@ -1,7 +1,7 @@
 """剔除视锥外 Gaussian 后计算颜色，并渲染多视角 RGB、期望深度与语义概率。
 
 模块: src/model/world3d/encoder_decoder/renderer.py
-依赖: torch, numpy, 标准库, .checks, .model（延迟导入 rotation_matrix）, .gaussian_features_cuda（可选 Triton CUDA 后端）, gsplat（可选 CUDA 后端）
+依赖: torch, numpy, 标准库, .checks, .model, .gaussian_features_cuda 与 .gaussian_covariance_cuda（可选 Triton CUDA 后端）, gsplat（可选 CUDA 后端）
 读取配置: —
 对外接口: RenderedViews, camera_matrices, matrix_to_quaternion, eval_sh_colors, render_gaussians,
     render_gaussian_group, render_packed_gaussian_frames, world_covariance, pack_covariance
@@ -386,10 +386,20 @@ def _rasterize_torch(means, rotmats, scales, opacities, active, sh, semantic, vi
     )
 
 
+def _world_covariance_packed(scale, rotation, stretch, orthonormal, backend):
+    from .model import rotation_matrix
+
+    if backend == "triton" and stretch is not None and orthonormal and supports_triton_cuda(scale.device):
+        from .gaussian_covariance_cuda import packed_world_covariance
+
+        return packed_world_covariance(scale, rotation, stretch)
+    return pack_covariance(world_covariance(scale, rotation_matrix(rotation, orthonormal=orthonormal), stretch))
+
+
 def render_gaussians(center, scale, rotation, opacity, color, semantic, viewmats, Ks, width, height,
                      *, sh_degree, near_plane=0.01, far_plane=3.0, backend="auto", all_active=False,
                      rotation_orthonormal=False, world_stretch=None, gaussian_frames=None, camera_frames=None,
-                     feature_backend="torch"):
+                     feature_backend="torch", covariance_backend="torch"):
     """渲染 Gaussian。解码器保证 all_active 路径只传入已选中的槽位。"""
     from .model import rotation_matrix
 
@@ -421,7 +431,7 @@ def render_gaussians(center, scale, rotation, opacity, color, semantic, viewmats
         means_a = center.float()
         scales_a = scale.float()
         opacities_a = opacity
-        rotmats_a = rotation_matrix(rotation.float(), orthonormal=rotation_orthonormal)
+        rotation_a = rotation.float()
 
         chosen = backend
         if chosen == "auto":
@@ -433,10 +443,10 @@ def render_gaussians(center, scale, rotation, opacity, color, semantic, viewmats
                 chosen = "torch"
         if chosen == "gsplat":
             if stretch is None:
-                quats_a = matrix_to_quaternion(rotmats_a)
+                quats_a = matrix_to_quaternion(rotation_matrix(rotation_a, orthonormal=rotation_orthonormal))
                 covars = None
             else:
-                covars = pack_covariance(world_covariance(scales_a, rotmats_a, stretch))
+                covars = _world_covariance_packed(scales_a, rotation_a, stretch, rotation_orthonormal, covariance_backend)
                 quats_a = scales_a = None
             return _rasterize_gsplat(
                 means_a, quats_a, scales_a, opacities_a, active, color, semantic,
@@ -445,6 +455,7 @@ def render_gaussians(center, scale, rotation, opacity, color, semantic, viewmats
                 feature_backend=feature_backend,
             )
         if chosen == "torch":
+            rotmats_a = rotation_matrix(rotation_a, orthonormal=rotation_orthonormal)
             return _rasterize_torch(
                 means_a, rotmats_a, scales_a, opacities_a, active, color, semantic,
                 viewmats, Ks, width, height, near_plane, far_plane, sh_degree, stretch=stretch,
@@ -460,7 +471,8 @@ def _empty_frame(field, views, height, width):
                         field.color, field.semantic, *geometry)
 
 
-def render_gaussian_group(fields, views, height, width, *, sh_degree, near_plane, far_plane, feature_backend="torch"):
+def render_gaussian_group(fields, views, height, width, *, sh_degree, near_plane, far_plane, feature_backend="torch",
+                          covariance_backend="torch"):
     """投影并光栅化同分辨率场景组，保留空帧零梯度路径与各自相机数量。"""
     if fields and fields[0].center.is_cuda and torch.is_grad_enabled():
         # gsplat 1.5.3 的 packed 投影反传按场景局部 ID 归并 warp 通道，
@@ -471,7 +483,7 @@ def render_gaussian_group(fields, views, height, width, *, sh_degree, near_plane
                 view["viewmat"], view["K"], width, height, sh_degree=sh_degree, near_plane=near_plane,
                 far_plane=far_plane, backend="gsplat", all_active=True,
                 rotation_orthonormal=field.rotation_orthonormal, world_stretch=field.world_stretch,
-                feature_backend=feature_backend,
+                feature_backend=feature_backend, covariance_backend=covariance_backend,
             )
             for field, view in zip(fields, views, strict=True)
         ]
@@ -479,14 +491,16 @@ def render_gaussian_group(fields, views, height, width, *, sh_degree, near_plane
     rendered = {}
     if active:
         results = _render_nonempty_group([fields[index] for index in active], [views[index] for index in active],
-                                         height, width, sh_degree, near_plane, far_plane, feature_backend=feature_backend)
+                                         height, width, sh_degree, near_plane, far_plane, feature_backend=feature_backend,
+                                         covariance_backend=covariance_backend)
         rendered = dict(zip(active, results, strict=True))
     # 空帧直接沿用单帧渲染的零梯度路径。
     return [rendered[index] if index in rendered else _empty_frame(field, view, height, width)
             for index, (field, view) in enumerate(zip(fields, views, strict=True))]
 
 
-def render_packed_gaussian_frames(gaussians, cameras, *, sh_degree, near_plane, far_plane, feature_backend="torch"):
+def render_packed_gaussian_frames(gaussians, cameras, *, sh_degree, near_plane, far_plane, feature_backend="torch",
+                                  covariance_backend="torch"):
     """渲染按设备索引组织的批量场景，并在 tile 相交前完成相机与场景关联。
 
     cameras 为按源帧顺序排列的 (viewmat, K, height, width) 元组。
@@ -509,7 +523,7 @@ def render_packed_gaussian_frames(gaussians, cameras, *, sh_degree, near_plane, 
             near_plane=near_plane, far_plane=far_plane, backend="gsplat", all_active=True,
             rotation_orthonormal=field.rotation_orthonormal, world_stretch=field.world_stretch,
             gaussian_frames=gaussian_frames, camera_frames=camera_frames,
-            feature_backend=feature_backend,
+            feature_backend=feature_backend, covariance_backend=covariance_backend,
         )
         for index, rgb, depth, semantic, alpha in zip(
             indices, rendered.rgb.split(counts), rendered.depth.split(counts),
@@ -519,7 +533,8 @@ def render_packed_gaussian_frames(gaussians, cameras, *, sh_degree, near_plane, 
     return outputs
 
 
-def _render_nonempty_group(fields, views, height, width, sh_degree, near_plane, far_plane, *, feature_backend="torch"):
+def _render_nonempty_group(fields, views, height, width, sh_degree, near_plane, far_plane, *, feature_backend="torch",
+                           covariance_backend="torch"):
     from gsplat import fully_fused_projection, isect_offset_encode, isect_tiles, rasterize_to_pixels
 
     from .model import rotation_matrix
@@ -530,8 +545,7 @@ def _render_nonempty_group(fields, views, height, width, sh_degree, near_plane, 
         cameras = [len(view["viewmat"]) for view in views]
         means = pad_sequence(centers, batch_first=True)
         scales = [field.scale.flatten(0, 1).float() for field in fields]
-        rotations = [rotation_matrix(field.rotation.flatten(0, 1).float(),
-                                     orthonormal=field.rotation_orthonormal) for field in fields]
+        rotations = [field.rotation.flatten(0, 1).float() for field in fields]
         valid = torch.arange(means.shape[1], device=means.device) < means.new_tensor(lengths, dtype=torch.long)[:, None]
         stretches = [getattr(field, "world_stretch", None) for field in fields]
         if any(stretch is not None for stretch in stretches):
@@ -539,14 +553,18 @@ def _render_nonempty_group(fields, views, height, width, sh_degree, near_plane, 
             for field, scale, rotation, stretch in zip(fields, scales, rotations, stretches, strict=True):
                 if stretch is not None:
                     stretch = stretch.expand_as(field.scale).flatten(0, 1).float()
-                covars.append(pack_covariance(world_covariance(scale, rotation, stretch)))
+                covars.append(_world_covariance_packed(scale, rotation, stretch, field.rotation_orthonormal,
+                                                      covariance_backend))
             covars = pad_sequence(covars, batch_first=True)
             covars = torch.where(valid[..., None], covars, means.new_tensor((1, 0, 0, 1, 0, 1)))
             quats = scales = None
         else:
             covars = None
             scales = pad_sequence(scales, batch_first=True, padding_value=1)
-            quats = pad_sequence([matrix_to_quaternion(matrix) for matrix in rotations], batch_first=True)
+            quats = pad_sequence([
+                matrix_to_quaternion(rotation_matrix(rotation, orthonormal=field.rotation_orthonormal))
+                for field, rotation in zip(fields, rotations, strict=True)
+            ], batch_first=True)
             quats = torch.where(valid[..., None], quats, means.new_tensor((1, 0, 0, 0)))
         opacity = pad_sequence([field.opacity.flatten().float() for field in fields], batch_first=True)
         semantic = pad_sequence([field.semantic.flatten(0, 1).float() for field in fields], batch_first=True)

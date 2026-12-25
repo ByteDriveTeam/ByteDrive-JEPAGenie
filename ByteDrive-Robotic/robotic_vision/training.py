@@ -303,6 +303,8 @@ def _fingerprint(settings):
     for file in files:
         with file.open("rb") as stream:
             fingerprints[file.name] = file_digest(stream, "sha256").hexdigest()
+    if settings.get("model", {}).get("dino_weight_dtype") == "bf16":
+        fingerprints["weight_dtype"] = "bf16"
     return fingerprints
 
 
@@ -320,12 +322,14 @@ def _resume_settings(settings):
     runtime_options = {"epochs", "num_workers", "validation_num_workers", "prefetch_validation", "open_files_per_worker",
                        "log_every", "checkpoint_every", "packed_gaussians", "dino_cache_dir", "prefetch_batches"}
     contract = {key: value for key, value in settings.items() if key not in runtime_paths}
-    contract["model"] = {key: value for key, value in settings["model"].items() if key != "attention_backend"}
+    contract["model"] = {key: value for key, value in settings["model"].items()
+                         if key not in ("attention_backend", "compile_encoder")}
+    contract["model"].setdefault("dino_weight_dtype", "fp32")
     contract["training"] = {key: value for key, value in settings["training"].items() if key not in runtime_options}
     contract["training"].setdefault("accumulation_steps", 1)
     supervision = settings["supervision"]
     supervision = {key: value for key, value in supervision.items()
-                   if key not in ("ssim_backend", "gaussian_feature_backend")}
+                   if key not in ("ssim_backend", "gaussian_feature_backend", "gaussian_covariance_backend")}
     curriculum = supervision["loss_curriculum"]
     scales = {**dict.fromkeys(supervision["loss_weights"], 1.0), **curriculum["start_scales"]}
     contract["supervision"] = {**supervision, "loss_curriculum": {**curriculum, "start_scales": scales}}
@@ -441,7 +445,7 @@ def _train(settings, device, *, resume):
             raise ValueError("续训使用的 DINO 权重与检查点不匹配")
 
         checkpoints.seed_torch(options["seed"], device)
-        model = VisionModel(settings).to(device)
+        model = VisionModel(settings, device=device)
         optimizer = torch.optim.AdamW(model.volume.parameters(), lr=options["learning_rate"],
                                       weight_decay=options["weight_decay"])
         scheduler = warmup_cosine(optimizer, schedule_total_steps, options["warmup_fraction"],
@@ -559,7 +563,7 @@ def validate(checkpoint, *, data=None, collector_root=None, dino_weights=None, s
     if state["encoder"] != encoder:
         raise ValueError("验证使用的 DINO 权重与检查点不匹配")
     device = torch.device("cuda")
-    model = VisionModel(settings, anisotropic_voxel_scale=state["version"] >= 5).to(device)
+    model = VisionModel(settings, anisotropic_voxel_scale=state["version"] >= 5, device=device)
     model.volume.load_state_dict(state["model"])
     cache = DinoCache(dino_cache_dir, encoder) if dino_cache_dir is not None else None
     loader = ArchiveLoader(entries, settings, device, training=False)

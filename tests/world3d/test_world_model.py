@@ -363,6 +363,21 @@ def test_load_rejects_prior_predictor_checkpoint(tmp_path, version):
         load_model(checkpoint, "cpu")
 
 
+def test_online_compile_option_uses_cpu_eager_fallback(monkeypatch):
+    from src.training.world3d.world_model import engine
+
+    settings = load_config()["world3d_world_model"]
+    encoder = {"latent_channels": 8, "grid_size": (2, 2, 2), "sha256": "fixture"}
+    reference = engine._model(settings, encoder)
+    monkeypatch.setattr(engine, "_load", lambda path: {
+        "model": reference.state_dict(), "settings": settings, "encoder": encoder,
+    })
+    model = engine.load_model("fixture.pt", "cpu", compile_online=True)
+    assert not model.training and model.encoder_sha256 == "fixture"
+    assert model.forward_step.__self__ is model and model._block_mask is None
+    assert model.state_dict().keys() == reference.state_dict().keys()
+
+
 def test_high_memory_parallel_film_preserves_initial_gradients_and_symmetry():
     torch.manual_seed(0)
     settings = {**load_config()["world3d_world_model"], "layers": 4}

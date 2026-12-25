@@ -51,6 +51,10 @@ def validate_config(settings):
     _number(model["offset_fraction"], "model.offset_fraction", 0, 1)
     if model.get("attention_backend", "torch") not in ("torch", "cuda", "cuda_fused"):
         raise ValueError("model.attention_backend 需要 torch、cuda 或 cuda_fused")
+    if type(model.get("compile_encoder", False)) is not bool:
+        raise ValueError("model.compile_encoder 需要布尔值")
+    if model.get("dino_weight_dtype", "fp32") not in ("fp32", "bf16"):
+        raise ValueError("model.dino_weight_dtype 需要 fp32 或 bf16")
     for key, minimum in (("seed", 0), ("epochs", 1), ("batch_size", 1), ("num_workers", 0), ("open_files_per_worker", 1)):
         _number(train[key], f"training.{key}", minimum, integer=True)
     validation_workers = train.get("validation_num_workers")
@@ -97,6 +101,8 @@ def validate_config(settings):
         raise ValueError("supervision.ssim_backend 需要 torch 或 cuda")
     if sup.get("gaussian_feature_backend", "torch") not in ("torch", "triton"):
         raise ValueError("supervision.gaussian_feature_backend 需要 torch 或 triton")
+    if sup.get("gaussian_covariance_backend", "torch") not in ("torch", "triton"):
+        raise ValueError("supervision.gaussian_covariance_backend 需要 torch 或 triton")
     for key in ("occupancy_focal_gamma", "occupancy_dice_weight"):
         _number(sup[key], key, 0)
     schedule = sup["gs_grid_schedule"]

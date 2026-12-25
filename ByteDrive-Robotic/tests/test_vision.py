@@ -169,6 +169,8 @@ class VisionTest(unittest.TestCase):
             for path in paths:
                 path.write_bytes(path.name.encode("ascii"))
             self.assertEqual(_fingerprint({"dino_weights": root}), {path.name: legacy_digest(path) for path in paths})
+            resident = {"dino_weights": root, "model": {"dino_weight_dtype": "bf16"}}
+            self.assertEqual(_fingerprint(resident), {**_fingerprint({"dino_weights": root}), "weight_dtype": "bf16"})
 
     def test_default_topology_and_icnr(self):
         pixel_shuffle_3d = self.collector.load("src.model.world3d.encoder_decoder.model").pixel_shuffle_3d
@@ -847,7 +849,7 @@ class VisionTest(unittest.TestCase):
         checkpoints = self.collector.load("src.training.checkpoints")
         save_training_checkpoint = checkpoints.save_training_checkpoint
 
-        def model_for_test(settings):
+        def model_for_test(settings, *, device=None):
             model = nn.Module()
             model.dino = FixtureDino()
             model.volume = VolumeModel(settings["model"], settings["supervision"], settings["collector_root"])
@@ -933,7 +935,7 @@ class VisionTest(unittest.TestCase):
             self.assertTrue((root / "resumed/best.pt").is_file())
 
     def test_extend_completed_legacy_training_at_lr_floor(self):
-        def model_for_test(settings):
+        def model_for_test(settings, *, device=None):
             model = nn.Module()
             model.dino = FixtureDino()
             model.volume = VolumeModel(settings["model"], settings["supervision"], settings["collector_root"])
@@ -1062,7 +1064,7 @@ class VisionTest(unittest.TestCase):
         checkpoints = self.collector.load("src.training.checkpoints")
         save = checkpoints.save_training_checkpoint
 
-        def make_model(config):
+        def make_model(config, *, device=None):
             model = nn.Module()
             model.dino = FixtureDino()
             model.volume = VolumeModel(config["model"], config["supervision"], config["collector_root"])

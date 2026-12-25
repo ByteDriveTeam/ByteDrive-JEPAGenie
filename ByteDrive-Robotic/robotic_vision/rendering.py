@@ -24,6 +24,9 @@ def require_batched_renderer():
 def _render_group(renderer, fields, views, height, width, settings):
     feature_backend = settings.get("gaussian_feature_backend", "torch")
     options = {} if feature_backend == "torch" else {"feature_backend": feature_backend}
+    covariance_backend = settings.get("gaussian_covariance_backend", "torch")
+    if covariance_backend != "torch":
+        options["covariance_backend"] = covariance_backend
     return renderer.render_gaussian_group(
         fields, views, height, width, sh_degree=settings["sh_degree"],
         near_plane=settings["depth_near_m"], far_plane=settings["depth_far_m"],

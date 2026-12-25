@@ -13,7 +13,7 @@ from torch import nn
 from torch.nn import functional as F
 
 from .attention import CalibratedAttention, FP32LayerNorm, project_centers
-from .checks import validate_inputs
+from .checks import require_cuda_bf16, validate_inputs
 from .collector import bind_collector
 from .config.schema import GS_OCTANTS, GS_SEMANTIC_CLASSES, GS_SH_DEGREE
 
@@ -68,6 +68,8 @@ class VolumeModel(nn.Module):
         super().__init__()
         self.anisotropic_voxel_scale = anisotropic_voxel_scale
         self.collector = bind_collector(collector_root)
+        self.compile_encoder = model.get("compile_encoder", False)
+        self._compiled_encode = None
         geometry = self.collector.load(_ENCODER_DECODER + ".model")
         DenseBlock = geometry.DenseBlock
 
@@ -123,6 +125,16 @@ class VolumeModel(nn.Module):
 
     def encode(self, tokens, K, view, near_far, bounds, image_size, *, active_views=None):
         """返回用于辅助 Occ 的 Level 2 特征和用于解码与控制的 Level 3 特征。"""
+        if self.compile_encoder and tokens.is_cuda:
+            if self._compiled_encode is None:
+                compiler = self.collector.load("src.training.compile")
+                if compiler.resolve_compile("auto", tokens.device):
+                    self._compiled_encode = compiler.compile_callable(self._encode, dynamic=False)
+            if self._compiled_encode is not None:
+                return self._compiled_encode(tokens, K, view, near_far, bounds, image_size, active_views=active_views)
+        return self._encode(tokens, K, view, near_far, bounds, image_size, active_views=active_views)
+
+    def _encode(self, tokens, K, view, near_far, bounds, image_size, *, active_views):
         normalize_latent = self.collector.load(_ENCODER_DECODER).normalize_latent
 
         batch, views = tokens.shape[:2]
@@ -212,11 +224,17 @@ class VolumeModel(nn.Module):
 class VisionModel(nn.Module):
     """组合冻结图像 backbone 和可训练体素模型。"""
 
-    def __init__(self, settings, *, anisotropic_voxel_scale=True):
+    def __init__(self, settings, *, anisotropic_voxel_scale=True, device=None):
         super().__init__()
         self.volume = VolumeModel(settings["model"], settings["supervision"], settings["collector_root"],
                                   anisotropic_voxel_scale=anisotropic_voxel_scale)
         self.dino = FrozenDino(settings["dino_weights"])
+        if device is not None:
+            device = torch.device(device)
+            if device.type == "cuda" and settings["model"].get("dino_weight_dtype") == "bf16":
+                require_cuda_bf16(device)
+                self.dino.backbone.to(dtype=torch.bfloat16)
+            self.to(device)
 
     def encode(self, rgb, K, world_to_camera, near_far, bounds):
         """返回控制模型的 Level 3 特征，RGB 范围为 [0,1]。"""

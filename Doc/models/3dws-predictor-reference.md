@@ -51,3 +51,6 @@ CUDA 默认用 BF16 autocast，参数、优化器和损失为 FP32；`latent_cac
 `metrics.jsonl` 中的 `train` 在轮内验证或提前停止时记录当前优化器步的 loss、逐步分量、基线和计数，完整 epoch 则汇总这一轮的所有有效目标。`src.training.world3d.world_model.load_model` 提供推理加载，返回模型的 `encoder_sha256` 对应其训练用 Encoder。逐帧对齐、动作布局及缓存身份见 [动作对齐与 latent 缓存契约](../architecture/world3d-latents.md)。
 
 [当前预测器 CPU 验收](../validation/3dws-predictor.md#v16-真实帧差加权)
+### 在线推理编译
+
+调用 `load_model(path, device="cuda", compile_online=True)` 可在支持 Triton 和 FlexAttention 的 CUDA 上按固定输入形状编译在线 `forward_step`。参数默认关闭，CPU 或不满足 FlexAttention 前提时使用原推理路径。调用方可在 `torch.inference_mode()` 和 CUDA BF16 autocast 下执行预热。L4 合成数据上，八步递推中的热态单步中位耗时约 7 ms，初次八步递推约 63 秒，输入形状变化可能触发重新编译。
