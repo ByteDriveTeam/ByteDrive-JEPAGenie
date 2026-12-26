@@ -136,11 +136,11 @@ class VolumeModel(nn.Module):
         self._init_centers()
         return self
 
-    def encode(self, tokens, K, view, near_far, bounds, image_sizes, *, active_views=None):
+    def encode(self, tokens, K, view, near_far, bounds, image_sizes, *, active_views=None, allow_compile=True):
         """返回用于辅助 Occ 的 Level 2 特征和用于解码与控制的 Level 3 特征。"""
         if isinstance(tokens, torch.Tensor):
             tokens = ((tuple(range(tokens.shape[1])), tokens),)
-        if self.compile_encoder and tokens[0][1].is_cuda:
+        if allow_compile and self.compile_encoder and tokens[0][1].is_cuda:
             if self._compiled_encode is None:
                 compiler = self.collector.load("src.training.compile")
                 if compiler.resolve_compile("auto", tokens[0][1].device):
@@ -223,11 +223,12 @@ class VolumeModel(nn.Module):
         return geometry.DecoderOutput(logits, self._gaussians(features[-1], bounds, active, packed=packed_gaussians))
 
     def forward(self, tokens, K, view, near_far, bounds, image_sizes, selected=None, *, active_views=None, use_truth=None,
-                packed_gaussians=False):
+                packed_gaussians=False, allow_compile=True):
         """执行完整体积编码、Occ 和 GS 解码。"""
         geometry = self.collector.load(_ENCODER_DECODER + ".model")
 
-        level2, level3 = self.encode(tokens, K, view, near_far, bounds, image_sizes, active_views=active_views)
+        level2, level3 = self.encode(tokens, K, view, near_far, bounds, image_sizes,
+                                    active_views=active_views, allow_compile=allow_compile)
         options = {} if use_truth is None else {"use_truth": use_truth}
         if packed_gaussians:
             options["packed_gaussians"] = True

@@ -35,7 +35,7 @@
 - `model.attention_backend`：默认 `torch`；可选 `cuda`（通过 `robotic_vision/attention_cuda.py` 的 `aggregate_values` 融合采样后加权聚合）或 `cuda_fused`（通过 `robotic_vision/attention_sampling_cuda.py` 的 `sample_weighted_values` 融合双线性采样与加权归约，键向量仍按采样位置读取）。当张量不在 CUDA、通道数超过 128 或批量/体素为空时自动回退到 `torch`。
 - `supervision.ssim_backend`（`torch` / `cuda`）与 `supervision.gaussian_feature_backend`（`torch` / `triton`）：透传至主项目 `src/model/world3d/encoder_decoder` 的对应可选算子。
 - `supervision.gaussian_covariance_backend: triton`：支持 Triton 的 CUDA 设备对各向异性工作区中的高斯直接计算 FP32 上三角协方差及梯度。默认 `torch`。
-- `model.compile_encoder: true`：在支持 Triton 的 CUDA 设备按输入形状编译体素编码器。默认关闭。首次使用或切换形状时会产生编译开销。
+- `model.compile_encoder: true`：在支持 Triton 的 CUDA 设备按输入形状编译体素编码器。默认关闭。训练和验证中，小于配置批大小的尾批或分辨率子组使用 eager，继续处理全部样本。首次使用或切换完整批的形状时会产生编译开销。
 - `model.dino_weight_dtype: bf16`：在 CUDA 上以 BF16 常驻冻结的 DINO 权重，训练和验证入口会校验设备能力。直接构造模型时通过 `VisionModel(settings, device="cuda")` 启用。默认为 FP32，BF16 使用独立的特征缓存命名空间。
 
 第三轮 Level 2 用单层卷积直接预测每个体素的 8 个子体素 logit，经 3D PixelShuffle 得到独立的 Level 1 辅助 Occ。Decoder 只接收 Level 3 特征并逐级上采样。每级使用 3D ICNR 初始化的卷积、PixelShuffle 和 GELU，再执行两层 3D ConvNeXt。每级的输出做逐体素通道 LayerNorm，供 Occ 头和后续解码使用。完整前向按 Level 3、Level 2、Level 1、辅助 Level 1 返回四组 logits。最终 Level 1 筛选体素后，GS head 在每个已选体素生成 8 个一阶球谐、四类前景语义的 Gaussian。

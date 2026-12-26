@@ -1491,6 +1491,11 @@ class VisionTest(unittest.TestCase):
         self.assertEqual(seen, [("auto", torch.device("cuda", 0)), ("compile", False)])
         self.assertIs(out[0], sentinel)
         self.assertIs(out[1][0], fake_tokens)
+        with patch.object(volume, "_encode", return_value="eager") as eager:
+            out = volume.encode(fake_tokens, None, None, None, None, ((16, 24), (16, 24), (16, 16)),
+                                allow_compile=False)
+        self.assertEqual(out, "eager")
+        eager.assert_called_once()
 
     def test_cuda_reconstruction_reuses_world_covariance_across_resolution_groups(self):
         from robotic_vision.rendering import cuda_reconstruction_terms

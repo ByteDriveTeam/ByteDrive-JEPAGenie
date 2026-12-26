@@ -120,6 +120,9 @@ def _reconstruction_group(model, volume, group, settings, device, *, backend, tr
         gaussian_options = ({"packed_gaussians": True}
                             if backend == "gsplat" and device.type == "cuda"
                             and settings["training"].get("packed_gaussians", False) else {})
+        if settings["model"].get("compile_encoder") and batch < settings["training"]["batch_size"]:
+            # 尾批和较小的分辨率组走 eager，保留所有样本。
+            gaussian_options["allow_compile"] = False
         output = volume(tokens, *calibration, bounds, sizes, selected,
                         active_views=active_views, use_truth=use_truth, **gaussian_options)
 
