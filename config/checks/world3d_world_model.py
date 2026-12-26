@@ -29,7 +29,7 @@ def validate_world_model(settings):
         if type(value) not in (int, float) or not 0 <= value <= 1:
             raise ValueError(f"{prefix}.{key}: 需要 [0, 1] 内的有限数值")
     for key in ("dim", "heads", "film_hidden", "no_rope_heads", "layers", "encoding_batch_size", "batch_size",
-                "accumulation_steps", "epochs", "max_steps", "seed", "tbptt_steps", "stream_chunks"):
+                "accumulation_steps", "max_steps", "seed", "tbptt_steps", "stream_chunks"):
         minimum = 0 if key in ("no_rope_heads", "max_steps", "seed") else 1
         if type(settings[key]) is not int or settings[key] < minimum:
             raise ValueError(f"{prefix}.{key}: 必须为不小于 {minimum} 的整数")
@@ -59,6 +59,9 @@ def validate_world_model(settings):
         raise ValueError(f"{prefix}.rope_base: 需要四个大于 1 的有限数，分别对应 T、X、Y、Z")
     if settings["noise_max"] > 0.25 or not 0 < settings["noise_ramp_fraction"] < 1:
         raise ValueError(f"{prefix}: 噪声上限须在 [0,0.25]，升幅比例须在 (0,1)")
+    noise_ramp_steps = settings.get("noise_ramp_steps")
+    if noise_ramp_steps is not None and (type(noise_ramp_steps) is not int or noise_ramp_steps < 0):
+        raise ValueError(f"{prefix}.noise_ramp_steps: 必须为 null 或非负整数")
     if settings["noise_ar_rho"] >= 1:
         raise ValueError(f"{prefix}.noise_ar_rho: 须在 [0, 1) 内")
     if not 0 < settings["memory_fraction"] < 1:
@@ -75,6 +78,12 @@ def validate_world_model(settings):
     if (not isinstance(tails, list) or len(tails) != STAGE_COUNT
             or any(type(tail) is not int or tail < 0 for tail in tails)):
         raise ValueError(f"{prefix}.fp32_epochs: 需要四个非负整数")
+    tail_steps = settings.get("fp32_steps")
+    if tail_steps is not None and (
+        not isinstance(tail_steps, list) or len(tail_steps) != STAGE_COUNT
+        or any(type(tail) is not int or tail < 0 for tail in tail_steps)
+    ):
+        raise ValueError(f"{prefix}.fp32_steps: 需要 null 或四个非负整数")
     for key in ("data", "cache", "output", "device", "manifest", "encoder_checkpoint"):
         if not isinstance(settings[key], str) or (key not in ("manifest", "encoder_checkpoint")
                                                   and not settings[key].strip()):

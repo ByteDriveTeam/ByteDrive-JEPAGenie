@@ -18,7 +18,8 @@ from data.world3d import ViewCloudFrames, split_view_episodes
 from src.model.world3d.encoder_decoder import PointCloudAutoencoder
 from src.model.world3d.encoder_decoder.checks import skip_bounds_value_check, supports_triton_cuda
 from src.model.world3d.encoder_decoder.losses import (RenderTargets, augmented_view, consistency_loss,
-                                                      perturb_latent, reconstruction_terms, scheduled_loss_weights,
+                                                      perturb_latent, predicted_grid_probability,
+                                                      reconstruction_terms, scheduled_loss_weights,
                                                       summarize_render_metrics)
 from src.training.checkpoints import (EMA, output_lock, recover_weights, restore_rng, rng_state, save_best,
                                       save_training_checkpoint, seed_torch, update_best, write_metrics)
@@ -28,7 +29,7 @@ from src.training.distributed import LocalBackward, distributed_run
 from src.training.episode_sampling import SAMPLING_KEYS, sampling_strategy
 from src.training.optimizer import adamw_param_groups
 from src.training.precision import fp32_math
-from src.training.schedule import warmup_cosine
+from src.training.schedule import resolve_planned_steps, resolve_target_steps, warmup_cosine
 from src.training.validation_prefetch import prefetch_first_validation
 
 from .cloud_batches import CloudOrder, cloud_loader
@@ -116,9 +117,7 @@ def _elapsed(device, start, name, profile):
 
 
 def _predicted_grid_probability(settings, step, total_steps):
-    schedule = settings["gs_grid_schedule"]
-    start, end = schedule["warmup_fraction"], schedule["full_prediction_fraction"]
-    return min(1.0, max(0.0, (step / total_steps - start) / (end - start)))
+    return predicted_grid_probability(settings["gs_grid_schedule"], step, total_steps)
 
 
 def _step(model, targets, settings, profile=None, *, sample_weight=None, precision="fp32", forward=None,
@@ -235,14 +234,15 @@ def _global_metrics(totals, count, run):
     return run.primary(_summarize_metrics, run.gather(totals), count)
 
 
-def _checkpoint(output, state, model, optimizer, scheduler, manifest, sampling, run, *, archive_epoch, best):
+def _checkpoint(output, state, model, optimizer, scheduler, manifest, sampling, run, *,
+                archive_epoch=None, archive_step=None, best=False):
     local = {**rng_state(run.device), "totals": state["progress"]["totals"]}
     ranks = run.gather(local)
 
     def publish():
         state.update(online_model=model.state_dict(), optimizer=optimizer.state_dict(), scheduler=scheduler.state_dict(),
                      manifest=manifest, sampling=sampling, device=run.device.type, world_size=run.size, ranks=ranks)
-        save_training_checkpoint(output, state, archive_epoch=archive_epoch, best=best)
+        save_training_checkpoint(output, state, archive_epoch=archive_epoch, archive_step=archive_step, best=best)
 
     run.primary(publish)
 
@@ -266,6 +266,9 @@ def _latest(output):
 
 def train(settings, resume=None):
     """保存最近十份 epoch 权重及滚动恢复点，恢复到下一个未消费批次。"""
+    # 未经过配置加载的旧调用沿用原来的余弦终点。
+    if "min_lr_ratio" not in settings:
+        settings = {**settings, "min_lr_ratio": 0.0}
     with distributed_run(settings["device"], select_device) as run:
         precision = settings["precision"] if run.device.type == "cuda" else "fp32"
         compute = fp32_math(run.device) if precision == "fp32" else nullcontext()
@@ -301,20 +304,49 @@ def _train(settings, resume, run, lock, *, precision):
         saved_channels = saved["settings"]["latent_channels"]
         if settings["latent_channels"] != saved_channels:
             raise ValueError(f"续训需设置 latent_channels: {saved_channels}，与检查点保持一致")
-        adjustable = {"output", "device", "max_steps", "checkpoint_every_epochs", "validate_every", "compile",
+        adjustable = {"output", "device", "max_steps", "checkpoint_every_epochs", "checkpoint_every_steps",
+                      "validate_every", "compile",
                       "packed_gaussians", "ssim_backend", "sparse_depthwise_backend", "dense_depthwise_backend", "point_qk_backend",
                       "gaussian_feature_backend", "gaussian_covariance_backend",
                       "num_workers", "validation_num_workers", "prefetch_validation", "prefetch_batches",
                       "open_files_per_worker",
                       "grad_norm_log_every",
                       *SAMPLING_KEYS}
-        compat_defaults = {"frame_stride": 1, "latent_noise_max": 0.0, "latent_noise_prob": 1.0}
-        saved_noise_max = saved["settings"].get("latent_noise_max", 0.0)
+        compat_defaults = {"frame_stride": 1, "latent_noise_max": 0.0, "latent_noise_prob": 1.0,
+                           "total_steps": None, "warmup_steps": None, "checkpoint_every_steps": 0,
+                           "min_lr_ratio": 0.0}
+        saved_settings = saved["settings"]
+        saved_noise_max = saved_settings.get("latent_noise_max", 0.0)
 
         def _compatible(key):
             if key == "latent_noise_prob" and settings["latent_noise_max"] == 0 and saved_noise_max == 0:
                 return True
-            return settings[key] == saved["settings"].get(key, compat_defaults.get(key))
+            if key == "epochs":
+                cur_total, old_total = settings.get("total_steps"), saved_settings.get("total_steps")
+                if cur_total is not None and old_total is not None and cur_total == old_total:
+                    return True
+            if key == "warmup_fraction":
+                cur_warm, old_warm = settings.get("warmup_steps"), saved_settings.get("warmup_steps")
+                if cur_warm is not None and old_warm is not None and cur_warm == old_warm:
+                    return True
+            if key == "gs_grid_schedule":
+                cur = {"warmup_steps": None, "full_prediction_steps": None, **settings[key]}
+                old = {"warmup_steps": None, "full_prediction_steps": None, **saved_settings.get(key, {})}
+                if cur["warmup_steps"] is not None and cur["warmup_steps"] == old["warmup_steps"]:
+                    cur.pop("warmup_fraction", None)
+                    old.pop("warmup_fraction", None)
+                if cur["full_prediction_steps"] is not None and cur["full_prediction_steps"] == old["full_prediction_steps"]:
+                    cur.pop("full_prediction_fraction", None)
+                    old.pop("full_prediction_fraction", None)
+                return cur == old
+            if key == "loss_curriculum":
+                cur = {"ramp_steps": None, **settings[key]}
+                old = {"ramp_steps": None, **saved_settings.get(key, {})}
+                if cur["ramp_steps"] is not None and cur["ramp_steps"] == old["ramp_steps"]:
+                    cur.pop("ramp_fraction", None)
+                    old.pop("ramp_fraction", None)
+                return cur == old
+            return settings[key] == saved_settings.get(key, compat_defaults.get(key))
 
         if any(not _compatible(key) for key in settings if key not in adjustable):
             raise ValueError("续训配置与检查点不兼容，需保持原训练日程")
@@ -323,11 +355,6 @@ def _train(settings, resume, run, lock, *, precision):
         sampling = saved.get("sampling", {"shuffle_mode": "global"})
         if same_output and resume != "latest" and path != run.primary(_latest, output):
             raise ValueError("从较早的检查点恢复，请使用新的输出目录")
-        if not same_output:
-            limit = settings["max_steps"]
-            if (saved["progress"]["epoch"] >= settings["epochs"]
-                    or (limit and saved["progress"]["step"] >= limit)):
-                raise ValueError("恢复到新目录时，请将训练上限设在检查点进度之后")
     seed_torch(settings["seed"] + run.rank, device)
     model = PointCloudAutoencoder(settings).to(device)
     optimizer = torch.optim.AdamW(adamw_param_groups(model, settings["weight_decay"]),
@@ -337,6 +364,8 @@ def _train(settings, resume, run, lock, *, precision):
     checkpoint_path = path if same_output else output / "last.pt"
     profile = {}
     limit = settings["max_steps"]
+    step_budget = settings.get("total_steps")
+    step_mode = step_budget is not None
     batch_size = settings["batch_size"]
     accumulation = settings["accumulation_steps"]
     effective = batch_size * accumulation * run.size
@@ -346,8 +375,13 @@ def _train(settings, resume, run, lock, *, precision):
                           render_size=settings["render_size"]) as validation):
         if not len(training):
             raise ValueError("3DWS 自编码器训练划分没有有效点云帧")
-        total_steps = ceil(len(training) / effective) * settings["epochs"]
-        scheduler = warmup_cosine(optimizer, total_steps, settings["warmup_fraction"])
+        total_steps = resolve_planned_steps(settings, ceil(len(training) / effective))
+        target_steps = resolve_target_steps(total_steps, limit)
+        if saved is not None and not same_output and saved["progress"]["step"] >= target_steps:
+            raise ValueError("恢复到新目录时，请将训练上限设在检查点进度之后")
+        scheduler = warmup_cosine(optimizer, total_steps, settings["warmup_fraction"],
+                                  min_lr_ratio=settings["min_lr_ratio"],
+                                  warmup_steps=settings.get("warmup_steps"))
         if saved is not None:
             progress = saved["progress"]
             local = saved["ranks"][run.rank]
@@ -390,12 +424,15 @@ def _train(settings, resume, run, lock, *, precision):
         step_profile = None if device.type == "cuda" else profile
         stream = None
         start_step = progress["step"]
+        ckpt_steps = settings.get("checkpoint_every_steps", 0)
+        ckpt_epochs = settings["checkpoint_every_epochs"]
+        validate_every = settings["validate_every"]
         try:
-            while progress["epoch"] < settings["epochs"] and (not limit or progress["step"] < limit):
+            while progress["step"] < target_steps:
                 model.train()
                 order.reset(settings["seed"] + progress["epoch"], progress["cursor"])
                 stream = iter(train_batches)
-                while progress["cursor"] < len(training):
+                while progress["cursor"] < len(training) and progress["step"] < target_steps:
                     clock = perf_counter()
                     data_clock = clock
                     group_count = min(effective, len(training) - progress["cursor"])
@@ -445,43 +482,60 @@ def _train(settings, resume, run, lock, *, precision):
                     progress["cursor"] += group_count
                     progress["step"] += 1
                     progress["elapsed"] += perf_counter() - clock
-                    finished = progress["cursor"] == len(training)
-                    stopped = bool(limit and progress["step"] >= limit)
-                    validate_every = settings["validate_every"]
-                    periodic_val = bool(not finished and validate_every and progress["step"] % validate_every == 0)
-                    if finished or stopped or periodic_val:
+                    epoch_finished = progress["cursor"] == len(training)
+                    budget_done = progress["step"] >= total_steps
+                    stopped = progress["step"] >= target_steps
+                    should_validate = bool(
+                        stopped or (not step_mode and epoch_finished)
+                        or (validate_every and progress["step"] % validate_every == 0)
+                    )
+                    periodic_step_ckpt = bool(ckpt_steps and progress["step"] % ckpt_steps == 0)
+                    best = False
+                    if should_validate:
                         val = _evaluate(ema.model, val_batches, settings, run)
                         model.train()
-                        totals, count = (progress["totals"], len(training)) if finished else (step_totals, group_count)
+                        totals, count = (progress["totals"], len(training)) if epoch_finished else (step_totals, group_count)
                         row = {"epoch": progress["epoch"] + 1, "step": progress["step"],
                                "learning_rate": learning_rate, "precision": precision, "loss_weights": step_weights,
                                "grad_norms": progress["grad_norms"],
                                "predicted_grid_probability": predicted_grid_probability,
                                "train": _global_metrics(totals, count, run), "validation": val}
-                        archive_epoch = None
-                        if finished:
-                            epoch = row["epoch"]
+                        if epoch_finished:
                             row["train_seconds"] = progress["elapsed"]
-                            progress.update(epoch=epoch, cursor=0, totals={}, elapsed=0.0, partial_validation=None)
-                            if stopped or epoch == settings["epochs"] or epoch % settings["checkpoint_every_epochs"] == 0:
-                                archive_epoch = epoch
+                            progress.update(epoch=row["epoch"], cursor=0, totals={}, elapsed=0.0)
+                        if budget_done or (not step_mode and epoch_finished):
+                            progress["partial_validation"] = None
                         else:
                             row["partial"] = True
                             progress["partial_validation"] = val
                         progress["history"].append(row)
                         best = update_best(progress, val["total"] if val is not None else None)
-                        if best or stopped or archive_epoch is not None:
-                            state = {"version": VERSION, "kind": "world3d_encoder_decoder", "progress": progress,
-                                     "training_objective_version": TRAINING_OBJECTIVE_VERSION,
-                                     "settings": settings, "model": ema.model.state_dict()}
-                            if stopped or archive_epoch is not None:
-                                _checkpoint(output, state, model, optimizer, scheduler, manifest, sampling, run,
-                                            archive_epoch=archive_epoch, best=best)
-                                checkpoint_path = output / "last.pt"
-                            else:
-                                run.primary(save_best, output, state)
+                    elif epoch_finished:
+                        progress.update(epoch=progress["epoch"] + 1, cursor=0, totals={}, elapsed=0.0)
+                    if step_mode:
+                        archive_epoch = None
+                        archive_step = progress["step"] if (budget_done or periodic_step_ckpt) else None
+                    else:
+                        epoch = progress["epoch"]
+                        archive_epoch = (epoch if epoch_finished and (
+                            stopped or epoch == settings["epochs"]
+                            or (ckpt_epochs and epoch % ckpt_epochs == 0)
+                        ) else None)
+                        archive_step = progress["step"] if periodic_step_ckpt else None
+                    save_full = bool(stopped or archive_epoch is not None or archive_step is not None)
+                    if save_full or (should_validate and best):
+                        state = {"version": VERSION, "kind": "world3d_encoder_decoder", "progress": progress,
+                                 "training_objective_version": TRAINING_OBJECTIVE_VERSION,
+                                 "settings": settings, "model": ema.model.state_dict()}
+                        if save_full:
+                            _checkpoint(output, state, model, optimizer, scheduler, manifest, sampling, run,
+                                        archive_epoch=archive_epoch, archive_step=archive_step, best=best)
+                            checkpoint_path = output / "last.pt"
+                        else:
+                            run.primary(save_best, output, state)
+                    if should_validate:
                         run.primary(write_metrics, output, progress["history"])
-                    if finished or stopped:
+                    if epoch_finished or stopped:
                         break
         finally:
             del stream, train_batches, val_batches

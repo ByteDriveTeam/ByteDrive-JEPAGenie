@@ -289,6 +289,17 @@ def test_shared_warmup_cosine_tracks_optimizer_steps():
     assert rates[2:] == sorted(rates[2:], reverse=True)
     assert rates[-1] > 0 and optimizer.param_groups[0]["lr"] == 0
 
+    optimizer_abs = torch.optim.SGD([torch.nn.Parameter(torch.zeros(()))], lr=1.0)
+    schedule_abs = warmup_cosine(optimizer_abs, 8, 0.9, warmup_steps=3)
+    abs_rates = []
+    for _ in range(8):
+        abs_rates.append(optimizer_abs.param_groups[0]["lr"])
+        optimizer_abs.step()
+        schedule_abs.step()
+    assert abs_rates[:3] == pytest.approx([1 / 3, 2 / 3, 1.0])
+    assert abs_rates[2:] == sorted(abs_rates[2:], reverse=True)
+    assert optimizer_abs.param_groups[0]["lr"] == 0
+
 
 @pytest.mark.parametrize(("preset", "expected_tail_rate"), [
     (None, 4.0612175e-6), ("config/world3d-train-4h.yaml", 5.6802608e-6),
@@ -433,10 +444,51 @@ def test_epoch_weights_retain_ten_and_keep_full_state_in_last(tmp_path):
     assert (tmp_path / "epoch_000012.pt").stat().st_size < (tmp_path / "last.pt").stat().st_size
 
 
+def test_step_weights_retain_ten_numeric_sort_and_recover(tmp_path, monkeypatch):
+    model = {"weight": torch.arange(4)}
+    steps = [999995 + i for i in range(12)]
+    for step in steps:
+        state = {"model": model, "online_model": model, "optimizer": {"buffer": torch.ones(10)},
+                 "scheduler": {}, "ranks": [], "progress": {"step": step, "epoch": 1, "history": []}}
+        checkpoints.save_training_checkpoint(tmp_path, state, archive_epoch=None, archive_step=step, best=False)
+    assert sorted(
+        (path.name for path in tmp_path.glob("step_*.pt")),
+        key=lambda name: int(name.split("_", 1)[1].split(".", 1)[0]),
+    ) == [f"step_{step:06d}.pt" for step in steps[-10:]]
+    latest_step = steps[-1]
+    assert (tmp_path / f"step_{latest_step:06d}.pt").is_file()
+    snapshot = _checkpoint(tmp_path / f"step_{latest_step:06d}.pt")
+    assert {"online_model", "optimizer", "scheduler", "ranks"}.isdisjoint(snapshot)
+
+    recover_step = latest_step + 1
+    target = tmp_path / f"step_{recover_step:06d}.pt"
+    progress = {"step": recover_step, "epoch": 1, "history": []}
+    state = {"model": model, "online_model": model, "optimizer": {}, "ranks": [], "progress": progress}
+    with monkeypatch.context() as broken:
+        atomic_save = checkpoints._atomic_save
+
+        def fail(path, payload):
+            if path == target:
+                raise OSError("step publication interrupted")
+            atomic_save(path, payload)
+
+        broken.setattr(checkpoints, "_atomic_save", fail)
+        with pytest.raises(OSError, match="step publication interrupted"):
+            checkpoints.save_training_checkpoint(tmp_path, state, archive_epoch=None,
+                                                 archive_step=recover_step, best=False)
+    assert not target.exists()
+    checkpoints.recover_weights(tmp_path, _checkpoint(tmp_path / "last.pt"))
+    assert target.is_file()
+
+
 @pytest.mark.parametrize(("section", "key", "value"), [
     ("world3d_encoder_decoder", "accumulation_steps", 0),
-    ("world3d_encoder_decoder", "checkpoint_every_epochs", 0),
+    ("world3d_encoder_decoder", "checkpoint_every_epochs", -1),
+    ("world3d_encoder_decoder", "checkpoint_every_steps", -1),
+    ("world3d_encoder_decoder", "total_steps", 0),
     ("world3d_world_model", "checkpoint_every_epochs", True),
+    ("world3d_world_model", "checkpoint_every_steps", True),
+    ("world3d_world_model", "warmup_steps", -1),
     ("world3d_encoder_decoder", "precision", "fp16"),
     ("world3d_encoder_decoder", "ema_decay", 1.0),
     ("world3d_world_model", "warmup_fraction", -.2),

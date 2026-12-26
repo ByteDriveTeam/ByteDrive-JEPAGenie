@@ -89,3 +89,60 @@ def test_world3d_performance_config_validation():
             'world3d_world_model']['encoding_precision'] == value
     with pytest.raises(ValueError, match='encoding_precision'):
         config.load_config(overrides={'world3d_world_model': {'encoding_precision': 'fp16'}})
+
+
+def test_step_budget_config_validation():
+    for section in ('world3d_encoder_decoder', 'world3d_world_model'):
+        cfg = config.load_config(overrides={section: {
+            'epochs': None, 'total_steps': 20, 'warmup_steps': 4,
+            'checkpoint_every_epochs': 0, 'checkpoint_every_steps': 5,
+        }})[section]
+        assert cfg['epochs'] is None and cfg['total_steps'] == 20 and cfg['warmup_steps'] == 4
+        assert cfg['checkpoint_every_epochs'] == 0 and cfg['checkpoint_every_steps'] == 5
+        with pytest.raises(ValueError, match='epochs 和 total_steps 不能同时为 null'):
+            config.load_config(overrides={section: {'epochs': None, 'total_steps': None}})
+        with pytest.raises(ValueError, match='total_steps'):
+            config.load_config(overrides={section: {'total_steps': 0}})
+        with pytest.raises(ValueError, match='warmup_steps'):
+            config.load_config(overrides={section: {'total_steps': 10, 'warmup_steps': 10}})
+        with pytest.raises(ValueError, match='checkpoint_every_steps'):
+            config.load_config(overrides={section: {'checkpoint_every_steps': -1}})
+
+    enc = config.load_config(overrides={'world3d_encoder_decoder': {
+        'total_steps': 100,
+        'min_lr_ratio': 0.1,
+        'gs_grid_schedule': {'warmup_steps': 10, 'full_prediction_steps': 40},
+        'loss_curriculum': {'ramp_steps': 25},
+    }})['world3d_encoder_decoder']
+    assert enc['min_lr_ratio'] == 0.1
+    for invalid_ratio in (-0.01, 1.01, float('nan'), True):
+        with pytest.raises(ValueError, match='min_lr_ratio'):
+            config.load_config(overrides={'world3d_encoder_decoder': {'min_lr_ratio': invalid_ratio}})
+    assert enc['gs_grid_schedule']['warmup_steps'] == 10
+    assert enc['gs_grid_schedule']['full_prediction_steps'] == 40
+    assert enc['loss_curriculum']['ramp_steps'] == 25
+    with pytest.raises(ValueError, match='gs_grid_schedule'):
+        config.load_config(overrides={'world3d_encoder_decoder': {
+            'gs_grid_schedule': {'warmup_steps': 20, 'full_prediction_steps': 20},
+        }})
+    with pytest.raises(ValueError, match='解析后的起始步必须早于全预测步'):
+        config.load_config(overrides={'world3d_encoder_decoder': {
+            'total_steps': 100,
+            'gs_grid_schedule': {'warmup_steps': 50, 'full_prediction_steps': None},
+        }})
+    with pytest.raises(ValueError, match='ramp_steps'):
+        config.load_config(overrides={'world3d_encoder_decoder': {
+            'loss_curriculum': {'ramp_steps': -1},
+        }})
+
+    wm = config.load_config(overrides={'world3d_world_model': {
+        'noise_ramp_steps': 12,
+        'fp32_steps': [0, 0, 2, 10],
+    }})['world3d_world_model']
+    assert wm['noise_ramp_steps'] == 12 and wm['fp32_steps'] == [0, 0, 2, 10]
+    with pytest.raises(ValueError, match='noise_ramp_steps'):
+        config.load_config(overrides={'world3d_world_model': {'noise_ramp_steps': -1}})
+    with pytest.raises(ValueError, match='fp32_steps'):
+        config.load_config(overrides={'world3d_world_model': {'fp32_steps': [0, 0, 1]}})
+    with pytest.raises(ValueError, match='fp32_steps'):
+        config.load_config(overrides={'world3d_world_model': {'fp32_steps': [0, 0, 0, -1]}})

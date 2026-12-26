@@ -31,7 +31,7 @@ Decoder 的各级块在该级上采样之后、逐体素 `LayerNorm` 与占用�
 
 每个点云生成两份独立遮蔽和加噪视图（`augmented_view` 保持均匀随机遮蔽与加噪），分别通过编码器产出干净 `latent`，在解码前于 FP32 下调用 `perturb_latent` 对送入解码器的叶节点副本按样本以概率 `latent_noise_prob`（默认 `0.75`，其余 `25%` 保持严格干净恒等映射）独立采样 $\sigma \sim \text{Uniform}(0, \text{latent\_noise\_max})$（默认 `0.15`）并按分离体素 RMS 尺度注入各向同性高斯噪声、随后经 `normalize_latent` 投回单位 RMS 球面，再完成视角内解码与反向并经重参数化将梯度汇总至编码器（`latent_noise_max: 0` 或 `latent_noise_prob: 0` 关闭；验证期始终不加噪保持确定性评估；两份增强视图共享同一组训练相机）。所有生成的 Gaussian 都送入相机投影。CUDA 使用 gsplat 的 `fully_fused_projection(packed=True)` 得到通过视锥剔除的相机和 Gaussian 索引，以同一投影结果完成 tile 相交及像素光栅化。RGB 保留项目的 SH 公式与 sigmoid，和语义、累计深度一起渲染。累计深度在 `alpha > 1e-6` 像素处除以 `alpha.clamp_min(1e-6)` 得到期望深度，低于或等于 `1e-6` 时统一置零以消除低覆盖边缘极值噪点（gsplat 与 CPU 参考光栅化器保持同一阈值）。CPU 参考光栅化器在投影屏幕覆盖筛选后计算 SH。几何及光栅化使用 FP32。解码器已经正交化的 6D 朝向以两轴叉积补齐第三轴。编码端最粗网格和解码端最细网格的中心缓冲区独立于检查点。
 
-`gs_grid_schedule` 使用全局优化步。默认前 10% 用干净点云真值占用，10%–40% 按帧线性增加使用预测网格的概率，此后只用预测网格。两份增强视图共用逐帧选择。验证和推理使用最细级 `logits > 0`，空网格返回空渲染并继续计算占用监督。
+`gs_grid_schedule` 使用全局优化步。默认前 10% 用干净点云真值占用，10%–40% 按帧线性增加使用预测网格的概率，此后只用预测网格；可在 `gs_grid_schedule` 中显式设置 `warmup_steps` 和/或 `full_prediction_steps`（`null` 回退对应比例）。两份增强视图共用逐帧选择。验证和推理使用最细级 `logits > 0`，空网格返回空渲染并继续计算占用监督。
 
 - **RGB 重建（`rgb`）** 使用 `(1 - ssim_weight) * L1 + ssim_weight * (1 - SSIM)`（默认 `ssim_weight: 0.2`）。SSIM 使用原图窗口，按窗口中心的真值类别归约。训练期在 `random_background: true` 下为预测和真值同步合成每相机随机纯色背景，验证期及关闭开关时在 `seg == 0` 背景区清零真值。
 - **期望深度（`depth`）**：在有效前景像素掩码 `depth_valid & (seg > 0) & (alpha > 1e-4) & (depth > 0)` 上将预测与真值深度截取至 `[depth_near_m, depth_far_m]`（默认 `[0.01, 3.0]`）计算对数深度 Smooth L1 损失（`depth_smooth_l1_beta` 默认 `0.01`，约 1% 相对误差时进入线性区），按 `depth_mask` 内可见前景 4 类（`table`、`left_arm`、`right_arm`、`object`）像素数与可见前景类数等权归一化，并乘以分离后的 `alpha.detach().clamp(0, 1)` 调制权重，抵消 `acc_depth / alpha` 反传在低 `alpha` 处的 $1/\alpha$ 梯度放大并避免产生压低 `alpha` 的捷径梯度。
@@ -40,7 +40,7 @@ Decoder 的各级块在该级上采样之后、逐体素 `LayerNorm` 与占用�
 - **不透明度软边界（`opacity_bounds`）** 把默认 `[0.505, 0.999]` 映射到 logit 区间，惩罚越界距离的平方。帧内按生成 GS 数平均，空帧贡献零。该训练项在 sigmoid 饱和时仍有梯度。
 - **占用与双视图一致性（`occupancy`、`consistency`）** 用干净点云生成四级 Focal BCE 与 Soft Dice 占用监督。双视图最粗网格 latent 分别在占用与空体素内对齐。
 
-默认 `loss_weights` 为 `{rgb: 1.0, depth: 0.10, coverage: 0.05, seg: 0.05, occupancy: 0.15, opacity_bounds: 0.001, consistency: 0.1}`。前 20% 计划优化步将 RGB、深度、语义和占用从起始倍率余弦过渡到目标权重。验证按固定目标权重计算重建、覆盖和占用损失。
+默认 `loss_weights` 为 `{rgb: 1.0, depth: 0.10, coverage: 0.05, seg: 0.05, occupancy: 0.15, opacity_bounds: 0.001, consistency: 0.1}`。前 20% 计划优化步将 RGB、深度、语义和占用从起始倍率余弦过渡到目标权重（可用 `loss_curriculum.ramp_steps` 直接指定绝对过渡步数，`0` 关闭课程）。验证按固定目标权重计算重建、覆盖和占用损失。
 
 配置 `grad_norm_log_every > 0` 时，rank 0 在第 1 步及该周期的整数倍步上，从实际训练梯度读取归约后、裁剪前的 L2 范数。`grad_norms` 在 `metrics.jsonl` 与训练返回值中记录 `step`、全模型的 `total_pre_clip` 以及 `decoder_input.weight` 的 `decoder_input_pre_clip`。该权重梯度全局缺失时记录 `null`。历史逐损失项范数使用各自当时的口径，续训从下一次采样起写入新字段。
 
@@ -64,9 +64,9 @@ Decoder 的各级块在该级上采样之后、逐体素 `LayerNorm` 与占用�
 - `ssim_backend`（`torch` / `cuda`）：在 CUDA 上调用 `ssim_cuda.gaussian_moments` 融合五项 SSIM 窗口矩滤波。
 - `gaussian_covariance_backend`（`torch` / `triton`）：可选融合已正交化高斯的世界协方差准备，默认使用 PyTorch。
 
-`checkpoint_every_epochs` 默认是 `1`，按完整 epoch 更新 `last.pt` 与 `epoch_XXXXXX.pt`。最后一轮和 `--max-steps` 停止也保存 `last.pt`，停止步恰好完成一轮时同时保存该轮权重。`last.pt` 包含精确续训所需的在线权重、优化器、调度器、游标及各 rank 随机状态。只保留最近十份常规 `epoch_XXXXXX.pt`，与 `best.pt` 一样保存用于验证的模型权重和元数据。使用旧 YAML 时，删除按优化器步计的 `checkpoint_every`，通过 `checkpoint_every_epochs` 设置常规保存间隔。
+训练预算支持轮数模式（`epochs`）与步数模式（`total_steps`，设为正整数时优先于 `epochs`，也允许同时将 `epochs: null`），两者均可通过 `max_steps` / `--max-steps` 设置运行期提前停止上限；预热可通过 `warmup_steps` 覆盖 `warmup_fraction`。余弦终点由 `min_lr_ratio` 指定，默认是峰值的 5%。精确续训需沿用原终点比例。缺少此字段的旧检查点按 `min_lr_ratio: 0` 校验。`checkpoint_every_epochs` 默认是 `1`（设为 `0` 关闭按轮归档），按完整 epoch 更新 `last.pt` 与 `epoch_XXXXXX.pt`；`checkpoint_every_steps` 默认是 `0`，设为正整数时按优化器步保存 `last.pt` 并归档 `step_XXXXXX.pt`。步数模式下不强制在轮末触发验证或写 `epoch_XXXXXX.pt`，而在 `checkpoint_every_steps` 和达到 `total_steps` 时归档 `step_XXXXXX.pt`。`last.pt` 包含精确续训所需的在线权重、优化器、调度器、游标及各 rank 随机状态。`epoch_XXXXXX.pt` 与 `step_XXXXXX.pt` 各自按整数序号只保留最近十份，与 `best.pt` 一样保存用于验证的模型权重和元数据。使用旧 YAML 时，删除按优化器步计的 `checkpoint_every`，通过 `checkpoint_every_epochs` 或 `checkpoint_every_steps` 设置常规保存间隔。
 
-完整 epoch 及 `--max-steps` 提前停止时运行 FP32 验证。`validate_every > 0` 额外按优化器步执行轮内验证。验证使用 EMA，`ema_decay: 0` 时使用在线权重。`best.pt` 只在有效 `validation.total` 严格降低时更新。普通轮内验证触发的权重保存仅限更新 `best.pt`。`metrics.jsonl` 中带 `partial: true` 的记录汇总当前优化器步的 loss 和分量，完整 epoch 记录汇总这一轮的所有有效样本。`compile: auto` 在具备 Triton 的 CUDA 设备上编译在线和 EMA 模型的稠密解码主干。变长体素索引和 GS 头在编译边界外执行，各帧体素数回传一次以切分紧凑结果。深度与覆盖监督使用稠密图像掩码，训练在优化器步边界汇总指标。
+达到 `total_steps`、轮数模式完整 epoch 及 `--max-steps` 提前停止时运行 FP32 验证。`validate_every > 0` 额外按优化器步执行周期验证。验证使用 EMA，`ema_decay: 0` 时使用在线权重。`best.pt` 只在有效 `validation.total` 严格降低时更新。普通轮内验证触发的权重保存仅限更新 `best.pt`。`metrics.jsonl` 中带 `partial: true` 的记录汇总当前优化器步的 loss 和分量，完整 epoch 或达到 `total_steps` 的记录汇总对应训练统计。`compile: auto` 在具备 Triton 的 CUDA 设备上编译在线和 EMA 模型的稠密解码主干。变长体素索引和 GS 头在编译边界外执行，各帧体素数回传一次以切分紧凑结果。深度与覆盖监督使用稠密图像掩码，训练在优化器步边界汇总指标。
 
 CUDA 的 BF16 autocast 覆盖编码器与解码器主干。归一化坐标、体素索引、Gaussian 解码/SH 求值、6D 旋转 Gram-Schmidt 正交化、3DGS 光栅化与损失保持 FP32。训练在每个 rank 上累计实际微批，DDP 按全局实有样本数缩放梯度，尾组和验证均使用真实帧计数。
 

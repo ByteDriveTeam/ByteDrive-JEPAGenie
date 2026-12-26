@@ -1917,6 +1917,123 @@ class VisionTest(unittest.TestCase):
             for key in ("scheduler", "rng"):
                 torch.testing.assert_close(resumed[key], continuous[key], rtol=0, atol=0)
 
+    def test_step_budget_config_and_cli_validation(self):
+        from robotic_vision.__main__ import main
+        from robotic_vision.config import validate_config
+
+        cfg = deepcopy(self.settings)
+        cfg["training"].update(
+            epochs=None, total_steps=20, max_steps=10, warmup_steps=4,
+            validate_every=5, checkpoint_every_epochs=0, checkpoint_every_steps=5,
+        )
+        cfg["supervision"]["gs_grid_schedule"].update(warmup_steps=2, full_prediction_steps=10)
+        cfg["supervision"]["loss_curriculum"]["ramp_steps"] = 6
+        validate_config(cfg)
+
+        for field, bad in (
+            ("total_steps", 0), ("max_steps", -1), ("warmup_steps", 20),
+            ("validate_every", -1), ("checkpoint_every_epochs", -1), ("checkpoint_every_steps", -1),
+        ):
+            broken = deepcopy(cfg)
+            broken["training"][field] = bad
+            with self.assertRaises(ValueError):
+                validate_config(broken)
+        both_none = deepcopy(cfg)
+        both_none["training"].update(epochs=None, total_steps=None)
+        with self.assertRaises(ValueError):
+            validate_config(both_none)
+
+        captured = {}
+        with (
+            patch("robotic_vision.training.train", lambda s, *, resume=False: captured.update(settings=s, resume=resume)),
+        ):
+            self.assertEqual(main(["train", "--total-steps", "12", "--max-steps", "4"]), 0)
+        self.assertEqual(captured["settings"]["training"]["total_steps"], 12)
+        self.assertEqual(captured["settings"]["training"]["max_steps"], 4)
+        self.assertFalse(captured["resume"])
+
+    def test_step_budget_training_resume_and_extension(self):
+        def make_model(config, *, device=None):
+            model = nn.Module()
+            model.dino = FixtureDino()
+            model.volume = VolumeModel(config["model"], config["supervision"], config["collector_root"])
+            return model
+
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            for seed in (1, 2):
+                write_archive(root / f"{seed}.h5", seed=seed, frames=2)
+            cfg = deepcopy(self.settings)
+            cfg.update(data=str(root), output=str(root / "step-run"))
+            cfg["model"].update(level1_size=[4, 4, 4], channels=[4, 4, 4])
+            cfg["training"].update(
+                epochs=None, total_steps=5, max_steps=3, batch_size=1, accumulation_steps=1,
+                num_workers=0, render_size=[16, 12], warmup_steps=1,
+                validate_every=2, checkpoint_every=0, checkpoint_every_epochs=0, checkpoint_every_steps=2,
+                log_every=1,
+            )
+            cfg["supervision"]["gs_grid_schedule"].update(warmup_steps=1, full_prediction_steps=3)
+            cfg["supervision"]["loss_curriculum"]["ramp_steps"] = 3
+            device = torch.device("cpu")
+            with (
+                patch("robotic_vision.training.VisionModel", make_model),
+                patch("robotic_vision.training._fingerprint", return_value={"fixture": "same"}),
+                redirect_stdout(StringIO()) as stdout,
+            ):
+                first = _train(cfg, device, resume=False)
+                self.assertEqual(first["step"], 3)
+                run_dir = root / "step-run"
+                self.assertEqual(sorted(p.name for p in run_dir.glob("step_*.pt")), ["step_000002.pt"])
+                self.assertEqual(list(run_dir.glob("epoch_*.pt")), [])
+
+                # 禁止在步数与轮数模式之间切换续训。
+                switched = deepcopy(cfg)
+                switched["training"].update(epochs=2, total_steps=None)
+                with self.assertRaisesRegex(ValueError, "模式间切换"):
+                    _train(switched, device, resume=True)
+
+                cfg["training"]["max_steps"] = 0
+                resumed = _train(cfg, device, resume=True)
+                baseline_cfg = deepcopy(cfg)
+                baseline_cfg["output"] = str(root / "step-baseline")
+                _train(baseline_cfg, device, resume=False)
+
+                # 已完成后重复续训应给出完成提示并跳过训练。
+                _train(cfg, device, resume=True)
+                self.assertIn("已完成 5 步，目标 5 步", stdout.getvalue())
+
+                # 延长 total_steps 应在 LR 下限继续训练且保留原 schedule_total_steps。
+                floor = cfg["training"]["min_lr_ratio"] * cfg["training"]["learning_rate"]
+                cfg["training"]["total_steps"] = 6
+                rates = []
+                original_step = torch.optim.AdamW.step
+
+                def record_rate(optimizer, *args, **kwargs):
+                    rates.append([group["lr"] for group in optimizer.param_groups])
+                    return original_step(optimizer, *args, **kwargs)
+
+                with patch.object(torch.optim.AdamW, "step", record_rate):
+                    extended = _train(cfg, device, resume=True)
+
+            left = torch.load(root / "step-run/step_000005.pt", map_location="cpu", weights_only=True)
+            right = torch.load(root / "step-baseline/step_000005.pt", map_location="cpu", weights_only=True)
+            for key, expected in right["model"].items():
+                torch.testing.assert_close(left["model"][key], expected, rtol=1e-5, atol=2e-7)
+            self.assertEqual(resumed["step"], 5)
+            self.assertEqual(extended["step"], 6)
+            self.assertEqual(rates, [[floor, floor]])
+            self.assertEqual(
+                torch.load(root / "step-run/last.pt", map_location="cpu", weights_only=True)["schedule_total_steps"],
+                5,
+            )
+            self.assertEqual(
+                sorted(p.name for p in (root / "step-run").glob("step_*.pt")),
+                ["step_000002.pt", "step_000004.pt", "step_000005.pt", "step_000006.pt"],
+            )
+            rows = [json.loads(line) for line in (root / "step-run/metrics.jsonl").read_text(encoding="utf-8").splitlines()]
+            self.assertEqual([row["step"] for row in rows], [2, 3, 4, 5, 6])
+            self.assertFalse(rows[-1].get("partial", False))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -14,10 +14,15 @@ model:
 training:
   seed: 0
   epochs: 100
+  total_steps: null  # 非空时作为计划总优化步数并优先于 epochs；可同时将 epochs 设为 null
+  max_steps: 0  # 0 使用完整计划预算；非零用于运行期提前停止上限
   batch_size: 2  # 一次并行前向的帧数
   accumulation_steps: 4
   log_every: 50  # 按优化更新步，0 关闭步级日志
-  checkpoint_every: 500  # 按优化更新步，0 仅在训练阶段和 epoch 完成时保存
+  checkpoint_every: 500  # 按优化更新步滚动保存 last.pt，0 关闭
+  checkpoint_every_epochs: 1  # 完整训练检查点与常规权重的 epoch 间隔；0 关闭按轮归档
+  checkpoint_every_steps: 0  # 正整数按优化器步保存 last.pt 并归档 step_XXXXXX.pt；0 关闭
+  validate_every: 0  # 0 关闭轮内周期验证；正整数按优化器步周期验证
   dino_cache_dir: null  # 可选的冻结 DINO 特征缓存
   num_workers: 2
   prefetch_batches: 2  # 每个训练 worker 的预取批次数
@@ -35,6 +40,7 @@ training:
   learning_rate: 0.0003
   weight_decay: 0.001
   warmup_fraction: 0.05
+  warmup_steps: null  # 非空时覆盖 warmup_fraction
   min_lr_ratio: 0.05  # 3DWS predictor 的余弦终点比例
   clip_grad: 1.0
   ema_decay: 0.999
@@ -47,7 +53,7 @@ training:
 supervision:
   opacity_init: 0.52
   opacity_bounds: [0.505, 0.999]
-  gs_grid_schedule: {warmup_fraction: 0.10, full_prediction_fraction: 0.40}
+  gs_grid_schedule: {warmup_fraction: 0.10, full_prediction_fraction: 0.40, warmup_steps: null, full_prediction_steps: null}
   ssim_weight: 0.2
   ssim_backend: torch  # cuda 显式启用父项目的专用 CUDA 算子
   gaussian_feature_backend: torch  # triton 启用父项目的多模态渲染特征融合
@@ -61,4 +67,5 @@ supervision:
   loss_weights: {rgb: 1.0, depth: 0.10, coverage: 0.05, seg: 0.05, occupancy: 0.15, opacity_bounds: 0.001}
   loss_curriculum:
     ramp_fraction: 0.2
+    ramp_steps: null  # 非空时覆盖 ramp_fraction（0 关闭课程）
     start_scales: {occupancy: 0.75, rgb: 0.5, depth: 0.125, seg: 0.5, coverage: 1.0, opacity_bounds: 1.0}

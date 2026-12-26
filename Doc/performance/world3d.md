@@ -16,7 +16,7 @@
 
 [3DWS 四小时预设](../../config/world3d-train-4h.yaml) 可通过 `train-3dws-encoder-decoder --config config/world3d-train-4h.yaml` 和 `train-3dws-world-model --config config/world3d-train-4h.yaml` 载入。自编码器采用 Triton 稀疏及稠密深度卷积、点云注意力 Q/K、高斯特征及协方差算子，启用 CUDA SSIM、高斯打包和验证预启动。启用专用稠密卷积时跳过外层解码编译。Predictor 启用 CUDA 编译和 FlexAttention，关闭激活检查点，并按容量自动选择 latent 驻留层级。CUDA 离线编码可在 `prepare-3dws-world-model` 使用同一预设；CPU 离线编码使用默认 FP32 配置。
 
-[Robotic CUDA 预设](../../ByteDrive-Robotic/config/fast-cuda.yaml) 可通过 `python -m robotic_vision train --config config/fast-cuda.yaml` 载入。启用融合注意力、满批编码器编译、BF16 DINO 和验证预启动。本轮逐帧渲染为 28.88 秒，高斯打包为 29.27 秒，逐帧渲染保留 CUDA SSIM 与 Triton 高斯特征和协方差算子。
+[Robotic CUDA 预设](../../ByteDrive-Robotic/config/robotic-train-4h.yaml) 可通过 `python -m robotic_vision train --config config/robotic-train-4h.yaml` 载入。启用融合注意力、满批编码器编译、BF16 DINO 和验证预启动。本轮逐帧渲染为 28.88 秒，高斯打包为 29.27 秒，逐帧渲染保留 CUDA SSIM 与 Triton 高斯特征和协方差算子。
 
 同一进程依次试跑时，后续候选可复用编译及数据缓存，候选的首轮用时不可直接排名。Predictor 的首个编译方案用时 1543 秒。热态用时适合比较已预热的配置，真实长训、Predictor 阶段 2–4、其他 GPU 和更大的常驻缓存尚未用这些参数复测。
 

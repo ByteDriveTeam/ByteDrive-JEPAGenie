@@ -1129,8 +1129,8 @@ def test_stream_non_overlapping_and_periodic_validation(tmp_path, monkeypatch):
     step_reports = []
     train_epoch = engine._train_epoch
 
-    def track_step_reports(*args):
-        for state in train_epoch(*args):
+    def track_step_reports(*args, **kwargs):
+        for state in train_epoch(*args, **kwargs):
             step_reports.append(engine._report(*state[2:]))
             yield state
 
@@ -1149,10 +1149,10 @@ def test_stream_non_overlapping_and_periodic_validation(tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="完整训练检查点"):
         train(settings, 1, resume=epoch_weights)
 
-    # 教师强制偏好第一轮，开环偏好第二轮，轮内分数进一步低于两者。
+    # 教师强制偏好第一轮，开环偏好第二轮，轮内周期验证同步执行开环并可更新 best.pt。
     partial_scores = [0.0] * (result["step"] - 1)
     clean_scores = iter([*partial_scores, .1, *partial_scores, .2])
-    open_scores = iter([.7, .6, .4])
+    open_scores = iter([.7, *([.8] * (result["step"] - 2)), .6, *([.8] * (result["step"] - 1)), .4])
     evaluate, evaluate_schedule = engine._evaluate, engine._evaluate_schedule
 
     def clean_report(*args, **kwargs):
@@ -1176,7 +1176,8 @@ def test_stream_non_overlapping_and_periodic_validation(tmp_path, monkeypatch):
     rows = [json.loads(line) for line in (Path(stage2["output"]) / "metrics.jsonl").read_text().splitlines()]
     assert [row["validation"]["loss"] for row in rows if not row.get("partial")] == [.1, .2]
     assert [row["validation_open_loop"]["loss"] for row in rows if not row.get("partial")] == [.6, .4]
-    assert [row["validation_open_loop"]["loss"] for row in rows if row.get("partial") and "validation_open_loop" in row] == [.7]
+    assert all("validation_open_loop" in row for row in rows)
+    assert [row["validation_open_loop"]["loss"] for row in rows if row.get("partial")][0] == .7
     assert len({row["step"] for row in rows}) == len(rows)
     assert [path.name for path in Path(stage2["output"]).glob("epoch_*.pt")] == ["epoch_000002.pt"]
 
@@ -1844,3 +1845,120 @@ def test_prepare_encoding_precision_validation_and_cache_identity(tmp_path, monk
     with LatentWindows(Path(bf16_info["manifest"]).parent, bf16_manifest["episodes"], 1, (16, 1, 1, 1)) as windows:
         chunk, _ = windows.read_chunk(0, 0, 2, include_history=True)
         assert chunk.dtype == np.float32
+
+
+def test_noise_ramp_steps_and_fp32_steps_helpers(monkeypatch):
+    from contextlib import contextmanager
+    from src.training.world3d.world_model import rollout as rollout_module
+
+    base = load_config()["world3d_world_model"]
+    history = torch.ones(2, 4, 4, 1, 1, 1)
+    # noise_ramp_steps=0: 第 0 步即加噪。
+    torch.manual_seed(0)
+    got_zero = noisy_history(history, 0, 100, {**base, "noise_ramp_steps": 0, "noise_max": 0.2})
+    assert not torch.equal(got_zero, history)
+    # noise_ramp_steps=1: 第 0 步保持干净，第 1 步满噪。
+    assert torch.equal(noisy_history(history, 0, 100, {**base, "noise_ramp_steps": 1, "noise_max": 0.2}), history)
+    torch.manual_seed(0)
+    assert not torch.equal(noisy_history(history, 1, 100, {**base, "noise_ramp_steps": 1, "noise_max": 0.2}), history)
+    # noise_ramp_steps=4: 第 0 步干净，第 2 步低于满噪。
+    assert torch.equal(noisy_history(history, 0, 100, {**base, "noise_ramp_steps": 4, "noise_max": 0.2}), history)
+
+    cuda, cpu = SimpleNamespace(type="cuda"), SimpleNamespace(type="cpu")
+    step_cfg = {**base, "epochs": None, "total_steps": 10, "fp32_steps": [0, 0, 0, 3]}
+    assert [rollout_module.in_fp32_tail_step(step_cfg, 4, s, 10) for s in (6, 7, 9)] == [False, True, True]
+    assert [rollout_module.step_precision(step_cfg, 4, s, 10, cuda) for s in (6, 7, 9)] == ["bf16", "fp32", "fp32"]
+    assert rollout_module.step_precision(step_cfg, 4, 0, 10, cpu) == "fp32"
+
+    observed = []
+
+    @contextmanager
+    def accept_all(*_args, **_kwargs):
+        yield lambda batch, prec, _budget: (observed.append((batch, prec)), True)[1]
+
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _d: (1000, 2000))
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda _d: 200)
+    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda _d: 100)
+    monkeypatch.setattr(torch.cuda, "is_bf16_supported", lambda: True)
+    monkeypatch.setattr(rollout_module, "_memory_probe", accept_all)
+    assert rollout_module.can_cache_cuda(None, None, lambda: None, step_cfg, 4, torch.device("cuda"),
+                                         {"epoch": 0, "step": 0}, 8, 100, total_steps=10)
+    assert observed == [(2, "bf16"), (1, "fp32")]
+    observed.clear()
+    assert not rollout_module.can_cache_cuda(None, None, lambda: None, step_cfg, 4, torch.device("cuda"),
+                                             {"epoch": 0, "step": 7}, 8, 100, cache_dtype="fp16", total_steps=10)
+    assert observed == []
+
+
+def test_world_model_step_budget_mid_epoch_fp32_resume_and_long_validation(tmp_path, monkeypatch):
+    import json
+    from data.world3d import latent_pack
+    from src.training.world3d.world_model import latent_residency
+
+    monkeypatch.setattr(latent_residency, "_available_ram", lambda: 10**8)
+    config = load_config()
+    data = tmp_path / "data"
+    data.mkdir()
+    for seed in range(3):
+        _archive(data / f"{seed}.h5", config["storage"]["numeric_export"], seed, sparse=False)
+    autoencoder = {**config["world3d_encoder_decoder"], "grid_size": [8, 8, 8]}
+    enc_ckpt = tmp_path / "encoder.pt"
+    torch.save({"kind": "world3d_encoder_decoder", "version": ENCODER_VERSION, "settings": autoencoder,
+                "model": PointCloudAutoencoder(autoencoder).state_dict()}, enc_ckpt)
+    base = {
+        **config["world3d_world_model"], "dim": 48, "heads": 3, "ffn_mult": 1.5, "film_hidden": 24,
+        "no_rope_heads": 2, "device": "cpu", "layers": 2, "batch_size": 1, "accumulation_steps": 1,
+        "data": str(data), "encoder_checkpoint": str(enc_ckpt), "cache": str(tmp_path / "cache"),
+        "epochs": None, "total_steps": 5, "warmup_steps": 1,
+        "checkpoint_every_epochs": 0, "checkpoint_every_steps": 2,
+        "ema_decay": 0.9, "fp32_steps": [0, 0, 0, 2], "fp32_ema_decay": 0.4,
+        "latent_cache_dtype": "bf16", "latent_residency": "host", "latent_ram_fraction": 0.99,
+    }
+    base["manifest"] = prepare(base)["manifest"]
+    s1 = train({**base, "output": str(tmp_path / "s1"), "total_steps": 1, "checkpoint_every_steps": 0}, 1)
+    s2 = train({**base, "output": str(tmp_path / "s2"), "total_steps": 1, "checkpoint_every_steps": 0}, 2,
+               init_from=s1["checkpoint"])
+    s3 = train({**base, "output": str(tmp_path / "s3"), "total_steps": 1, "checkpoint_every_steps": 0}, 3,
+               init_from=s2["checkpoint"])
+    assert "long_validation" in s3 and s3["long_validation"].keys() == {"16", "32", "64"}
+
+    caps = []
+    orig_update = engine.EMA.update
+
+    def track_ema(ema, model, *, max_decay=1.0):
+        caps.append(max_decay)
+        orig_update(ema, model, max_decay=max_decay)
+
+    release_calls = 0
+    orig_release = latent_pack.PackedLatents.release_resident
+
+    def count_release(self):
+        nonlocal release_calls
+        if self.resident is not None:
+            release_calls += 1
+        orig_release(self)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(engine.EMA, "update", track_ema)
+        patch.setattr(engine, "step_precision",
+                      lambda cfg, stage, step, total, _dev, **_kw: "fp32" if step >= total - cfg["fp32_steps"][stage - 1] else "bf16")
+        patch.setattr(latent_pack.PackedLatents, "release_resident", count_release)
+        s4_dir = tmp_path / "s4"
+        part = train({**base, "output": str(s4_dir), "max_steps": 3}, 4, init_from=s3["checkpoint"])
+        assert part["step"] == 3 and caps == [1.0, 1.0, 1.0]
+        assert sorted(p.name for p in s4_dir.glob("step_*.pt")) == ["step_000002.pt"]
+        assert not list(s4_dir.glob("epoch_*.pt"))
+        resumed = train({**base, "output": str(s4_dir), "max_steps": 0}, 4, resume="latest")
+        assert caps == [1.0, 1.0, 1.0, 0.4, 0.4]
+        assert release_calls >= 1
+        baseline = train({**base, "output": str(tmp_path / "s4-baseline"), "max_steps": 0}, 4, init_from=s3["checkpoint"])
+    assert resumed["step"] == baseline["step"] == 5
+    assert sorted(p.name for p in s4_dir.glob("step_*.pt")) == ["step_000002.pt", "step_000004.pt", "step_000005.pt"]
+    assert "long_validation" in resumed and resumed["long_validation"].keys() == {"16", "32", "64"}
+    a = torch.load(resumed["checkpoint"], weights_only=True)
+    b = torch.load(baseline["checkpoint"], weights_only=True)
+    for key in ("online_model", "model", "optimizer", "scheduler", "ranks"):
+        torch.testing.assert_close(a[key], b[key], rtol=0, atol=0)
+    rows = [json.loads(line) for line in (s4_dir / "metrics.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert [row["step"] for row in rows] == [3, 5]
+    assert rows[0]["partial"] is True and rows[-1].get("partial", False) is False

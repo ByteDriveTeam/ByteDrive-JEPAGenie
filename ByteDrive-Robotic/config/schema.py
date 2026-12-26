@@ -59,14 +59,30 @@ def validate_config(settings):
         raise ValueError("model.compile_encoder 需要布尔值")
     if model.get("dino_weight_dtype", "fp32") not in ("fp32", "bf16"):
         raise ValueError("model.dino_weight_dtype 需要 fp32 或 bf16")
-    for key, minimum in (("seed", 0), ("epochs", 1), ("batch_size", 1), ("num_workers", 0), ("open_files_per_worker", 1)):
+    for key, minimum in (("seed", 0), ("batch_size", 1), ("num_workers", 0), ("open_files_per_worker", 1)):
         _number(train[key], f"training.{key}", minimum, integer=True)
+    epochs = train.get("epochs")
+    if epochs is not None:
+        _number(epochs, "training.epochs", 1, integer=True)
+    total_steps = train.get("total_steps")
+    if total_steps is not None:
+        _number(total_steps, "training.total_steps", 1, integer=True)
+    if epochs is None and total_steps is None:
+        raise ValueError("training.epochs 和 training.total_steps 不能同时为 null")
     validation_workers = train.get("validation_num_workers")
     if validation_workers is not None:
         _number(validation_workers, "training.validation_num_workers", 0, integer=True)
     _number(train.get("prefetch_batches", 2), "training.prefetch_batches", 1, integer=True)
-    for key, minimum in (("accumulation_steps", 1), ("log_every", 0), ("checkpoint_every", 0)):
-        _number(train[key], f"training.{key}", minimum, integer=True)
+    for key, minimum in (("accumulation_steps", 1), ("log_every", 0), ("checkpoint_every", 0),
+                         ("max_steps", 0), ("validate_every", 0),
+                         ("checkpoint_every_epochs", 0), ("checkpoint_every_steps", 0)):
+        default = 1 if key == "checkpoint_every_epochs" else 0
+        _number(train.get(key, default), f"training.{key}", minimum, integer=True)
+    warmup_steps = train.get("warmup_steps")
+    if warmup_steps is not None:
+        _number(warmup_steps, "training.warmup_steps", 0, integer=True)
+        if total_steps is not None and warmup_steps >= total_steps:
+            raise ValueError("training.warmup_steps 必须小于 training.total_steps")
     cache_dir = train["dino_cache_dir"]
     if cache_dir is not None and (not isinstance(cache_dir, str) or not cache_dir.strip()):
         raise ValueError("training.dino_cache_dir 必须是非空路径或 null")
@@ -114,13 +130,38 @@ def validate_config(settings):
     for key in ("occupancy_focal_gamma", "occupancy_dice_weight"):
         _number(sup[key], key, 0)
     schedule = sup["gs_grid_schedule"]
-    for key, value in schedule.items():
-        _number(value, key, 0, 1)
+    required_schedule = {"warmup_fraction", "full_prediction_fraction"}
+    allowed_schedule = required_schedule | {"warmup_steps", "full_prediction_steps"}
+    if not isinstance(schedule, dict) or not required_schedule.issubset(schedule) or set(schedule) - allowed_schedule:
+        raise ValueError("supervision.gs_grid_schedule 需要 warmup_fraction 与 full_prediction_fraction，"
+                         "可选 warmup_steps 与 full_prediction_steps")
+    for key in required_schedule:
+        _number(schedule[key], key, 0, 1)
     if schedule["warmup_fraction"] >= schedule["full_prediction_fraction"]:
         raise ValueError("GS 真值阶段必须早于全预测阶段")
+    gs_warmup = schedule.get("warmup_steps")
+    if gs_warmup is not None:
+        _number(gs_warmup, "supervision.gs_grid_schedule.warmup_steps", 0, integer=True)
+    gs_full = schedule.get("full_prediction_steps")
+    if gs_full is not None:
+        _number(gs_full, "supervision.gs_grid_schedule.full_prediction_steps", 1, integer=True)
+    if gs_warmup is not None and gs_full is not None and gs_warmup >= gs_full:
+        raise ValueError("supervision.gs_grid_schedule: warmup_steps 必须小于 full_prediction_steps")
+    if total_steps is not None:
+        start_step = float(total_steps) * schedule["warmup_fraction"] if gs_warmup is None else float(gs_warmup)
+        end_step = float(total_steps) * schedule["full_prediction_fraction"] if gs_full is None else float(gs_full)
+        if not start_step < end_step:
+            raise ValueError("supervision.gs_grid_schedule: 解析后的起始步必须早于全预测步")
     for key, value in sup["loss_weights"].items():
         _number(value, key, 0)
     curriculum = sup["loss_curriculum"]
+    required_curriculum = {"ramp_fraction", "start_scales"}
+    allowed_curriculum = required_curriculum | {"ramp_steps"}
+    if not isinstance(curriculum, dict) or not required_curriculum.issubset(curriculum) or set(curriculum) - allowed_curriculum:
+        raise ValueError("supervision.loss_curriculum 必须包含 ramp_fraction 与 start_scales，可选 ramp_steps")
     _number(curriculum["ramp_fraction"], "ramp_fraction", 0, 1)
+    ramp_steps = curriculum.get("ramp_steps")
+    if ramp_steps is not None:
+        _number(ramp_steps, "supervision.loss_curriculum.ramp_steps", 0, integer=True)
     for key, value in curriculum["start_scales"].items():
         _number(value, f"supervision.loss_curriculum.start_scales.{key}", 0)

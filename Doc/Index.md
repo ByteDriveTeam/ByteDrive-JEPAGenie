@@ -257,7 +257,7 @@
 - `ByteDrive-Robotic/requirements-cuda.txt` — 声明子项目正式 CUDA 训练与验证所需依赖。
 - `ByteDrive-Robotic/config/__init__.py` — 合并子项目默认配置与覆盖并解析数据、权重和输出路径。
 - `ByteDrive-Robotic/config/default.yaml` — 声明子项目数据、模型、训练、监督和可选后端默认值。
-- `ByteDrive-Robotic/config/fast-cuda.yaml` — 启用经 L4 短训对照选出的 Robotic CUDA 训练配置。
+- `ByteDrive-Robotic/config/robotic-train-4h.yaml` — 启用经 L4 短训对照选出的 Robotic CUDA 训练配置。
 - `ByteDrive-Robotic/config/schema.py` — 校验子项目配置字段类型、范围及固定 GS 布局。
 - `ByteDrive-Robotic/robotic_vision/__init__.py` — 显式注册子项目配置包。
 - `ByteDrive-Robotic/robotic_vision/__main__.py` — 提供数据检查、训练和验证命令行入口。

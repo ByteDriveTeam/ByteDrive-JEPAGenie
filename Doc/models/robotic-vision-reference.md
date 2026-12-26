@@ -48,7 +48,9 @@
 
 - 默认每微批 2 帧、累积 4 次，按更新实际包含的帧数平均梯度，末尾不足 8 帧仍执行更新。
 - 数据加载支持 `training.prefetch_batches`（默认 `2`）、`training.validation_num_workers`（默认 `null`，沿用 `num_workers`）与 `training.prefetch_validation`（默认 `false`，复用主项目 `src.training.validation_prefetch.prefetch_first_validation` 在首个训练批到达后提前启动首轮验证持久迭代器）。
-- 每 50 次优化更新写入 `steps.jsonl`，每 500 次更新及每轮训练阶段完成时更新 `last.pt`。可用 `training.log_every` 与 `training.checkpoint_every` 调整，设为 `0` 关闭。
+- 每 50 次优化更新写入 `steps.jsonl`，每 500 次更新及轮数模式的每轮训练阶段完成时更新 `last.pt`。可用 `training.log_every` 与 `training.checkpoint_every` 调整，设为 `0` 关闭。
+- 训练预算支持轮数模式（`training.epochs`）与步数模式（`training.total_steps` / `--total-steps`，设为正整数时优先于 `epochs`，也允许同时将 `epochs: null`），并支持运行期提前停止上限 `training.max_steps` / `--max-steps`；支持 `training.warmup_steps`、`supervision.gs_grid_schedule.{warmup_steps, full_prediction_steps}`、`supervision.loss_curriculum.ramp_steps` 覆盖对应比例。
+- 支持 `training.validate_every`（按优化器步周期验证并更新 `best.pt`）、`training.checkpoint_every_epochs`（设 `0` 关闭按轮归档）与 `training.checkpoint_every_steps`（正整数按优化器步保存 `last.pt` 并归档最近 10 份 `step_XXXXXX.pt`）。步数模式下仅在 `checkpoint_every_steps` 和达到 `total_steps` 时归档 `step_XXXXXX.pt`，不强制生成 `epoch_XXXXXX.pt`。
 - 训练的三路编码 RGB 共用一个 `[0.8, 1.2]` 亮度增益，再乘各视角各通道的 `[0.95, 1.05]` 独立增益，每帧以 20% 概率屏蔽一只随机腕部相机。GS 监督与验证不使用增强。
 - `training.dino_cache_dir` 默认关闭。`DinoCache.encode_missing` 仅在缓存未命中时调用预处理生成 RGB 输入，并将新编码张量转为连续内存布局以匹配命中张量内核路径。在亮度和颜色增益均为 0 时，训练与同精度验证共享缓存，同时保留两次随机数抽取以确保腕部 dropout 随机流一致。
 - `training.precision`（`fp32` / `bf16`）同时用于 CUDA 训练与逐轮验证；独立验证可通过 `--precision` 覆盖，并可通过 `--num-workers` 覆盖验证 DataLoader 进程数。
@@ -58,9 +60,9 @@
 ## 迁移、扩训与指标口径
 
 - 验证集为空（`training.validation_fraction: 0` 或仅含单个任务/种子身份）时跳过逐轮验证，日志 `validation` 记为 `null`，不发布 `best.pt`。
-- 续训契约 `_resume_settings` 排除运行路径（`data`、`output`、`collector_root`、`dino_weights`）以及以下运行时选项，调整它们不阻断恢复：`epochs`、`num_workers`、`validation_num_workers`、`prefetch_validation`、`prefetch_batches`、`open_files_per_worker`、`log_every`、`checkpoint_every`、`packed_gaussians`、`dino_cache_dir`、`shuffle_mode`、`shuffle_block_frames`、`shuffle_buffer_blocks`、`model.attention_backend`、`model.compile_encoder`、`supervision.ssim_backend`、`supervision.gaussian_feature_backend`、`supervision.gaussian_covariance_backend`。新训练将冻结的 `sampling` 策略写入检查点，续训沿用检查点内保存的 `sampling` 以保证游标精确恢复；不含 `sampling` 的旧版 v8 检查点回退至保留的 `_LegacyFrameOrder` 并默认补齐 `frame_stride: 1`。`frame_stride` 变更会拒绝续训。冻结权重精度参与 DINO 身份校验，续训使用检查点记录的精度。
+- 续训契约 `_resume_settings` 排除运行路径（`data`、`output`、`collector_root`、`dino_weights`）以及以下运行时选项，调整它们不阻断恢复：`epochs`、`total_steps`、`max_steps`、`validate_every`、`num_workers`、`validation_num_workers`、`prefetch_validation`、`prefetch_batches`、`open_files_per_worker`、`log_every`、`checkpoint_every`、`checkpoint_every_epochs`、`checkpoint_every_steps`、`packed_gaussians`、`dino_cache_dir`、`shuffle_mode`、`shuffle_block_frames`、`shuffle_buffer_blocks`、`model.attention_backend`、`model.compile_encoder`、`supervision.ssim_backend`、`supervision.gaussian_feature_backend`、`supervision.gaussian_covariance_backend`。新训练将冻结的 `sampling` 策略写入检查点，续训沿用检查点内保存的 `sampling` 以保证游标精确恢复；不含 `sampling` 的旧版 v8 检查点回退至保留的 `_LegacyFrameOrder` 并默认补齐 `frame_stride: 1`。`frame_stride` 变更会拒绝续训。续训不允许在轮数模式与步数模式间切换；被 `*_steps` 覆盖的对应比例字段不阻断恢复。冻结权重精度参与 DINO 身份校验，续训使用检查点记录的精度。
 
-学习率复用主项目 3DWS 预测器的预热及余弦调度，`training.min_lr_ratio` 默认 `0.05`，两组 `AdamW` 参数共享同一学习率日程与下限。扩训保留首次计划优化步数，后续步数在 LR 下限训练；已移除缺少 `min_lr_ratio` 或 `schedule_total_steps` 的旧版参数兼容分支。`validate` 默认读取保存的验证划分（按检查点 `frame_stride` 抽帧匹配）；无已保存验证回合的检查点须显式传入外部 `--data DIR`。迁移数据后使用 `--data DIR --saved-split` 匹配原验证回合，只传 `--data DIR` 则评估全部合格回合。
+学习率复用主项目 3DWS 预测器的预热及余弦调度，`training.min_lr_ratio` 默认 `0.05`，两组 `AdamW` 参数共享同一学习率日程与下限。轮数模式延长 `epochs` 或步数模式延长 `total_steps` 时均保留首次计划优化步数，后续步数在 LR 下限训练；已移除缺少 `min_lr_ratio` 或 `schedule_total_steps` 的旧版参数兼容分支。`validate` 默认读取保存的验证划分（按检查点 `frame_stride` 抽帧匹配）；无已保存验证回合的检查点须显式传入外部 `--data DIR`。迁移数据后使用 `--data DIR --saved-split` 匹配原验证回合，只传 `--data DIR` 则评估全部合格回合。
 
 `metrics.jsonl` 的新行及独立验证报告标记为 `metrics_version: 3`。占用指标按头累计 TP、FP、FN 后计算 `precision`、`recall` 和 `iou`（分母为零时报告 `0`）：
 

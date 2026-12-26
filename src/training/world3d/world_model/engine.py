@@ -29,11 +29,12 @@ from src.training.checks import require_cuda_bf16
 from src.training.compile import compile_callable, resolve_compile
 from src.training.distributed import DistributedRun, LocalBackward, distributed_run
 from src.training.optimizer import adamw_param_groups
-from src.training.schedule import warmup_cosine
+from src.training.schedule import resolve_planned_steps, resolve_target_steps, warmup_cosine
 from src.training.world3d.encoder_decoder import load_model as load_encoder, select_device
 
 from .latent_residency import place_latents, resolve_latent_cache_dtype
-from .rollout import epoch_precision, in_fp32_tail, noisy_history, stage_microbatch
+from .rollout import (epoch_precision, in_fp32_tail, in_fp32_tail_step,
+                      noisy_history, stage_microbatch, step_precision)
 from .stream import StreamSchedule, stream_group
 
 
@@ -268,29 +269,47 @@ def _move_streams(active, device):
             for lane, (memory, history, baseline, previous_target) in active.items()}
 
 
-def _save(output, state, model, optimizer, scheduler, active, run, *, archive_epoch, best):
+def _resolve_precision(settings, stage, epoch, step, total_steps, device, steps_per_epoch):
+    if settings.get("total_steps") is not None or settings.get("fp32_steps") is not None:
+        return step_precision(settings, stage, step, total_steps, device, steps_per_epoch=steps_per_epoch)
+    return epoch_precision(settings, stage, epoch, device)
+
+
+def _is_fp32_tail(settings, stage, epoch, step, total_steps, steps_per_epoch):
+    if settings.get("total_steps") is not None or settings.get("fp32_steps") is not None:
+        return in_fp32_tail_step(settings, stage, step, total_steps, steps_per_epoch=steps_per_epoch)
+    return in_fp32_tail(settings, stage, epoch)
+
+
+def _save(output, state, model, optimizer, scheduler, active, run, *,
+          archive_epoch=None, archive_step=None, best=False):
     ranks = run.gather({**rng_state(run.device), "streams": _move_streams(active, "cpu")})
 
     def publish():
         state.update(online_model=model.state_dict(), optimizer=optimizer.state_dict(),
                      scheduler=scheduler.state_dict(), ranks=ranks)
-        save_training_checkpoint(output, state, archive_epoch=archive_epoch, best=best)
+        save_training_checkpoint(output, state, archive_epoch=archive_epoch, archive_step=archive_step, best=best)
 
     run.primary(publish)
 
 
 def _resume_contract(settings, stage, horizon, path, manifest, splits, run):
-    # 精度和噪声复用原阶段的轮数及有效批量。
-    runtime = ("seed", "epochs", "batch_size", "accumulation_steps", "learning_rate", "weight_decay",
-               "clip_grad", "precision", "fp32_epochs", "memory_fraction",
-               "noise_max", "noise_ramp_fraction", "noise_ar_rho", "dynamic_voxel_alpha", "tbptt_steps",
+    # 精度和噪声复用原阶段的预算及有效批量；仅冻结当前生效的步数/轮数/比例字段。
+    budget_key = "total_steps" if settings.get("total_steps") is not None else "epochs"
+    tail_key = "fp32_steps" if settings.get("fp32_steps") is not None else "fp32_epochs"
+    warmup_key = "warmup_steps" if settings.get("warmup_steps") is not None else "warmup_fraction"
+    noise_ramp_key = "noise_ramp_steps" if settings.get("noise_ramp_steps") is not None else "noise_ramp_fraction"
+    runtime = ("seed", budget_key, "batch_size", "accumulation_steps", "learning_rate", "weight_decay",
+               "clip_grad", "precision", tail_key, "memory_fraction",
+               "noise_max", noise_ramp_key, "noise_ar_rho", "dynamic_voxel_alpha", "tbptt_steps",
                "stream_chunks", "stream_non_overlapping",
-               "latent_cache_dtype", "activation_checkpointing", "warmup_fraction", "ema_decay",
+               "latent_cache_dtype", "activation_checkpointing", warmup_key, "ema_decay",
                "stage_learning_rate_scales")
     # 只有生效的学习率下限和尾部 EMA 上限参与续训校验。
     if settings["min_lr_ratio"]:
         runtime += ("min_lr_ratio",)
-    if settings["fp32_epochs"][stage - 1] and settings["fp32_ema_decay"] < settings["ema_decay"]:
+    tail_amount = settings[tail_key][stage - 1]
+    if tail_amount and settings["fp32_ema_decay"] < settings["ema_decay"]:
         runtime += ("fp32_ema_decay",)
     contract = {"settings": {key: settings[key] for key in (*MODEL_SETTINGS, *runtime)}, "stage": stage, "horizon": horizon,
                 "training_start_stride": TRAINING_START_STRIDE,
@@ -341,27 +360,37 @@ def _gradient_groups(model):
     return head, backbone
 
 
-def _train_epoch(model, forward, ema, optimizer, scheduler, training, schedule, settings, stage, progress, active, run):
+def _train_epoch(model, forward, ema, optimizer, scheduler, training, schedule, settings, stage, progress, active, run,
+                 *, total_steps=None, target_steps=None):
     device = run.device
     effective = settings["batch_size"] * settings["accumulation_steps"]
     epoch = progress["epoch"]
-    precision = epoch_precision(settings, stage, epoch, device)
-    if (precision == "fp32" and training.packed is not None and training.packed.latent_dtype != "fp32"
-            and training.packed.resident is not None):
-        training.packed.release_resident()
-        if device.type == "cuda":
-            torch.cuda.empty_cache()
-    ema_cap = settings["fp32_ema_decay"] if in_fp32_tail(settings, stage, epoch) else 1.0
-    microbatch = stage_microbatch(settings, precision, device)
+    planned_steps = schedule.rounds * settings["epochs"] if total_steps is None else total_steps
     teacher_forcing = stage <= TEACHER_FORCING_STAGES
-    planned_steps = schedule.rounds * settings["epochs"]
+    active_precision = None
+    microbatch = settings["batch_size"]
     model.train()
-    with run.check_local():
-        require_cuda_bf16(device, precision)
-    progress["run"] = {"stage": stage, "horizon": training.horizon, "precision": precision, "batch_size": microbatch,
-                       "accumulation_steps": effective // microbatch, "effective_batch_size": effective * run.size}
     groups = schedule.groups(settings["seed"] + epoch)
     for group in islice(groups, progress["cursor"], None):
+        if target_steps is not None and progress["step"] >= target_steps:
+            break
+        precision = _resolve_precision(settings, stage, epoch, progress["step"], planned_steps, device,
+                                       schedule.rounds)
+        tail_active = _is_fp32_tail(settings, stage, epoch, progress["step"], planned_steps, schedule.rounds)
+        if precision != active_precision:
+            if (precision == "fp32" and training.packed is not None and training.packed.latent_dtype != "fp32"
+                    and training.packed.resident is not None):
+                training.packed.release_resident()
+                if device.type == "cuda":
+                    torch.cuda.empty_cache()
+            with run.check_local():
+                require_cuda_bf16(device, precision)
+            microbatch = stage_microbatch(settings, precision, device)
+            active_precision = precision
+            progress["run"] = {"stage": stage, "horizon": training.horizon, "precision": precision,
+                               "batch_size": microbatch, "accumulation_steps": effective // microbatch,
+                               "effective_batch_size": effective * run.size}
+        ema_cap = settings["fp32_ema_decay"] if tail_active else 1.0
         optimizer.zero_grad(set_to_none=True)
         augment = (partial(noisy_history, step=progress["step"], total=planned_steps, settings=settings)
                    if stage == 2 else None)
@@ -445,8 +474,13 @@ def _train(settings, stage, resume, init_from, run):
             raise ValueError(f"阶段 {stage} 的训练划分没有完整的 {horizon} 步窗口")
         if same_output:
             run.primary(lock.enter_context, _lock_output(output))
-        scheduler = warmup_cosine(optimizer, schedule.rounds * settings["epochs"], settings["warmup_fraction"],
-                                  min_lr_ratio=settings["min_lr_ratio"])
+        step_budget = settings.get("total_steps")
+        step_mode = step_budget is not None
+        total_steps = resolve_planned_steps(settings, schedule.rounds)
+        target_steps = resolve_target_steps(total_steps, limit)
+        scheduler = warmup_cosine(optimizer, total_steps, settings["warmup_fraction"],
+                                  min_lr_ratio=settings["min_lr_ratio"],
+                                  warmup_steps=settings.get("warmup_steps"))
         with run.check_local():
             progress, active, saved = _restore(checkpoint, resume, contract, model, optimizer, scheduler, run)
         forward = LocalBackward(model, run, parameter_groups=_gradient_groups(model))
@@ -478,10 +512,14 @@ def _train(settings, stage, resume, init_from, run):
             if flex_enabled and ema.model is not model:
                 ema.model.prepare_flex_attention(device)
             needs_packed_train = (cache_dtype == "fp32"
-                                  or epoch_precision(settings, stage, progress["epoch"], device) != "fp32")
+                                  or _resolve_precision(settings, stage, progress["epoch"], progress["step"],
+                                                        total_steps, device, schedule.rounds) != "fp32")
             if needs_packed_train:
+                place_kwargs = {"intervals": intervals, "compiled": compile_enabled}
+                if step_mode or settings.get("fp32_steps") is not None:
+                    place_kwargs.update(total_steps=total_steps, steps_per_epoch=schedule.rounds)
                 latent_io = place_latents(packed, model, optimizer, lambda: training[0], residency, stage, device,
-                                          progress, lanes, intervals=intervals, compiled=compile_enabled)
+                                          progress, lanes, **place_kwargs)
             else:
                 latent_io = {"residency": "mmap", "bytes": 0, "total_bytes": packed.nbytes,
                              "dtype": packed.latent_dtype, "sharded": intervals is not None, "fallback": []}
@@ -503,55 +541,77 @@ def _train(settings, stage, resume, init_from, run):
             run.primary(output.mkdir, parents=True)
             run.primary(lock.enter_context, _lock_output(output))
         validate_every = settings["validate_every"]
+        ckpt_steps = settings.get("checkpoint_every_steps", 0)
+        ckpt_epochs = settings["checkpoint_every_epochs"]
         start_step = progress["step"]
-        while progress["epoch"] < settings["epochs"] and (not limit or progress["step"] < limit):
+        while progress["step"] < target_steps:
             for microbatch, active, step_totals, step_counts in _train_epoch(
-                    model, forward, ema, optimizer, scheduler, training, schedule, settings, stage, progress, active, run):
-                finished = progress["cursor"] == schedule.rounds
-                stopped = bool(limit and progress["step"] >= limit)
-                periodic_val = bool(not finished and validate_every and progress["step"] % validate_every == 0)
-                if finished or stopped or periodic_val:
+                    model, forward, ema, optimizer, scheduler, training, schedule, settings, stage, progress, active,
+                    run, total_steps=total_steps, target_steps=target_steps):
+                epoch_finished = progress["cursor"] == schedule.rounds
+                budget_done = progress["step"] >= total_steps
+                stopped = progress["step"] >= target_steps
+                should_validate = bool(
+                    stopped or (not step_mode and epoch_finished)
+                    or (validate_every and progress["step"] % validate_every == 0)
+                )
+                periodic_step_ckpt = bool(ckpt_steps and progress["step"] % ckpt_steps == 0)
+                best = False
+                if should_validate:
                     validation_batch = min(microbatch, settings["batch_size"])
                     report = _evaluate(ema.model, validation, validation_batch, device, "fp32", stage, settings, run,
                                        forward=eval_forward)
-                    totals, counts = (progress["totals"], progress["counts"]) if finished else (step_totals, step_counts)
+                    totals, counts = (progress["totals"], progress["counts"]) if epoch_finished else (step_totals, step_counts)
                     row = {"epoch": progress["epoch"] + 1, "step": progress["step"], **progress["run"],
                            "validation": report, "train": _report(totals, counts)}
                     selection = report
                     if open_loop_schedule is not None:
-                        selection = None
-                        if finished or stopped:
-                            selection = _evaluate_schedule(ema.model, validation, open_loop_schedule, validation_batch,
-                                                           device, "fp32", settings, run, teacher_forcing=False,
-                                                           forward=eval_forward)
-                            row["validation_open_loop"] = selection
-                    if finished and stage > TEACHER_FORCING_STAGES:
+                        selection = _evaluate_schedule(ema.model, validation, open_loop_schedule, validation_batch,
+                                                       device, "fp32", settings, run, teacher_forcing=False,
+                                                       forward=eval_forward)
+                        row["validation_open_loop"] = selection
+                    if stage > TEACHER_FORCING_STAGES and ((not step_mode and epoch_finished) or budget_done):
                         row["long_validation"] = _evaluate_long(ema.model, validation, validation_batch, device,
                                                                 "fp32", settings, run, forward=eval_forward)
                     model.train()
-                    archive_epoch = None
-                    if finished:
-                        epoch = row["epoch"]
-                        progress.update(epoch=epoch, cursor=0, totals=np.zeros((2, training.horizon)).tolist(),
-                                        counts=[0] * training.horizon, partial_validation=None)
+                    if epoch_finished:
+                        progress.update(epoch=row["epoch"], cursor=0, totals=np.zeros((2, training.horizon)).tolist(),
+                                        counts=[0] * training.horizon)
                         active = {}
-                        if stopped or epoch == settings["epochs"] or epoch % settings["checkpoint_every_epochs"] == 0:
-                            archive_epoch = epoch
+                    if budget_done or (not step_mode and epoch_finished):
+                        progress["partial_validation"] = None
                     else:
                         row["partial"] = True
                         progress["partial_validation"] = report
                     progress["history"].append(row)
                     best = update_best(progress, selection["loss"] if selection is not None else None)
-                    if best or stopped or archive_epoch is not None:
-                        state = {**contract, "kind": KIND, "version": VERSION, "model": ema.model.state_dict(),
-                                 "progress": progress}
-                        if stopped or archive_epoch is not None:
-                            _save(output, state, model, optimizer, scheduler, active, run,
-                                  archive_epoch=archive_epoch, best=best)
-                        else:
-                            run.primary(save_best, output, state)
+                elif epoch_finished:
+                    progress.update(epoch=progress["epoch"] + 1, cursor=0,
+                                    totals=np.zeros((2, training.horizon)).tolist(),
+                                    counts=[0] * training.horizon)
+                    active = {}
+                if step_mode:
+                    archive_epoch = None
+                    archive_step = progress["step"] if (budget_done or periodic_step_ckpt) else None
+                else:
+                    epoch = progress["epoch"]
+                    archive_epoch = (epoch if epoch_finished and (
+                        stopped or epoch == settings["epochs"]
+                        or (ckpt_epochs and epoch % ckpt_epochs == 0)
+                    ) else None)
+                    archive_step = progress["step"] if periodic_step_ckpt else None
+                save_full = bool(stopped or archive_epoch is not None or archive_step is not None)
+                if save_full or (should_validate and best):
+                    state = {**contract, "kind": KIND, "version": VERSION, "model": ema.model.state_dict(),
+                             "progress": progress}
+                    if save_full:
+                        _save(output, state, model, optimizer, scheduler, active, run,
+                              archive_epoch=archive_epoch, archive_step=archive_step, best=best)
+                    else:
+                        run.primary(save_best, output, state)
+                if should_validate:
                     run.primary(write_metrics, output, progress["history"])
-                if finished or stopped:
+                if epoch_finished or stopped:
                     break
         if progress["step"] == start_step:
             if not run.primary((output / "last.pt").is_file):

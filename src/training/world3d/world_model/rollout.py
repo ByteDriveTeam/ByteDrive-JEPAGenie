@@ -3,7 +3,8 @@
 模块: src/training/world3d/world_model/rollout.py
 依赖: torch, config, src.model.world3d.encoder_decoder, src.training.precision
 读取配置: world3d_world_model（经参数传入）
-对外接口: noisy_history, rollout, in_fp32_tail, epoch_precision, stage_microbatch, can_cache_cuda
+对外接口: noisy_history, rollout, in_fp32_tail, epoch_precision, fp32_tail_steps, in_fp32_tail_step,
+         step_precision, stage_microbatch, can_cache_cuda
 """
 
 from contextlib import contextmanager, nullcontext
@@ -23,11 +24,23 @@ COMPILE_RESERVE_MAX_BYTES = 1024**3
 
 def noisy_history(history, step, total, settings):
     """逐帧独立采样 Diffusion Forcing 噪声强度，叠加 AR(1) 帧间漂移并重做流形 RMS 归一化。"""
-    ramp = max(2, ceil(total * settings["noise_ramp_fraction"]))
     maximum = settings["noise_max"]
-    if step == 0 or maximum == 0:
+    if maximum == 0:
         return history
-    ceiling = maximum * step / (ramp - 1) if step < ramp else maximum
+    ramp_steps = settings.get("noise_ramp_steps")
+    if ramp_steps is None:
+        if step == 0:
+            return history
+        ramp = max(2, ceil(total * settings["noise_ramp_fraction"]))
+        ceiling = maximum * step / (ramp - 1) if step < ramp else maximum
+    elif ramp_steps == 0:
+        ceiling = maximum
+    elif step == 0:
+        return history
+    elif ramp_steps == 1:
+        ceiling = maximum
+    else:
+        ceiling = maximum * step / (ramp_steps - 1) if step < ramp_steps else maximum
     batch, frames = history.shape[:2]
     sigma = torch.rand((batch, frames, 1, 1, 1, 1), device=history.device, dtype=torch.float32) * ceiling
     noise = torch.randn(history.shape, device=history.device, dtype=torch.float32)
@@ -95,8 +108,12 @@ def rollout(model, history, targets, actions, precision, group_targets=None, *, 
             else:
                 predictions = []
                 for index in range(start, stop):
-                    step_history = (history.to(torch.bfloat16)
-                                    if precision == "bf16" and history.dtype == torch.float16 else history)
+                    if precision == "fp32" and history.dtype != torch.float32:
+                        step_history = history.float()
+                    elif precision == "bf16" and history.dtype == torch.float16:
+                        step_history = history.to(torch.bfloat16)
+                    else:
+                        step_history = history
                     with torch.autocast(device.type, dtype=torch.bfloat16, enabled=precision == "bf16"):
                         prediction, memory = predict(step_history, actions[:, index], memory)
                     predictions.append(prediction)
@@ -131,6 +148,29 @@ def in_fp32_tail(settings, stage, epoch):
 def epoch_precision(settings, stage, epoch, device):
     """在所选手动阶段的末尾切换 FP32。"""
     if device.type == "cpu" or in_fp32_tail(settings, stage, epoch):
+        return "fp32"
+    return settings["precision"]
+
+
+def fp32_tail_steps(settings, stage, steps_per_epoch=None):
+    """返回阶段末尾的 FP32 退火步数；fp32_steps 非空时优先于 fp32_epochs。"""
+    if settings.get("fp32_steps") is not None:
+        return settings["fp32_steps"][stage - 1]
+    if steps_per_epoch is not None:
+        return settings["fp32_epochs"][stage - 1] * steps_per_epoch
+    return None
+
+
+def in_fp32_tail_step(settings, stage, step, total_steps, *, steps_per_epoch=None):
+    """判断当前优化步（0 起始）是否落在所选阶段的 FP32 退火区间。"""
+    tail = fp32_tail_steps(settings, stage, steps_per_epoch)
+    return bool(tail and step >= total_steps - tail)
+
+
+def step_precision(settings, stage, step, total_steps, device, *, steps_per_epoch=None):
+    """按优化步决定当前阶段训练精度。"""
+    if device.type == "cpu" or in_fp32_tail_step(settings, stage, step, total_steps,
+                                                 steps_per_epoch=steps_per_epoch):
         return "fp32"
     return settings["precision"]
 
@@ -190,9 +230,24 @@ def _memory_probe(model, optimizer, sample, settings, stage, device, active_lane
 
 
 def can_cache_cuda(model, optimizer, sample, settings, stage, device, progress, lanes, cache_bytes, compiled=False,
-                   *, cache_dtype="fp32"):
+                   *, cache_dtype="fp32", total_steps=None, steps_per_epoch=None):
     """校验剩余训练精度均能容纳缓存、编译余量和反传峰值。"""
-    first_precision = epoch_precision(settings, stage, progress["epoch"], device)
+    use_steps = (total_steps is not None or settings.get("total_steps") is not None
+                 or settings.get("fp32_steps") is not None)
+    planned = None
+    if use_steps:
+        planned = total_steps if total_steps is not None else settings.get("total_steps")
+        if planned is None and steps_per_epoch is not None:
+            planned = steps_per_epoch * settings["epochs"]
+    if planned is not None:
+        current_step = progress.get("step", 0)
+        first_precision = step_precision(settings, stage, current_step, planned, device,
+                                         steps_per_epoch=steps_per_epoch)
+        last_precision = step_precision(settings, stage, max(current_step, planned - 1), planned, device,
+                                        steps_per_epoch=steps_per_epoch)
+    else:
+        first_precision = epoch_precision(settings, stage, progress["epoch"], device)
+        last_precision = epoch_precision(settings, stage, settings["epochs"] - 1, device)
     if cache_dtype != "fp32" and first_precision == "fp32":
         return False
     try:
@@ -204,7 +259,6 @@ def can_cache_cuda(model, optimizer, sample, settings, stage, device, progress, 
     budget = available * settings["memory_fraction"] - cache_bytes - compile_reserve
     if cache_bytes > free or budget <= torch.cuda.memory_allocated(device):
         return False
-    last_precision = epoch_precision(settings, stage, settings["epochs"] - 1, device)
     precisions = (first_precision,) if cache_dtype != "fp32" else dict.fromkeys((first_precision, last_precision))
     if "bf16" in precisions and not torch.cuda.is_bf16_supported():
         return False

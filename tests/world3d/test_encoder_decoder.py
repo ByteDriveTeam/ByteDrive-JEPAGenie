@@ -3197,3 +3197,84 @@ def test_multiresolution_rendering_reuses_world_covariance(monkeypatch):
     assert [tuple(view.rgb.shape[:3]) for view in packed_out[0]] == [(1, 2, 2), (1, 3, 2)]
     scale_grad, = torch.autograd.grad(sum(view.rgb.sum() for view in packed_out[0]), (scale,))
     assert scale_grad.abs().sum().item() > 0
+
+
+def test_step_based_loss_curriculum_and_grid_schedule():
+    from src.model.world3d.encoder_decoder.losses import predicted_grid_probability
+
+    cfg = settings()
+    grid_cfg = {**cfg["gs_grid_schedule"], "warmup_steps": 2, "full_prediction_steps": 6}
+    assert [predicted_grid_probability(grid_cfg, step, 1000) for step in (0, 2, 4, 6, 10)] == pytest.approx(
+        [0.0, 0.0, 0.5, 1.0, 1.0])
+    partial_grid = {**cfg["gs_grid_schedule"], "warmup_steps": 5, "full_prediction_steps": None}
+    assert [predicted_grid_probability(partial_grid, step, 100) for step in (5, 22.5, 40)] == pytest.approx(
+        [0.0, 0.5, 1.0])
+
+    ramp_cfg = {**cfg, "loss_curriculum": {**cfg["loss_curriculum"], "ramp_steps": 4}}
+    start_w = scheduled_loss_weights(ramp_cfg, 0, 1000)
+    mid_w = scheduled_loss_weights(ramp_cfg, 2, 1000)
+    end_w = scheduled_loss_weights(ramp_cfg, 4, 1000)
+    assert start_w["rgb"] == pytest.approx(ramp_cfg["loss_weights"]["rgb"] * ramp_cfg["loss_curriculum"]["start_scales"]["rgb"])
+    assert mid_w["rgb"] == pytest.approx(ramp_cfg["loss_weights"]["rgb"] * (0.5 * (1.0 + ramp_cfg["loss_curriculum"]["start_scales"]["rgb"])))
+    assert end_w["rgb"] == pytest.approx(ramp_cfg["loss_weights"]["rgb"])
+    off_cfg = {**cfg, "loss_curriculum": {**cfg["loss_curriculum"], "ramp_steps": 0}}
+    assert scheduled_loss_weights(off_cfg, 0, 1000)["rgb"] == pytest.approx(off_cfg["loss_weights"]["rgb"])
+
+
+def test_encoder_decoder_step_budget_archive_and_exact_resume(tmp_path):
+    data = tmp_path / "episodes"
+    data.mkdir()
+    archive = load_config()["storage"]["numeric_export"]
+    bounds = [[0., 0., 0.], [1., .75, .625]]
+    for episode in range(2):
+        _write_multiview_archive(data / f"{episode}.h5", archive, bounds, frames=2, size=(16, 16), seed=episode)
+    cfg = {
+        **settings(),
+        "data": str(data),
+        "device": "cpu",
+        "epochs": None,
+        "total_steps": 5,
+        "warmup_steps": 2,
+        "min_lr_ratio": 0.1,
+        "validate_every": 2,
+        "checkpoint_every_epochs": 0,
+        "checkpoint_every_steps": 2,
+        "latent_channels": 16,
+        "gs_grid_schedule": {
+            "warmup_fraction": 0.1,
+            "full_prediction_fraction": 0.4,
+            "warmup_steps": 1,
+            "full_prediction_steps": 3,
+        },
+        "loss_curriculum": {
+            **settings()["loss_curriculum"],
+            "ramp_steps": 4,
+        },
+        "output": str(tmp_path / "step-resumed"),
+    }
+    first = train({**cfg, "max_steps": 3})
+    assert first["step"] == 3
+    run_dir = Path(cfg["output"])
+    assert sorted(p.name for p in run_dir.glob("step_*.pt")) == ["step_000002.pt"]
+    assert not list(run_dir.glob("epoch_*.pt"))
+
+    # 精确续训至 total_steps=5，并与不中断训练比特级对齐。
+    continued = train({**cfg, "max_steps": 0}, resume="latest")
+    baseline = train({**cfg, "max_steps": 0, "output": str(tmp_path / "step-baseline")})
+    assert continued["step"] == baseline["step"] == 5
+    assert sorted(p.name for p in run_dir.glob("step_*.pt")) == ["step_000002.pt", "step_000004.pt", "step_000005.pt"]
+    assert not list(run_dir.glob("epoch_*.pt"))
+    left = torch.load(continued["checkpoint"], weights_only=True)
+    right = torch.load(baseline["checkpoint"], weights_only=True)
+    assert all(torch.equal(t, right["model"][k]) for k, t in left["model"].items())
+    assert all(torch.equal(t, right["online_model"][k]) for k, t in left["online_model"].items())
+    assert left["scheduler"] == right["scheduler"]
+    expected_lr = cfg["learning_rate"] * cfg["min_lr_ratio"]
+    assert left["scheduler"]["_last_lr"] == pytest.approx(
+        [expected_lr] * len(left["optimizer"]["param_groups"])
+    )
+    logs = [json.loads(line) for line in (run_dir / "metrics.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert [row["step"] for row in logs] == [2, 3, 4, 5]
+    assert logs[-1].get("partial", False) is False
+    assert all(row.get("partial") is True for row in logs[:-1])
+    assert logs[-1]["predicted_grid_probability"] == pytest.approx(1.0)

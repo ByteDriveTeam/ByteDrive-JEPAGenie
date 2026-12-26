@@ -32,6 +32,7 @@ CPU 检查使用 `ByteDrive-Robotic/requirements.txt`，正式 CUDA 训练与验
 - `model.attention_backend`：`torch`（默认）、`cuda`（融合聚合）或 `cuda_fused`（融合双线性采样与归约）；CPU 或不支持尺寸自动回退 `torch`。
 - `training.packed_gaussians`：在 CUDA 监督路径中复用主项目 `PackedGaussianGrid` 按设备帧索引组织批量高斯。
 - `training.frame_stride`（默认 `1`）、`training.shuffle_mode`（`episode_blocks` / `global`，默认 `episode_blocks`）、`training.shuffle_block_frames`（默认 `64`）、`training.shuffle_buffer_blocks`（默认 `8`）与 `training.validation_fraction`（支持 `0`，允许单身份归档无验证集训练）：完全复用主项目 3DWS 的 `split_episode_groups`、`stride_episode_entries` 与 `EpisodeFrameOrder`；续训允许调整 `shuffle_*`（实际顺序沿用检查点冻结的 `sampling`），变更 `frame_stride` 会拒绝续训。
+- `training.total_steps` / `--total-steps` 与 `training.max_steps` / `--max-steps`：支持按优化器步数设置计划总预算（优先于 `epochs`，允许 `epochs: null`）与运行期提前停止上限；同时支持 `training.warmup_steps`、`supervision.gs_grid_schedule.{warmup_steps, full_prediction_steps}`、`supervision.loss_curriculum.ramp_steps`、`training.validate_every`、`training.checkpoint_every_epochs`（`0` 关闭按轮归档）与 `training.checkpoint_every_steps`（正整数归档最近 10 份 `step_XXXXXX.pt`）。
 - `training.prefetch_batches`、`training.validation_num_workers` 与 `training.prefetch_validation`：分别调整训练预取批数、验证进程数及首轮验证预启动（复用主项目 `src.training.validation_prefetch.prefetch_first_validation`）。
 - `supervision.ssim_backend`（`torch` / `cuda`）与 `supervision.gaussian_feature_backend`（`torch` / `triton`）：在受支持的 NVIDIA GPU 上显式启用主项目的专用 CUDA/Triton 算子。
 - `validate --num-workers N`：独立验证时覆盖 DataLoader worker 数量。

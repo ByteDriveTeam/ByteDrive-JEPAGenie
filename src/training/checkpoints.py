@@ -115,19 +115,34 @@ def save_best(output, state):
     _atomic_save(output / "best.pt", _weights(state))
 
 
+def _archive_number(path):
+    return int(path.stem.split("_", 1)[1])
+
+
 def _archive_weights(output, state):
     epoch = state.get("archive_epoch")
     if epoch is not None:
         path = output / f"epoch_{epoch:06d}.pt"
         if not path.is_file():
             _atomic_save(path, _weights(state))
-        for expired in sorted(output.glob("epoch_[0-9]*.pt"))[:-10]:
+        for expired in sorted(output.glob("epoch_[0-9]*.pt"), key=_archive_number)[:-10]:
+            expired.unlink()
+    step = state.get("archive_step")
+    if step is not None:
+        path = output / f"step_{step:06d}.pt"
+        if not path.is_file():
+            _atomic_save(path, _weights(state))
+        for expired in sorted(output.glob("step_[0-9]*.pt"), key=_archive_number)[:-10]:
             expired.unlink()
 
 
-def save_training_checkpoint(output, state, *, archive_epoch, best):
+def save_training_checkpoint(output, state, *, archive_epoch, archive_step=None, best):
     """先发布完整续训点，供中断后补发同一步的权重。"""
     state["archive_epoch"] = archive_epoch
+    if archive_step is not None:
+        state["archive_step"] = archive_step
+    else:
+        state.pop("archive_step", None)
     _atomic_save(output / "last.pt", state)
     _archive_weights(output, state)
     if best:

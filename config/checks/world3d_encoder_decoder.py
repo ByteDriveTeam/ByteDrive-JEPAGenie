@@ -18,11 +18,13 @@ def _finite_number(value, path):
 def validate_encoder_decoder(settings):
     prefix = "world3d_encoder_decoder"
     validate_training(settings, prefix)
+    if not 0 <= _finite_number(settings["min_lr_ratio"], f"{prefix}.min_lr_ratio") <= 1:
+        raise ValueError(f"{prefix}.min_lr_ratio: 需要 [0, 1] 内的有限数值")
     grid = settings["grid_size"]
     if not isinstance(grid, list) or len(grid) != 3 or any(type(n) is not int or n < 8 or n % 8 for n in grid):
         raise ValueError(f"{prefix}.grid_size: 三个轴须为 8 的正整数倍")
     for key in ("latent_channels", "position_bands", "gaussians_per_voxel", "sh_degree", "semantic_classes",
-                "epochs", "batch_size", "accumulation_steps", "cameras_per_step",
+                "batch_size", "accumulation_steps", "cameras_per_step",
                 "seed", "max_steps", "num_workers", "prefetch_batches", "open_files_per_worker",
                 "frame_stride", "shuffle_block_frames", "shuffle_buffer_blocks", "grad_norm_log_every"):
         minimum = 0 if key in ("sh_degree", "cameras_per_step", "seed", "max_steps", "num_workers",
@@ -56,12 +58,29 @@ def validate_encoder_decoder(settings):
     if not bounds[0] <= settings["opacity_init"] <= bounds[1]:
         raise ValueError(f"{prefix}.opacity_init: 必须位于 opacity_bounds 内")
     schedule = settings["gs_grid_schedule"]
-    if not isinstance(schedule, dict) or set(schedule) != {"warmup_fraction", "full_prediction_fraction"}:
-        raise ValueError(f"{prefix}.gs_grid_schedule: 需要 warmup_fraction 与 full_prediction_fraction")
+    required_schedule = {"warmup_fraction", "full_prediction_fraction"}
+    allowed_schedule = required_schedule | {"warmup_steps", "full_prediction_steps"}
+    if not isinstance(schedule, dict) or not required_schedule.issubset(schedule) or set(schedule) - allowed_schedule:
+        raise ValueError(f"{prefix}.gs_grid_schedule: 需要 warmup_fraction 与 full_prediction_fraction，"
+                         "可选 warmup_steps 与 full_prediction_steps")
     warmup = _finite_number(schedule["warmup_fraction"], f"{prefix}.gs_grid_schedule.warmup_fraction")
     full = _finite_number(schedule["full_prediction_fraction"], f"{prefix}.gs_grid_schedule.full_prediction_fraction")
     if not 0 <= warmup < full <= 1:
         raise ValueError(f"{prefix}.gs_grid_schedule: 要求 0 <= warmup_fraction < full_prediction_fraction <= 1")
+    warmup_steps = schedule.get("warmup_steps")
+    if warmup_steps is not None and (type(warmup_steps) is not int or warmup_steps < 0):
+        raise ValueError(f"{prefix}.gs_grid_schedule.warmup_steps: 必须为 null 或非负整数")
+    full_steps = schedule.get("full_prediction_steps")
+    if full_steps is not None and (type(full_steps) is not int or full_steps < 1):
+        raise ValueError(f"{prefix}.gs_grid_schedule.full_prediction_steps: 必须为 null 或正整数")
+    if warmup_steps is not None and full_steps is not None and warmup_steps >= full_steps:
+        raise ValueError(f"{prefix}.gs_grid_schedule: 要求 warmup_steps < full_prediction_steps")
+    total_steps = settings.get("total_steps")
+    if total_steps is not None:
+        start_step = float(total_steps) * warmup if warmup_steps is None else float(warmup_steps)
+        end_step = float(total_steps) * full if full_steps is None else float(full_steps)
+        if not start_step < end_step:
+            raise ValueError(f"{prefix}.gs_grid_schedule: 解析后的起始步必须早于全预测步")
     if settings["ssim_weight"] > 1:
         raise ValueError(f"{prefix}.ssim_weight: 必须在 [0, 1] 内")
     if settings.get("ssim_backend", "torch") not in ("torch", "cuda"):
@@ -102,11 +121,16 @@ def validate_encoder_decoder(settings):
         if _finite_number(value, f"{prefix}.loss_weights.{key}") < 0:
             raise ValueError(f"{prefix}.loss_weights.{key}: 必须为有限非负数")
     curriculum = settings["loss_curriculum"]
-    if not isinstance(curriculum, dict) or set(curriculum) != {"ramp_fraction", "start_scales"}:
-        raise ValueError(f"{prefix}.loss_curriculum: 必须包含 ramp_fraction 与 start_scales")
+    required_curriculum = {"ramp_fraction", "start_scales"}
+    allowed_curriculum = required_curriculum | {"ramp_steps"}
+    if not isinstance(curriculum, dict) or not required_curriculum.issubset(curriculum) or set(curriculum) - allowed_curriculum:
+        raise ValueError(f"{prefix}.loss_curriculum: 必须包含 ramp_fraction 与 start_scales，可选 ramp_steps")
     ramp = _finite_number(curriculum["ramp_fraction"], f"{prefix}.loss_curriculum.ramp_fraction")
     if not 0 <= ramp <= 1:
         raise ValueError(f"{prefix}.loss_curriculum.ramp_fraction: 必须在 [0, 1] 内")
+    ramp_steps = curriculum.get("ramp_steps")
+    if ramp_steps is not None and (type(ramp_steps) is not int or ramp_steps < 0):
+        raise ValueError(f"{prefix}.loss_curriculum.ramp_steps: 必须为 null 或非负整数")
     scales = curriculum["start_scales"]
     if not isinstance(scales, dict) or not set(scales).issubset(LOSS_WEIGHT_KEYS):
         raise ValueError(f"{prefix}.loss_curriculum.start_scales: 键必须为 loss_weights 子集")

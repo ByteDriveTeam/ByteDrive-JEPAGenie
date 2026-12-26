@@ -2,10 +2,16 @@
 world3d_encoder_decoder:
   data: datasets_output/world3d-cloth-4h
   frame_stride: 5  # 2 Hz 固定步长抽帧：14.4 万帧 -> ~2.88 万帧（训练 ~2.59 万帧）
-  epochs: 20  # 单卡有效批量 32 时约 1.62 万步
+  epochs: null
+  total_steps: 8000  # 单卡有效批量 32，约 10 轮
   batch_size: 2
   accumulation_steps: 16
-  validate_every: 500
+  learning_rate: 0.0003
+  warmup_fraction: 0.05  # 400 步线性预热，其余步数余弦衰减
+  min_lr_ratio: 0.05
+  validate_every: 2000
+  checkpoint_every_epochs: 0
+  checkpoint_every_steps: 2000
   grad_norm_log_every: 250
   compile: auto
   validation_num_workers: 2
@@ -23,10 +29,17 @@ world3d_world_model:
   encoding_precision: bf16  # 仅用于 CUDA 上的离线 latent 生成
   latent_cache_dtype: auto  # CUDA BF16 训练下以 FP16 存储与驻留，FP32 验证与尾部退火读取精确 FP32 分片
   stream_non_overlapping: true  # 常规验证的完整流窗口互不重叠
-  epochs: 20
+  epochs: null
+  total_steps: 20000  # 当前所选阶段的预算，按阶段使用 --total-steps 覆盖
   batch_size: 2
   accumulation_steps: 8
   activation_checkpointing: false  # 阶段 1 的 L4 对照选用，显存受限时可开启
-  validate_every: 500
-  fp32_epochs: [0, 0, 0, 2]  # 第 4 阶段最后两轮使用 FP32 和尾部 EMA 上限，各阶段继承默认学习率下限
+  learning_rate: 0.0003
+  stage_learning_rate_scales: [1.0, 1.0, 0.5, 0.25]
+  warmup_fraction: 0.05  # 1000 步线性预热，其余步数余弦衰减
+  min_lr_ratio: 0.05  # 各阶段末步为该阶段峰值的 5%
+  validate_every: 5000
+  checkpoint_every_epochs: 0
+  checkpoint_every_steps: 5000
+  fp32_steps: [0, 0, 0, 2000]  # 默认计划下第 4 阶段最后 10% 使用 FP32 与尾部 EMA
   compile: auto

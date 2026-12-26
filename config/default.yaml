@@ -425,12 +425,13 @@ world3d_encoder_decoder:
   semantic_classes: 4  # 前景语义类别数（table/left_arm/right_arm/object）；背景由 1-alpha 给出
   opacity_init: 0.52  # 0.5 + 0.5 * sigmoid(logit) 的初值
   opacity_bounds: [0.505, 0.999]  # 在 logit 空间惩罚超出软边界的部分
-  gs_grid_schedule: {warmup_fraction: 0.10, full_prediction_fraction: 0.40}  # 逐帧从真值占用过渡到预测
+  gs_grid_schedule: {warmup_fraction: 0.10, full_prediction_fraction: 0.40, warmup_steps: null, full_prediction_steps: null}  # 逐帧从真值占用过渡到预测；*_steps 非空时覆盖对应比例
   data: output/3dworldsimulator
   output: output/training/3dws-encoder-decoder
   device: auto
   seed: 0
   epochs: 100
+  total_steps: null  # 非空时作为计划总优化步数并优先于 epochs；可同时将 epochs 设为 null
   batch_size: 8
   accumulation_steps: 1  # 每个 rank 累积的微批数
   precision: bf16  # CUDA 自动混合精度，CPU 使用 FP32
@@ -444,12 +445,15 @@ world3d_encoder_decoder:
   shuffle_mode: episode_blocks  # 也可使用 global 全局混洗
   shuffle_block_frames: 64
   shuffle_buffer_blocks: 8
-  max_steps: 0  # 0 表示由 epoch 数决定
-  checkpoint_every_epochs: 1  # 完整训练检查点与常规权重的 epoch 间隔
+  max_steps: 0  # 0 表示由计划总步数/epoch 数决定；非零用于运行期提前停止上限
+  checkpoint_every_epochs: 1  # 完整训练检查点与常规权重的 epoch 间隔；0 关闭按轮归档
+  checkpoint_every_steps: 0  # 正整数按优化器步保存 last.pt 并归档 step_XXXXXX.pt；0 关闭
   validate_every: 0  # 0 关闭轮内周期验证；正整数按优化器步周期验证
   validation_fraction: 0.1
   learning_rate: 0.0003
   warmup_fraction: 0.05
+  warmup_steps: null  # 非空时覆盖 warmup_fraction
+  min_lr_ratio: 0.05  # 余弦衰减终点占峰值学习率的比例
   ema_decay: 0.999  # 0 使用在线权重
   weight_decay: 0.001
   clip_grad: 1.0
@@ -477,6 +481,7 @@ world3d_encoder_decoder:
   loss_weights: {rgb: 1.0, depth: 0.10, coverage: 0.05, seg: 0.05, occupancy: 0.15, opacity_bounds: 0.001, consistency: 0.1}
   loss_curriculum:
     ramp_fraction: 0.2  # 前 20% 计划优化步由起始倍率余弦过渡至 1.0；0.0 关闭课程
+    ramp_steps: null  # 非空时覆盖 ramp_fraction（0 关闭课程）
     start_scales: {occupancy: 0.75, rgb: 0.5, depth: 0.125, seg: 0.5}  # 降低初期深度权重
   grad_norm_log_every: 50  # 0 关闭；按优化步周期（含第 1 步）记录归约后裁剪前梯度 L2 范数
 
@@ -507,15 +512,18 @@ world3d_world_model:
   stream_non_overlapping: false  # 常规验证中，true 使包含 8 帧历史的完整流窗口互不重叠
   seed: 0
   epochs: 100  # 当前手动选择阶段的轮数
+  total_steps: null  # 非空时作为当前阶段计划总优化步数并优先于 epochs；可同时将 epochs 设为 null
   batch_size: 2
   accumulation_steps: 4
-  max_steps: 0
-  checkpoint_every_epochs: 1  # 完整训练检查点与常规权重的 epoch 间隔
+  max_steps: 0  # 0 使用完整计划预算；非零用于运行期提前停止上限
+  checkpoint_every_epochs: 1  # 完整训练检查点与常规权重的 epoch 间隔；0 关闭按轮归档
+  checkpoint_every_steps: 0  # 正整数按优化器步保存 last.pt 并归档 step_XXXXXX.pt；0 关闭
   validate_every: 0  # 0 关闭轮内周期验证；正整数按优化器步周期验证
   validation_fraction: 0.1
   learning_rate: 0.0003
   stage_learning_rate_scales: [1.0, 1.0, 0.5, 0.25]
   warmup_fraction: 0.05
+  warmup_steps: null  # 非空时覆盖 warmup_fraction
   min_lr_ratio: 0.05  # 各阶段余弦衰减终点占各自峰值的比例，0 衰减到零
   ema_decay: 0.999  # 0 使用在线权重
   fp32_ema_decay: 0.99  # 配置的 FP32 尾部对 EMA 衰减率的上限，1 表示只用常规衰减
@@ -524,8 +532,10 @@ world3d_world_model:
   dynamic_voxel_alpha: 4.0  # 相邻真实 latent 的逐体素通道 RMS 差值系数，0 使用等权半 MSE
   noise_max: 0.25  # 阶段 2 的噪声标准差相对于体素通道 RMS 的比例上限
   noise_ramp_fraction: 0.25  # 线性升幅占计划优化步数的比例
+  noise_ramp_steps: null  # 非空时覆盖 noise_ramp_fraction（0 表示第 0 步起即满噪）
   noise_ar_rho: 0.7  # 阶段 2 帧间 AR(1) 噪声自相关系数，0 退化为帧间独立白噪声，范围 [0, 1)
   precision: bf16
   compile: auto  # auto 在具备 Triton 的 CUDA 上启用 torch.compile 与 flex_attention
   fp32_epochs: [0, 0, 0, 4]  # 各阶段末尾切回 FP32 的轮数
+  fp32_steps: null  # 非空时为四个非负整数列表，按阶段替代 fp32_epochs 指定末尾 FP32 退火步数
   memory_fraction: 0.85

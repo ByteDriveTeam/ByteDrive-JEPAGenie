@@ -34,7 +34,7 @@ def _merge(default, override, prefix=""):
             default[key] = value
 
 
-def load_config(path=None, **paths):
+def load_config(path=None, *, overrides=None, **paths):
     """加载配置并返回带绝对路径的设置。"""
     settings = yaml.safe_load((ROOT / "config/default.yaml").read_text(encoding="utf-8"))
     if path is not None:
@@ -46,6 +46,12 @@ def load_config(path=None, **paths):
             if isinstance(override.get("supervision"), dict):
                 override["supervision"] = normalize_supervision(override["supervision"])
             _merge(settings, override)
+    if overrides is not None:
+        if not isinstance(overrides, dict):
+            raise ValueError("overrides 必须是映射")
+        if isinstance(overrides.get("supervision"), dict):
+            overrides = {**overrides, "supervision": normalize_supervision(overrides["supervision"])}
+        _merge(settings, overrides)
     _merge(settings, {name: str(value) for name, value in paths.items() if value is not None})
     validate_config(settings)
     for name in PATHS:

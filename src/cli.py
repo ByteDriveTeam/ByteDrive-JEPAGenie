@@ -69,6 +69,7 @@ def main(argv=None):
     child.add_argument('--data')
     child.add_argument('--output')
     child.add_argument('--device')
+    child.add_argument('--total-steps', type=int)
     child.add_argument('--max-steps', type=int)
     child.add_argument('--resume', help='检查点路径或 latest')
     for command, fields in (
@@ -80,6 +81,7 @@ def main(argv=None):
             child.add_argument(f'--{name}')
         if command == 'train-3dws-world-model':
             child.add_argument('--stage', type=int, choices=range(1, STAGE_COUNT + 1), required=True)
+            child.add_argument('--total-steps', type=int)
             child.add_argument('--max-steps', type=int)
             checkpoint = child.add_mutually_exclusive_group()
             checkpoint.add_argument('--resume', help='同一阶段的检查点路径或 latest')
@@ -122,7 +124,7 @@ def main(argv=None):
     if args.command == 'train-3dws-encoder-decoder':
         from src.training.world3d.encoder_decoder import train
         key = 'world3d_encoder_decoder'
-        overrides = {name: getattr(args, name) for name in ('data', 'output', 'device', 'max_steps')
+        overrides = {name: getattr(args, name) for name in ('data', 'output', 'device', 'total_steps', 'max_steps')
                      if getattr(args, name) is not None}
         settings = load_config(args.config, {key: overrides})[key]
         result = train(settings, args.resume)
@@ -132,7 +134,7 @@ def main(argv=None):
     if args.command in ('prepare-3dws-world-model', 'train-3dws-world-model'):
         from src.training.world3d.world_model import prepare, train
         key = 'world3d_world_model'
-        names = ('data', 'encoder_checkpoint', 'cache', 'manifest', 'output', 'device', 'max_steps')
+        names = ('data', 'encoder_checkpoint', 'cache', 'manifest', 'output', 'device', 'total_steps', 'max_steps')
         overrides = {name: value for name in names if (value := getattr(args, name, None)) is not None}
         settings = load_config(args.config, {key: overrides})[key]
         result = (prepare(settings) if args.command == 'prepare-3dws-world-model'

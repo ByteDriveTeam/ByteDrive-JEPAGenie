@@ -5,8 +5,17 @@ model:
   dino_weight_dtype: bf16
 
 training:
+  epochs: null
+  total_steps: 50000  # 4 小时、10 Hz 全帧的首轮训练预算
   batch_size: 2
   accumulation_steps: 4
+  learning_rate: 0.0003
+  warmup_fraction: 0.05  # 2500 步线性预热，其余步数余弦衰减
+  min_lr_ratio: 0.05
+  validate_every: 10000
+  checkpoint_every: 5000  # 只滚动覆盖 last.pt，完成计划时归档最终权重
+  checkpoint_every_epochs: 0
+  checkpoint_every_steps: 0
   num_workers: 4
   validation_num_workers: 2
   prefetch_validation: true

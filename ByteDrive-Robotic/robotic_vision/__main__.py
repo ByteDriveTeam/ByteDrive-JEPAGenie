@@ -26,6 +26,8 @@ def main(argv=None):
             sub.add_argument("--dino-weights")
         if command == "train":
             sub.add_argument("--output")
+            sub.add_argument("--total-steps", type=int)
+            sub.add_argument("--max-steps", type=int)
             sub.add_argument("--resume", action="store_true")
         if command == "validate":
             sub.add_argument("checkpoint")
@@ -46,7 +48,12 @@ def main(argv=None):
                                   **paths),
                          ensure_ascii=False, indent=2))
         return 0
-    settings = load_config(args.config, data=args.data, collector_root=args.collector_root,
+    train_overrides = {
+        key: value for key in ("total_steps", "max_steps")
+        if (value := getattr(args, key, None)) is not None
+    }
+    overrides = {"training": train_overrides} if train_overrides else None
+    settings = load_config(args.config, overrides=overrides, data=args.data, collector_root=args.collector_root,
                            output=getattr(args, "output", None), dino_weights=getattr(args, "dino_weights", None))
     if args.command == "check-data":
         from .archives import ARCHIVE_INDEX, discover

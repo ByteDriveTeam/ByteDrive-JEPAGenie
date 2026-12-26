@@ -3,8 +3,8 @@
 模块: src/model/world3d/encoder_decoder/losses.py
 依赖: torch, data.world3d, .model, .renderer, .sparse, .ssim_cuda（可选 Triton CUDA 后端）
 读取配置: world3d_encoder_decoder
-对外接口: RenderTargets, PointTargets, scheduled_loss_weights, ssim_loss, reconstruction_terms,
-         summarize_render_metrics, consistency_loss, augmented_view, perturb_latent
+对外接口: RenderTargets, PointTargets, scheduled_loss_weights, predicted_grid_probability, ssim_loss,
+         reconstruction_terms, summarize_render_metrics, consistency_loss, augmented_view, perturb_latent
 """
 
 import math
@@ -86,20 +86,37 @@ PointTargets = RenderTargets
 
 
 def scheduled_loss_weights(settings, step, total_steps):
-    """按计划优化步从起始倍率余弦过渡到最终目标权重。"""
+    """按计划优化步（优先绝对 ramp_steps，否则按比例）从起始倍率余弦过渡到最终目标权重。"""
     base = settings["loss_weights"]
     curriculum = settings["loss_curriculum"]
-    ramp_fraction = curriculum["ramp_fraction"]
-    if ramp_fraction <= 0 or total_steps <= 0:
-        return {key: float(value) for key, value in base.items()}
-    ramp_steps = max(1, int(total_steps * ramp_fraction))
-    progress = min(1.0, max(0.0, step / ramp_steps))
+    ramp_steps = curriculum.get("ramp_steps")
+    if ramp_steps is not None:
+        if ramp_steps <= 0:
+            return {key: float(value) for key, value in base.items()}
+        effective_ramp = ramp_steps
+    else:
+        ramp_fraction = curriculum["ramp_fraction"]
+        if ramp_fraction <= 0 or total_steps <= 0:
+            return {key: float(value) for key, value in base.items()}
+        effective_ramp = max(1, int(total_steps * ramp_fraction))
+    progress = min(1.0, max(0.0, step / effective_ramp))
     alpha = 0.5 * (1.0 - math.cos(math.pi * progress))
     starts = curriculum["start_scales"]
     return {
         key: float(value) * (starts.get(key, 1.0) + (1.0 - starts.get(key, 1.0)) * alpha)
         for key, value in base.items()
     }
+
+
+def predicted_grid_probability(schedule, step, total_steps):
+    """按绝对步数或总步数比例计算当前步使用预测占用网格的概率。"""
+    start = schedule.get("warmup_steps")
+    end = schedule.get("full_prediction_steps")
+    start_step = float(total_steps) * schedule["warmup_fraction"] if start is None else float(start)
+    end_step = float(total_steps) * schedule["full_prediction_fraction"] if end is None else float(end)
+    if end_step <= start_step:
+        return 1.0 if step >= end_step else 0.0
+    return min(1.0, max(0.0, (step - start_step) / (end_step - start_step)))
 
 
 def _gaussian_axis(window_size, device, dtype):
