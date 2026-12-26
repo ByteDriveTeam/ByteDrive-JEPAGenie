@@ -465,6 +465,7 @@ world3d_encoder_decoder:
   dense_depthwise_backend: torch  # triton 使用专用稠密深度卷积训练后端（CUDA BF16）
   point_qk_backend: torch  # triton 融合点云局部注意力的 Q/K 归一化和 3D RoPE
   gaussian_feature_backend: torch  # triton 融合一阶球谐颜色及多模态渲染特征准备
+  gaussian_covariance_backend: torch  # triton 融合已正交化高斯的世界协方差准备
   ssim_weight: 0.2  # RGB 损失中 1-SSIM 占比
   ssim_backend: torch  # cuda 显式启用专用 CUDA 算子
   random_background: true  # 训练期在背景区合成随机纯色，抑制黑背景漂浮物

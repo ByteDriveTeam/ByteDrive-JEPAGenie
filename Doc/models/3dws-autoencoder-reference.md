@@ -62,6 +62,7 @@ Decoder 的各级块在该级上采样之后、逐体素 `LayerNorm` 与占用�
 - `point_qk_backend`（`torch` / `triton`）：调用 `point_qk_cuda.normalize_rotate_qk` 融合 `head_dim=8` 逐头 Q/K RMSNorm 与前 6 维 3D 连续 RoPE。
 - `gaussian_feature_backend`（`torch` / `triton`）：在一阶球谐与四类前景语义条件下调用 `gaussian_features_cuda.visible_gaussian_features` 融合可见 3DGS 属性聚集与打包。
 - `ssim_backend`（`torch` / `cuda`）：在 CUDA 上调用 `ssim_cuda.gaussian_moments` 融合五项 SSIM 窗口矩滤波。
+- `gaussian_covariance_backend`（`torch` / `triton`）：可选融合已正交化高斯的世界协方差准备，默认使用 PyTorch。
 
 `checkpoint_every_epochs` 默认是 `1`，按完整 epoch 更新 `last.pt` 与 `epoch_XXXXXX.pt`。最后一轮和 `--max-steps` 停止也保存 `last.pt`，停止步恰好完成一轮时同时保存该轮权重。`last.pt` 包含精确续训所需的在线权重、优化器、调度器、游标及各 rank 随机状态。只保留最近十份常规 `epoch_XXXXXX.pt`，与 `best.pt` 一样保存用于验证的模型权重和元数据。使用旧 YAML 时，删除按优化器步计的 `checkpoint_every`，通过 `checkpoint_every_epochs` 设置常规保存间隔。
 

@@ -302,7 +302,7 @@ def _train(settings, resume, run, lock, *, precision):
             raise ValueError(f"续训需设置 latent_channels: {saved_channels}，与检查点保持一致")
         adjustable = {"output", "device", "max_steps", "checkpoint_every_epochs", "validate_every", "compile",
                       "packed_gaussians", "ssim_backend", "sparse_depthwise_backend", "dense_depthwise_backend", "point_qk_backend",
-                      "gaussian_feature_backend",
+                      "gaussian_feature_backend", "gaussian_covariance_backend",
                       "num_workers", "validation_num_workers", "prefetch_validation", "prefetch_batches",
                       "open_files_per_worker",
                       "grad_norm_log_every",

@@ -66,7 +66,8 @@ def validate_encoder_decoder(settings):
         raise ValueError(f"{prefix}.ssim_weight: 必须在 [0, 1] 内")
     if settings.get("ssim_backend", "torch") not in ("torch", "cuda"):
         raise ValueError(f"{prefix}.ssim_backend: 需要 torch 或 cuda")
-    for key in ("sparse_depthwise_backend", "dense_depthwise_backend", "point_qk_backend", "gaussian_feature_backend"):
+    for key in ("sparse_depthwise_backend", "dense_depthwise_backend", "point_qk_backend",
+                "gaussian_feature_backend", "gaussian_covariance_backend"):
         if settings.get(key, "torch") not in ("torch", "triton"):
             raise ValueError(f"{prefix}.{key}: 需要 torch 或 triton")
     if not 0 < settings["depth_near_m"] < settings["depth_far_m"]:
