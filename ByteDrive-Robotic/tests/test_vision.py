@@ -114,6 +114,7 @@ class VisionTest(unittest.TestCase):
             assert collector.load("data").ArrayArchiveReader is upstream.ArrayArchiveReader
             assert collector.load("src.model.world3d.encoder_decoder.losses").reconstruction_terms
             assert collector.load("src.training.checkpoints").EMA
+            assert collector.load("src.training.optimizer").adamw_param_groups
             assert sys.path == search_path
             assert all(sys.modules[name] is module for name, module in host_modules.items())
             assert find_spec("robotic_vision.tests") is None
@@ -978,6 +979,16 @@ class VisionTest(unittest.TestCase):
                 with patch("robotic_vision.training._load", return_value=legacy):
                     with self.assertRaisesRegex(ValueError, "训练目标版本不匹配"):
                         _train(settings, device, resume=True)
+                old_objective = deepcopy(torch.load(root / "resumed/last.pt", map_location="cpu", weights_only=True))
+                old_objective["training_objective_version"] = 2
+                with patch("robotic_vision.training._load", return_value=old_objective):
+                    with self.assertRaisesRegex(ValueError, "训练目标版本不匹配"):
+                        _train(settings, device, resume=True)
+                bad_groups = deepcopy(torch.load(root / "resumed/last.pt", map_location="cpu", weights_only=True))
+                bad_groups["optimizer"]["param_groups"] = bad_groups["optimizer"]["param_groups"][:1]
+                with patch("robotic_vision.training._load", return_value=bad_groups):
+                    with self.assertRaisesRegex(ValueError, "优化器参数组与当前训练代码不兼容"):
+                        _train(settings, device, resume=True)
                 for path in original.glob("*.h5"):
                     target = moved / path.name
                     copyfile(path, target)
@@ -1002,7 +1013,81 @@ class VisionTest(unittest.TestCase):
             self.assertEqual(len(list((root / "resumed").glob("epoch_*.pt"))), 2)
             self.assertTrue((root / "resumed/best.pt").is_file())
 
-    def test_extend_completed_legacy_training_at_lr_floor(self):
+    def test_volume_adamw_param_groups_exempt_norms_biases_and_query(self):
+        adamw_param_groups = self.collector.load("src.training.optimizer").adamw_param_groups
+        warmup_cosine = self.collector.load("src.training.schedule").warmup_cosine
+
+        model_cfg = {**self.settings["model"], "level1_size": [4, 4, 4], "channels": [8, 12, 16]}
+        volume = VolumeModel(model_cfg, self.settings["supervision"], self.settings["collector_root"])
+        groups = adamw_param_groups(volume, self.settings["training"]["weight_decay"])
+        self.assertEqual(len(groups), 2)
+        self.assertEqual(groups[0]["weight_decay"], self.settings["training"]["weight_decay"])
+        self.assertEqual(groups[1]["weight_decay"], 0.0)
+
+        decay_ids = {id(param) for param in groups[0]["params"]}
+        no_decay_ids = {id(param) for param in groups[1]["params"]}
+        self.assertTrue(decay_ids.isdisjoint(no_decay_ids))
+        self.assertEqual(decay_ids | no_decay_ids, {id(param) for param in volume.parameters()})
+
+        for expected_decay in (
+            volume.values.weight,
+            volume.attention[0].offsets.weight,
+            volume.attention[0].output.weight,
+            volume.attention[0].bias_key.weight,
+            volume.refine_queries[0][0].depthwise.weight,
+            volume.level3[0].mix[1].weight,
+            volume.down.weight,
+            volume.up[0].weight,
+            volume.splats[0].weight,
+            volume.splats[2].weight,
+        ):
+            self.assertIn(id(expected_decay), decay_ids)
+
+        for expected_no_decay in (
+            volume.query,
+            volume.attention[0].query_norm.weight,
+            volume.attention[0].query_norm.bias,
+            volume.attention[0].offsets.bias,
+            volume.attention[0].scores.bias,
+            volume.refine_queries[0][0].mix[0].weight,
+            volume.refine_queries[0][0].mix[0].bias,
+            volume.decoder_norm[0].weight,
+            volume.decoder_norm[0].bias,
+            volume.splats[0].bias,
+            volume.splats[2].bias,
+        ):
+            self.assertIn(id(expected_no_decay), no_decay_ids)
+
+        initial_query = volume.query.detach().clone()
+        initial_offsets_bias = volume.attention[0].offsets.bias.detach().clone()
+        initial_splat_bias = volume.splats[-1].bias.detach().clone()
+        initial_values_weight = volume.values.weight.detach().clone()
+        optimizer = torch.optim.AdamW(adamw_param_groups(volume, 0.5), lr=0.1)
+        optimizer.zero_grad(set_to_none=True)
+        for param in volume.parameters():
+            param.grad = torch.zeros_like(param)
+        optimizer.step()
+        torch.testing.assert_close(volume.query, initial_query, rtol=0, atol=0)
+        torch.testing.assert_close(volume.attention[0].offsets.bias, initial_offsets_bias, rtol=0, atol=0)
+        torch.testing.assert_close(volume.splats[-1].bias, initial_splat_bias, rtol=0, atol=0)
+        self.assertLess(volume.values.weight.abs().sum().item(), initial_values_weight.abs().sum().item())
+
+        peak = self.settings["training"]["learning_rate"]
+        floor = peak * 0.05
+        optimizer = torch.optim.AdamW(adamw_param_groups(volume, 0.001), lr=peak)
+        scheduler = warmup_cosine(optimizer, 10, 0.2, min_lr_ratio=0.05)
+        rates = []
+        for _ in range(13):
+            rates.append([group["lr"] for group in optimizer.param_groups])
+            self.assertEqual(rates[-1][0], rates[-1][1])
+            optimizer.step()
+            scheduler.step()
+        self.assertAlmostEqual(rates[1][0], peak)
+        self.assertAlmostEqual(rates[2][0], peak)
+        for step_rates in rates[10:]:
+            self.assertEqual(step_rates, [floor, floor])
+
+    def test_extend_completed_training_at_lr_floor(self):
         def model_for_test(settings, *, device=None):
             model = nn.Module()
             model.dino = FixtureDino()
@@ -1027,7 +1112,9 @@ class VisionTest(unittest.TestCase):
                 path = root / "training/last.pt"
                 old = torch.load(path, map_location="cpu", weights_only=True)
                 floor = settings["training"]["min_lr_ratio"] * settings["training"]["learning_rate"]
-                self.assertAlmostEqual(old["optimizer"]["param_groups"][0]["lr"], floor)
+                self.assertEqual(len(old["optimizer"]["param_groups"]), 2)
+                for group in old["optimizer"]["param_groups"]:
+                    self.assertAlmostEqual(group["lr"], floor)
                 saved_bytes = path.read_bytes()
                 _train(settings, device, resume=True)
                 self.assertIn("已完成 1 轮，目标 1 轮", stdout.getvalue())
@@ -1039,22 +1126,12 @@ class VisionTest(unittest.TestCase):
                 _train(settings, device, resume=True)
                 self.assertEqual(metrics.read_bytes(), original_metrics)
                 self.assertTrue(path.with_name("best.pt").is_file())
-                del old["schedule_total_steps"]
-                del old["settings"]["training"]["min_lr_ratio"]
-                del old["settings"]["training"]["accumulation_steps"]
-                supervision = old["settings"]["supervision"]
-                supervision.update(gaussians_per_voxel=8, sh_degree=1, semantic_classes=4)
-                scales = supervision["loss_curriculum"]["start_scales"]
-                del scales["coverage"], scales["opacity_bounds"]
-                old["optimizer"]["param_groups"][0]["lr"] = 0.
-                old["scheduler"]["_last_lr"] = [0.]
-                torch.save(old, path)
                 settings["training"]["epochs"] = 3
                 rates = []
                 original_step = torch.optim.AdamW.step
 
                 def record_rate(optimizer, *args, **kwargs):
-                    rates.append(optimizer.param_groups[0]["lr"])
+                    rates.append([group["lr"] for group in optimizer.param_groups])
                     return original_step(optimizer, *args, **kwargs)
 
                 with (
@@ -1063,7 +1140,7 @@ class VisionTest(unittest.TestCase):
                 ):
                     progress = _train(settings, device, resume=True)
                 self.assertEqual((progress["epoch"], progress["step"]), (3, 3))
-                self.assertEqual(rates, [floor, floor])
+                self.assertEqual(rates, [[floor, floor], [floor, floor]])
                 self.assertEqual([call.kwargs["total_steps"] for call in epochs.call_args_list], [1, 1, 1, 1])
                 extended = torch.load(path, map_location="cpu", weights_only=True)
                 self.assertEqual(extended["schedule_total_steps"], 1)

@@ -52,7 +52,7 @@
 - 训练的三路编码 RGB 共用一个 `[0.8, 1.2]` 亮度增益，再乘各视角各通道的 `[0.95, 1.05]` 独立增益，每帧以 20% 概率屏蔽一只随机腕部相机。GS 监督与验证不使用增强。
 - `training.dino_cache_dir` 默认关闭。`DinoCache.encode_missing` 仅在缓存未命中时调用预处理生成 RGB 输入，并将新编码张量转为连续内存布局以匹配命中张量内核路径。在亮度和颜色增益均为 0 时，训练与同精度验证共享缓存，同时保留两次随机数抽取以确保腕部 dropout 随机流一致。
 - `training.precision`（`fp32` / `bf16`）同时用于 CUDA 训练与逐轮验证；独立验证可通过 `--precision` 覆盖，并可通过 `--num-workers` 覆盖验证 DataLoader 进程数。
-- 新训练使用 v8 权重与训练目标版本 2，复用主项目 3DWS v18 的世界三轴缩放协方差。16 px DINO 特征以格式 5 独立缓存。
+- 新训练使用 v8 权重与训练目标版本 3，复用主项目 3DWS v18 的世界三轴缩放协方差。16 px DINO 特征以格式 5 独立缓存。`AdamW` 复用主项目 `src.training.optimizer.adamw_param_groups`，分离 2D+ 权重与免衰减参数（`query`、所有 `bias` 含注意力采样偏移和 GS 不透明度/八分区偏置，以及全部 `LayerNorm`/`FP32LayerNorm` 权重）。已有训练目标版本 2 的 v8 检查点可继续推理与验证，但续训需在新目录重新开始。
 - 单个 Gaussian 不透明度为 `0.5 + 0.5 * sigmoid(logit)`，默认初值 `0.52`，软边界 `[0.505, 0.999]` 在 logit 空间以权重 `0.001` 惩罚越界平方。
 
 ## 迁移、扩训与指标口径
@@ -60,7 +60,7 @@
 - 验证集为空（`training.validation_fraction: 0` 或仅含单个任务/种子身份）时跳过逐轮验证，日志 `validation` 记为 `null`，不发布 `best.pt`。
 - 续训契约 `_resume_settings` 排除运行路径（`data`、`output`、`collector_root`、`dino_weights`）以及以下运行时选项，调整它们不阻断恢复：`epochs`、`num_workers`、`validation_num_workers`、`prefetch_validation`、`prefetch_batches`、`open_files_per_worker`、`log_every`、`checkpoint_every`、`packed_gaussians`、`dino_cache_dir`、`shuffle_mode`、`shuffle_block_frames`、`shuffle_buffer_blocks`、`model.attention_backend`、`model.compile_encoder`、`supervision.ssim_backend`、`supervision.gaussian_feature_backend`、`supervision.gaussian_covariance_backend`。新训练将冻结的 `sampling` 策略写入检查点，续训沿用检查点内保存的 `sampling` 以保证游标精确恢复；不含 `sampling` 的旧版 v8 检查点回退至保留的 `_LegacyFrameOrder` 并默认补齐 `frame_stride: 1`。`frame_stride` 变更会拒绝续训。冻结权重精度参与 DINO 身份校验，续训使用检查点记录的精度。
 
-学习率复用主项目 3DWS 预测器的预热及余弦调度，`training.min_lr_ratio` 默认 `0.05`。扩训保留首次计划优化步数，后续步数在 LR 下限训练。`validate` 默认读取保存的验证划分（按检查点 `frame_stride` 抽帧匹配）；无已保存验证回合的检查点须显式传入外部 `--data DIR`。迁移数据后使用 `--data DIR --saved-split` 匹配原验证回合，只传 `--data DIR` 则评估全部合格回合。
+学习率复用主项目 3DWS 预测器的预热及余弦调度，`training.min_lr_ratio` 默认 `0.05`，两组 `AdamW` 参数共享同一学习率日程与下限。扩训保留首次计划优化步数，后续步数在 LR 下限训练；已移除缺少 `min_lr_ratio` 或 `schedule_total_steps` 的旧版参数兼容分支。`validate` 默认读取保存的验证划分（按检查点 `frame_stride` 抽帧匹配）；无已保存验证回合的检查点须显式传入外部 `--data DIR`。迁移数据后使用 `--data DIR --saved-split` 匹配原验证回合，只传 `--data DIR` 则评估全部合格回合。
 
 `metrics.jsonl` 的新行及独立验证报告标记为 `metrics_version: 3`。占用指标按头累计 TP、FP、FN 后计算 `precision`、`recall` 和 `iou`（分母为零时报告 `0`）：
 

@@ -1,7 +1,7 @@
 """运行视觉重建训练、验证、EMA、验证预取及步级续训。
 
 模块: robotic_vision/training.py
-依赖: torch, ByteDrive-JEPAGenie（含 src.training.validation_prefetch）
+依赖: torch, ByteDrive-JEPAGenie（含 src.training.optimizer, src.training.validation_prefetch）
 读取配置: training, supervision, data, output, collector_root, dino_weights
 对外接口: train, validate, reconstruction
 """
@@ -27,7 +27,7 @@ from .rendering import cuda_reconstruction_terms, require_batched_renderer
 
 KIND = "robotic_vision"
 VERSION = 8
-TRAINING_OBJECTIVE_VERSION = 2
+TRAINING_OBJECTIVE_VERSION = 3
 METRICS_VERSION = 3
 OCCUPANCY_HEAD_NAMES = ("decoder_level3", "decoder_level2", "decoder_level1", "encoder_aux_level1")
 OCCUPANCY_RATES = ("precision", "recall", "iou")
@@ -387,6 +387,7 @@ def train(settings, *, resume=False):
 def _train(settings, device, *, resume):
     collector = bind_collector(settings["collector_root"])
     checkpoints = collector.load("src.training.checkpoints")
+    adamw_param_groups = collector.load("src.training.optimizer").adamw_param_groups
     warmup_cosine = collector.load("src.training.schedule").warmup_cosine
     world3d = collector.load("data.world3d")
     episode_sampling = collector.load("src.training.episode_sampling")
@@ -402,7 +403,6 @@ def _train(settings, device, *, resume):
             raise FileNotFoundError(last)
         old = _load(last) if resume else None
         progress = {"epoch": 0, "step": 0, "history": []}
-        legacy_lr = False
         if old is not None:
             if not all(key in old for key in ("online_model", "optimizer", "scheduler", "rng", "manifest")):
                 raise ValueError("续训需要完整的 last.pt 检查点")
@@ -412,9 +412,6 @@ def _train(settings, device, *, resume):
             if options["epochs"] < old_options["epochs"]:
                 raise ValueError(f"续训轮数只可延长，原计划为 {old_options['epochs']} 轮")
             old_contract = _resume_settings(old["settings"])
-            legacy_lr = "min_lr_ratio" not in old_options
-            if legacy_lr:
-                old_contract["training"]["min_lr_ratio"] = options["min_lr_ratio"]
             if old_contract != _resume_settings(settings):
                 raise ValueError("续训配置不匹配，路径、加载参数和扩训轮数可调整")
             progress = old["progress"]
@@ -450,31 +447,25 @@ def _train(settings, device, *, resume):
             sampling = old.get("sampling", {"shuffle_mode": "legacy_global"})
         effective_batch = options["batch_size"] * options.get("accumulation_steps", 1)
         updates = math.ceil(sum(len(entry["frames"]) for entry in splits["train"]) / effective_batch)
-        schedule_total_steps = (updates * options["epochs"] if old is None else
-                                old.get("schedule_total_steps", updates * old_options["epochs"]))
+        schedule_total_steps = updates * options["epochs"] if old is None else old["schedule_total_steps"]
         encoder = _fingerprint(settings)
         if old is not None and old["encoder"] != encoder:
             raise ValueError("续训使用的 DINO 权重与检查点不匹配")
 
         checkpoints.seed_torch(options["seed"], device)
         model = VisionModel(settings, device=device)
-        optimizer = torch.optim.AdamW(model.volume.parameters(), lr=options["learning_rate"],
-                                      weight_decay=options["weight_decay"])
+        optimizer = torch.optim.AdamW(adamw_param_groups(model.volume, options["weight_decay"]),
+                                      lr=options["learning_rate"])
         scheduler = warmup_cosine(optimizer, schedule_total_steps, options["warmup_fraction"],
                                   min_lr_ratio=options["min_lr_ratio"])
         ema = checkpoints.EMA(model.volume, options["ema_decay"], state=old["model"] if old else None,
                               step=old["progress"]["step"] if old else 0)
         if old:
+            if len(old["optimizer"]["param_groups"]) != len(optimizer.param_groups):
+                raise ValueError("续训检查点的优化器参数组与当前训练代码不兼容，请在新目录开始训练")
             model.volume.load_state_dict(old["online_model"])
             optimizer.load_state_dict(old["optimizer"])
-            scheduler_state = old["scheduler"]
-            if legacy_lr:
-                rates = [base * multiplier(progress["step"]) for base, multiplier in
-                         zip(scheduler.base_lrs, scheduler.lr_lambdas, strict=True)]
-                for group, rate in zip(optimizer.param_groups, rates, strict=True):
-                    group["lr"] = rate
-                scheduler_state = {**scheduler_state, "_last_lr": rates}
-            scheduler.load_state_dict(scheduler_state)
+            scheduler.load_state_dict(old["scheduler"])
             checkpoints.restore_rng(old["rng"], device)
             progress.update(_recover_weights(output, old, checkpoints))
             checkpoints.write_metrics(output, progress["history"])
