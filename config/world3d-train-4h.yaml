@@ -1,21 +1,32 @@
-# 面向 4 小时 10 Hz（~14.4 万帧）3DWS 数据的自编码器与预测器训练预设。
+# 面向 4 小时 10 Hz（~14.4 万帧）3DWS 数据的 CUDA 训练预设。
 world3d_encoder_decoder:
   data: datasets_output/world3d-cloth-4h
   frame_stride: 5  # 2 Hz 固定步长抽帧：14.4 万帧 -> ~2.88 万帧（训练 ~2.59 万帧）
   epochs: 20  # 单卡有效批量 32 时约 1.62 万步
-  batch_size: 8
-  accumulation_steps: 4
+  batch_size: 2
+  accumulation_steps: 16
   validate_every: 500
   grad_norm_log_every: 250
   compile: auto
+  validation_num_workers: 2
+  prefetch_validation: true
+  packed_gaussians: true
+  sparse_depthwise_backend: triton
+  dense_depthwise_backend: triton
+  point_qk_backend: triton
+  gaussian_feature_backend: triton
+  gaussian_covariance_backend: triton
+  ssim_backend: cuda
 
 world3d_world_model:
   data: datasets_output/world3d-cloth-4h
+  encoding_precision: bf16  # 仅用于 CUDA 上的离线 latent 生成
   latent_cache_dtype: auto  # CUDA BF16 训练下以 FP16 存储与驻留，FP32 验证与尾部退火读取精确 FP32 分片
   stream_non_overlapping: true  # 常规验证的完整流窗口互不重叠
   epochs: 20
-  batch_size: 4
-  accumulation_steps: 4
+  batch_size: 2
+  accumulation_steps: 8
+  activation_checkpointing: false  # 阶段 1 的 L4 对照选用，显存受限时可开启
   validate_every: 500
   fp32_epochs: [0, 0, 0, 2]  # 第 4 阶段最后两轮使用 FP32 和尾部 EMA 上限，各阶段继承默认学习率下限
   compile: auto

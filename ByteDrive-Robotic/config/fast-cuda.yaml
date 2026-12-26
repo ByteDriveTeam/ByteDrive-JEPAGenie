@@ -1,0 +1,19 @@
+# 单卡 NVIDIA CUDA 训练预设，继承默认原生相机尺寸与图像增强。
+model:
+  attention_backend: cuda_fused
+  compile_encoder: true
+  dino_weight_dtype: bf16
+
+training:
+  batch_size: 2
+  accumulation_steps: 4
+  num_workers: 4
+  validation_num_workers: 2
+  prefetch_validation: true
+  packed_gaussians: false  # 原尺寸训练，L4 同机对照中逐帧渲染略快
+  dino_cache_dir: output/cache/dino
+
+supervision:
+  ssim_backend: cuda
+  gaussian_feature_backend: triton
+  gaussian_covariance_backend: triton

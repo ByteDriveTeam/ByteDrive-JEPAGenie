@@ -22,6 +22,8 @@ CUDA training defaults to 2 frames per microbatch and 4 accumulation steps. It w
 
 Validation follows the training precision. Pass `--precision fp32` or `--precision bf16` for standalone validation. Set `training.dino_cache_dir` during training, or pass `--dino-cache-dir` for standalone validation. Training and validation at the same precision share cached features when brightness and color gain are both disabled for training.
 
-Optional performance switches (`model.attention_backend`, `training.packed_gaussians`, `training.prefetch_batches`, `training.validation_num_workers`, `training.prefetch_validation`, `supervision.ssim_backend`, `supervision.gaussian_feature_backend`) default to conservative `torch`/`false` values and can be adjusted without breaking resume compatibility.
+Optional performance switches (`model.attention_backend`, `training.packed_gaussians`, `training.prefetch_batches`, `training.validation_num_workers`, `training.prefetch_validation`, `supervision.ssim_backend`, `supervision.gaussian_feature_backend`) can be adjusted without breaking resume compatibility.
+
+For training on a BF16-capable NVIDIA GPU with Triton and gsplat, use `python -m robotic_vision train --config config/fast-cuda.yaml`. It uses microbatches of two with four accumulation steps, compiles the volume encoder for full batches, and keeps the frozen DINO weights in BF16. The DINO cache is used for validation because training retains RGB augmentation. See the [L4 training comparison](../Doc/performance/world3d.md#cuda-训练预设对照) for timings and first-use compilation costs. Existing checkpoints record their own DINO weight precision.
 
 [中文](README.zh-CN.md) · [Model guide](../Doc/models/robotic-vision.md) · [Architecture and data contract (Chinese)](../Doc/models/robotic-vision-reference.md) · [File index (Chinese)](../Doc/Index.md)

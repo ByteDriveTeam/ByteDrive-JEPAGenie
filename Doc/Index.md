@@ -16,7 +16,7 @@
 - `config/world3d-all-4h.yaml` — 为 3DWS 六项任务分别配置 4 仿真小时配额，并以 10 Hz 归档状态、双臂数据、彩色点云和五路 RGB/Depth/Seg。
 - `config/world3d-cuda-smoke.yaml` — 配置可并行运行的六项短回合，用于目标 CUDA 主机验收。
 - `config/world3d-cloth-4h.yaml` — 使用 Godot 采集叠布的物理状态、彩色点云、10 Hz 五路 RGB/Depth/Seg、双臂动作、末端状态与指腹接触力。
-- `config/world3d-train-4h.yaml` — 面向 4 小时 10 Hz 大规模数据的 3DWS 自编码器与预测器训练预设。
+- `config/world3d-train-4h.yaml` — 面向 4 小时 10 Hz 数据的 3DWS 自编码器与预测器 CUDA 训练预设。
 - `config/schema.py` — 校验统一配置及跨字段约束，解析双臂任务的共享和局部工作区。
 - `config/__init__.py` — 安全加载 YAML（优先 LibYAML），提供递归覆盖、历史回合配置兼容及项目路径解析。
 - `src/__init__.py` — 声明采集、世界模型与训练核心包职责。
@@ -232,7 +232,7 @@
 
 - `Doc/performance/push-t.md` — 记录 Push T 采集、进程并行、冷重建及数值写入的历史对照。
 - `Doc/performance/replay.md` — 记录 Push T 冷重建、缓存命中、预览视频的历史计时与复测入口。
-- `Doc/performance/world3d.md` — 记录多视角 3DWS 采集、Blender/OpenGL 对照及跨管线剖析。
+- `Doc/performance/world3d.md` — 记录多视角 3DWS 采集、跨管线剖析及 3DWS 与 Robotic 的 CUDA 训练对照。
 
 ## 验收记录技术文档
 
@@ -256,6 +256,7 @@
 - `ByteDrive-Robotic/requirements-cuda.txt` — 声明子项目正式 CUDA 训练与验证所需依赖。
 - `ByteDrive-Robotic/config/__init__.py` — 合并子项目默认配置与覆盖并解析数据、权重和输出路径。
 - `ByteDrive-Robotic/config/default.yaml` — 声明子项目数据、模型、训练、监督和可选后端默认值。
+- `ByteDrive-Robotic/config/fast-cuda.yaml` — 启用经 L4 短训对照选出的 Robotic CUDA 训练配置。
 - `ByteDrive-Robotic/config/schema.py` — 校验子项目配置字段类型、范围及固定 GS 布局。
 - `ByteDrive-Robotic/robotic_vision/__init__.py` — 显式注册子项目配置包。
 - `ByteDrive-Robotic/robotic_vision/__main__.py` — 提供数据检查、训练和验证命令行入口。

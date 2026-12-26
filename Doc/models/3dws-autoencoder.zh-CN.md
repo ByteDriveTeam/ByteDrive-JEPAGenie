@@ -30,6 +30,8 @@ CUDA 默认使用 BF16 autocast，几何、6D 旋转正交化与损失使用 FP3
 
 验证使用 FP32。CUDA BF16 运行期间，训练和验证中的 FP32 算子遵循进程现有的 TF32 设置。CUDA 配置为 `precision: fp32` 时，训练和验证均关闭 TF32。
 
+单卡 CUDA 四小时训练可传入 `--config config/world3d-train-4h.yaml`，使用微批 2、累积 16 及高斯打包、Triton 和 CUDA 后端。[L4 训练对照](../performance/world3d.md#cuda-训练预设对照)
+
 ```powershell
 .\.venv\Scripts\python.exe -B -m src.cli train-3dws-encoder-decoder --data output/3dworldsimulator --output output/training/3dws-encoder-decoder --device cpu
 ```

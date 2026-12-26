@@ -4,6 +4,22 @@
 
 各条记录沿用对应版本的配置、样本和验证环境。`output/` 路径指历史运行的本地产物。
 
+## CUDA 训练预设对照
+
+实验提交 `b510eb0`，运行 `f802ee1b-0d56-4b16-b8c8-cf2acaa746c9`。在一张 NVIDIA L4、PyTorch 2.10.0、CUDA 12.8 上，用四条 PushT 仿真回合和合成 DINO 权重对照。保持原生相机尺寸和每模型的有效批量，计时包含验证与检查点写盘。表中为各模型最快候选的两次热态计时中位数。
+
+| 模型 | 微批 × 累积 | 实测工作量 | 热态耗时 |
+| --- | --- | --- | ---: |
+| 3DWS 自编码器 | 2 × 16 | 2 次更新、64 帧训练 | 36.07 s |
+| Robotic | 2 × 4 | 13 次更新、99 帧训练、33 帧验证 | 28.88 s |
+| 3DWS Predictor 阶段 1 | 2 × 8 | 4 次更新、273 个预测目标 | 9.84 s |
+
+[3DWS 四小时预设](../../config/world3d-train-4h.yaml) 可通过 `train-3dws-encoder-decoder --config config/world3d-train-4h.yaml` 和 `train-3dws-world-model --config config/world3d-train-4h.yaml` 载入。自编码器采用 Triton 稀疏及稠密深度卷积、点云注意力 Q/K、高斯特征及协方差算子，启用 CUDA SSIM、高斯打包和验证预启动。启用专用稠密卷积时跳过外层解码编译。Predictor 启用 CUDA 编译和 FlexAttention，关闭激活检查点，并按容量自动选择 latent 驻留层级。CUDA 离线编码可在 `prepare-3dws-world-model` 使用同一预设；CPU 离线编码使用默认 FP32 配置。
+
+[Robotic CUDA 预设](../../ByteDrive-Robotic/config/fast-cuda.yaml) 可通过 `python -m robotic_vision train --config config/fast-cuda.yaml` 载入。启用融合注意力、满批编码器编译、BF16 DINO 和验证预启动。本轮逐帧渲染为 28.88 秒，高斯打包为 29.27 秒，逐帧渲染保留 CUDA SSIM 与 Triton 高斯特征和协方差算子。
+
+同一进程依次试跑时，后续候选可复用编译及数据缓存，候选的首轮用时不可直接排名。Predictor 的首个编译方案用时 1543 秒。热态用时适合比较已预热的配置，真实长训、Predictor 阶段 2–4、其他 GPU 和更大的常驻缓存尚未用这些参数复测。
+
 ## 双臂采集和归档复测
 
 本机五路 848×480 RGB-D 的纯专家叠布回合，136 个物理记录帧、每路 28 次曝光，融合 28 帧彩色点云。使用相同种子、默认精度和 4 个编码线程，旧源码与修改后的源码交替运行各两次。数据为两个样本的中位数。
