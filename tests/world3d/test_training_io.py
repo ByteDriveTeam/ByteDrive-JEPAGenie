@@ -646,3 +646,76 @@ def test_validation_cloud_loader_respects_validation_num_workers(tmp_path):
         custom_loader = cloud_loader(dataset, {**base, "validation_num_workers": 3},
                                      torch.device("cpu"), range(len(dataset)), training=False)
         assert custom_loader.num_workers == 3
+
+
+def test_stride_and_split_episode_groups_shared_contract():
+    from data.world3d import split_episode_groups, stride_episode_entries
+
+    raw = [
+        {"identity": ["cloth", "0"], "frames": [0, 1, 2, 3, 4], "frame_cameras": [["a"]] * 5},
+        {"identity": ["cloth", "0"], "frames": [10, 11, 12], "frame_cameras": [["b"]] * 3},
+        {"identity": ["cloth", "1"], "frames": [0, 1, 2, 3], "frame_cameras": [["c"]] * 4},
+        {"identity": ["cloth", "2"]},
+    ]
+    assert stride_episode_entries(raw, 1) is raw
+    strided = stride_episode_entries(raw, 2)
+    assert strided[0]["frames"] == [0, 2, 4] and len(strided[0]["frame_cameras"]) == 3
+    assert strided[1]["frames"] == [10, 12] and len(strided[1]["frame_cameras"]) == 2
+    assert strided[2]["frames"] == [0, 2] and len(strided[2]["frame_cameras"]) == 2
+    assert strided[3] == {"identity": ["cloth", "2"]}
+
+    assert split_episode_groups([], 0.5, 0, frame_stride=2) == {"train": [], "validation": []}
+    no_val = split_episode_groups(raw, 0.0, 0, frame_stride=2)
+    assert len(no_val["train"]) == 4 and no_val["validation"] == []
+    assert no_val["train"][0]["frames"] == [0, 2, 4]
+
+    single = split_episode_groups(raw[:2], 0.5, 0, frame_stride=2)
+    assert len(single["train"]) == 2 and single["validation"] == []
+    assert single["train"][1]["frames"] == [10, 12]
+
+    multi = split_episode_groups(raw, 0.34, 7, frame_stride=2)
+    assert multi["train"] and multi["validation"]
+    train_ids = {tuple(entry["identity"]) for entry in multi["train"]}
+    val_ids = {tuple(entry["identity"]) for entry in multi["validation"]}
+    assert train_ids.isdisjoint(val_ids)
+    assert all("frames" not in entry or len(entry["frames"]) == len(entry["frame_cameras"])
+               for group in multi.values() for entry in group)
+
+
+def test_episode_frame_order_modes_cursor_rank_and_validation_preinit():
+    from src.training.episode_sampling import (SAMPLING_KEYS, EpisodeFrameOrder, episode_ends,
+                                               episode_frame_order, sampling_strategy)
+
+    episodes = [{"frames": list(range(5))}, {"frames": list(range(3))}, {"frames": list(range(4))}]
+    ends = episode_ends(episodes)
+    assert ends == [5, 8, 12]
+    assert sampling_strategy({"shuffle_mode": "episode_blocks", "shuffle_block_frames": 2,
+                              "shuffle_buffer_blocks": 3, "extra": 1}) == {
+        key: value for key, value in zip(SAMPLING_KEYS, ("episode_blocks", 2, 3), strict=True)
+    }
+    assert episode_frame_order([], {"shuffle_mode": "episode_blocks"}, 0).size == 0
+    assert episode_frame_order([0], {"shuffle_mode": "global"}, 0).size == 0
+
+    with pytest.raises(ValueError, match="shuffle_mode"):
+        episode_frame_order(ends, {"shuffle_mode": "unknown"}, 0)
+
+    for strategy in (
+        {"shuffle_mode": "episode_blocks", "shuffle_block_frames": 2, "shuffle_buffer_blocks": 2},
+        {"shuffle_mode": "global", "shuffle_block_frames": 2, "shuffle_buffer_blocks": 2},
+    ):
+        full = episode_frame_order(ends, strategy, 42)
+        assert sorted(full.tolist()) == list(range(12))
+        order = EpisodeFrameOrder(ends, strategy, rank=1, world_size=2, training=True)
+        order.reset(42, cursor=3)
+        assert list(order) == full[4::2].tolist()
+        with pytest.raises(ValueError, match="游标"):
+            order.reset(42, cursor=13)
+        cloud = CloudOrder(ends, strategy, rank=1, world_size=2, cameras_per_step=0)
+        cloud.reset(42, cursor=3)
+        assert list(cloud) == list(order)
+
+    # 验证模式无需先调用 reset 即可供预启动验证迭代器消费。
+    val_order = EpisodeFrameOrder(ends, {"shuffle_mode": "episode_blocks"}, rank=0, world_size=2, training=False)
+    assert list(val_order) == list(range(0, 12, 2))
+    val_order.reset(99, cursor=2)
+    assert list(val_order) == list(range(2, 12, 2))

@@ -3,7 +3,7 @@
 模块: data/world3d/point_clouds.py
 依赖: h5py, numpy, Pillow, config, data.ArrayArchiveReader
 读取配置: —
-对外接口: FOREGROUND_SEMANTIC_NAMES, CloudFrames, ViewCloudFrames, cloud_episodes, view_episodes, semantic_class_lookup, split_episode_groups, split_episodes, split_view_episodes
+对外接口: FOREGROUND_SEMANTIC_NAMES, CloudFrames, ViewCloudFrames, cloud_episodes, view_episodes, semantic_class_lookup, split_episode_groups, stride_episode_entries, split_episodes, split_view_episodes
 """
 
 from contextlib import AbstractContextManager
@@ -57,26 +57,41 @@ def cloud_episodes(path):
     return episodes
 
 
-def split_episode_groups(episodes, validation_fraction, seed):
-    """确定性划分原始回合，同任务同种子的版本留在同一侧。"""
+def stride_episode_entries(episodes, frame_stride):
+    """按固定步长同步切片回合的帧号与可选逐帧相机列表。"""
+    if frame_stride <= 1:
+        return episodes
+    result = []
+    for entry in episodes:
+        if "frames" not in entry:
+            result.append(entry)
+            continue
+        strided = {**entry, "frames": entry["frames"][::frame_stride]}
+        if "frame_cameras" in entry:
+            strided["frame_cameras"] = entry["frame_cameras"][::frame_stride]
+        result.append(strided)
+    return result
+
+
+def split_episode_groups(episodes, validation_fraction, seed, *, frame_stride=1):
+    """确定性划分原始回合，同任务同种子的版本留在同一侧，可选固定步长抽帧。"""
+    if not episodes:
+        return {"train": [], "validation": []}
     identities = sorted({tuple(entry["identity"]) for entry in episodes})
     count = min(len(identities)-1, max(1, round(len(identities)*validation_fraction))) if validation_fraction else 0
     selected = np.random.default_rng(seed).permutation(len(identities))[:count]
     validation = {identities[i] for i in selected}
     # 同任务同种子的多个渲染版本须留在同一个划分。
-    return {"train": [entry for entry in episodes if tuple(entry["identity"]) not in validation],
-            "validation": [entry for entry in episodes if tuple(entry["identity"]) in validation]}
+    splits = {"train": [entry for entry in episodes if tuple(entry["identity"]) not in validation],
+              "validation": [entry for entry in episodes if tuple(entry["identity"]) in validation]}
+    if frame_stride <= 1:
+        return splits
+    return {name: stride_episode_entries(entries, frame_stride) for name, entries in splits.items()}
 
 
 def split_episodes(path, validation_fraction, seed, *, frame_stride=1):
     """在展开帧号前冻结原始回合划分，可选固定步长抽帧。"""
-    splits = split_episode_groups(cloud_episodes(path), validation_fraction, seed)
-    if frame_stride <= 1:
-        return splits
-    return {
-        name: [{**entry, "frames": entry["frames"][::frame_stride]} for entry in entries]
-        for name, entries in splits.items()
-    }
+    return split_episode_groups(cloud_episodes(path), validation_fraction, seed, frame_stride=frame_stride)
 
 
 class CloudFrames(AbstractContextManager):
@@ -166,19 +181,8 @@ def view_episodes(path, cameras=(), *, cache_dir=None):
 
 def split_view_episodes(path, validation_fraction, seed, *, frame_stride=1, cameras=(), cache_dir=None):
     """在展开帧号前冻结原始回合划分，可选固定步长抽帧（用于 3DGS 多视角渲染训练）。"""
-    splits = split_episode_groups(view_episodes(path, cameras=cameras, cache_dir=cache_dir),
-                                   validation_fraction, seed)
-    if frame_stride <= 1:
-        return splits
-    return {
-        name: [
-            {**entry,
-             "frames": entry["frames"][::frame_stride],
-             "frame_cameras": entry["frame_cameras"][::frame_stride]}
-            for entry in entries
-        ]
-        for name, entries in splits.items()
-    }
+    return split_episode_groups(view_episodes(path, cameras=cameras, cache_dir=cache_dir),
+                                validation_fraction, seed, frame_stride=frame_stride)
 
 
 class ViewCloudFrames(AbstractContextManager):

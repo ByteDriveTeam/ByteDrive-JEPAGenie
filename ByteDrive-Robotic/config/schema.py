@@ -73,8 +73,12 @@ def validate_config(settings):
     for key in ("validation_fraction", "warmup_fraction", "ema_decay"):
         _number(train[key], f"training.{key}", 0, math.nextafter(1.0, 0.0))
     _number(train["min_lr_ratio"], "training.min_lr_ratio", math.nextafter(0.0, 1.0), 1.0)
-    if train["validation_fraction"] == 0 or train["precision"] not in ("fp32", "bf16"):
-        raise ValueError("训练需要非零验证比例，precision 应为 fp32 或 bf16")
+    if train["precision"] not in ("fp32", "bf16"):
+        raise ValueError("training.precision 应为 fp32 或 bf16")
+    for key in ("frame_stride", "shuffle_block_frames", "shuffle_buffer_blocks"):
+        _number(train[key], f"training.{key}", 1, integer=True)
+    if train["shuffle_mode"] not in ("episode_blocks", "global"):
+        raise ValueError("training.shuffle_mode 需要 episode_blocks 或 global")
     for key in ("packed_gaussians", "prefetch_validation"):
         if type(train[key]) is not bool:
             raise ValueError(f"training.{key} 需要布尔值")

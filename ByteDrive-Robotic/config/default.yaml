@@ -25,6 +25,10 @@ training:
   prefetch_validation: false  # 提前启动首轮验证 worker，增加训练期的主机预取内存
   packed_gaussians: false  # CUDA 重建中以设备帧索引组织高斯
   open_files_per_worker: 16
+  frame_stride: 1  # 固定步长抽帧（1 保留全部采样帧）
+  shuffle_mode: episode_blocks  # 也可使用 global 全局混洗
+  shuffle_block_frames: 64
+  shuffle_buffer_blocks: 8
   validation_fraction: 0.1
   precision: bf16
   render_size: null  # 默认逐路使用归档原尺寸；[宽, 高] 显式启用重采样

@@ -25,12 +25,13 @@ from src.training.checkpoints import (EMA, output_lock, recover_weights, restore
 from src.training.checks import require_cuda_bf16
 from src.training.compile import resolve_compile
 from src.training.distributed import LocalBackward, distributed_run
+from src.training.episode_sampling import SAMPLING_KEYS, sampling_strategy
 from src.training.optimizer import adamw_param_groups
 from src.training.precision import fp32_math
 from src.training.schedule import warmup_cosine
 from src.training.validation_prefetch import prefetch_first_validation
 
-from .cloud_batches import SAMPLING_KEYS, CloudOrder, cloud_loader
+from .cloud_batches import CloudOrder, cloud_loader
 
 
 VERSION = 18
@@ -284,7 +285,7 @@ def _train(settings, resume, run, lock, *, precision):
     manifest = run.primary(split_view_episodes, settings["data"], settings["validation_fraction"], settings["seed"],
                            frame_stride=settings["frame_stride"], cameras=settings["render_cameras"],
                            cache_dir=project_path("output/cache/3dws-view-index"))
-    sampling = {key: settings[key] for key in SAMPLING_KEYS}
+    sampling = sampling_strategy(settings)
     saved = None
     if resume:
         if resume == "latest":

@@ -1,8 +1,8 @@
-"""为归档训练组织可续训的顺序和原始分辨率微批。
+"""为归档训练复用主项目采样器，组织可续训的顺序和原始分辨率微批。
 
 模块: robotic_vision/batches.py
-依赖: torch, archives
-读取配置: training
+依赖: torch, archives, collector (src.training.episode_sampling)
+读取配置: collector_root, training
 对外接口: ArchiveLoader, collate_frames
 """
 
@@ -12,6 +12,7 @@ import torch
 from torch.utils.data import DataLoader, Sampler, get_worker_info
 
 from .archives import ArchiveDataset
+from .collector import bind_collector
 
 
 def collate_frames(samples):
@@ -37,23 +38,20 @@ def collate_frames(samples):
     return batches
 
 
-class _FrameOrder(Sampler):
-    """在主进程生成时序，按已提交的帧数截取剩余迭代范围。"""
+class _LegacyFrameOrder(Sampler):
+    """仅用于恢复不含 sampling 字段的历史 v8 检查点。"""
 
-    def __init__(self, size, seed, training):
-        self.size, self.seed, self.training = size, seed, training
+    def __init__(self, size, seed):
+        self.size, self.seed = size, seed
         self.indices = range(size)
 
     def reset(self, epoch, cursor):
         if not 0 <= cursor <= self.size:
             raise ValueError(f"续训帧游标 {cursor} 超出数据集范围 {self.size}")
-        if self.training:
-            generator = torch.Generator().manual_seed(self.seed + epoch)
-            # 保留旧 DataLoader 在 RandomSampler 前消耗一次 worker seed 的排列。
-            torch.empty((), dtype=torch.int64).random_(generator=generator)
-            self.indices = torch.randperm(self.size, generator=generator)[cursor:].tolist()
-        else:
-            self.indices = range(cursor, self.size)
+        generator = torch.Generator().manual_seed(self.seed + epoch)
+        # 保留旧 DataLoader 在 RandomSampler 前消耗一次 worker seed 的排列。
+        torch.empty((), dtype=torch.int64).random_(generator=generator)
+        self.indices = torch.randperm(self.size, generator=generator)[cursor:].tolist()
 
     def __iter__(self):
         return iter(self.indices)
@@ -70,14 +68,24 @@ def _close_worker_archives(_worker_id):
 class ArchiveLoader(DataLoader):
     """复用跨轮 worker，并在训练、验证或异常退出时释放归档。"""
 
-    def __init__(self, entries, settings, device, *, training):
+    def __init__(self, entries, settings, device, *, training, sampling=None):
         options = settings["training"]
+        episode_sampling = bind_collector(settings["collector_root"]).load("src.training.episode_sampling")
         dataset = ArchiveDataset(entries, settings["collector_root"], open_files=options["open_files_per_worker"],
                                  render_size=options.get("render_size"))
         validation_workers = None if training else options.get("validation_num_workers")
         workers = min(options["num_workers"] if validation_workers is None else validation_workers, len(dataset))
-        sampler = _FrameOrder(len(dataset), options["seed"], training)
-        generator = torch.Generator().manual_seed(options["seed"])
+        self.seed = options["seed"]
+        self.training = training
+        strategy = episode_sampling.sampling_strategy(options) if sampling is None else sampling
+        self._legacy_order = training and strategy.get("shuffle_mode") == "legacy_global"
+        if self._legacy_order:
+            sampler = _LegacyFrameOrder(len(dataset), self.seed)
+        else:
+            sampler = episode_sampling.EpisodeFrameOrder(
+                episode_sampling.episode_ends(entries), strategy, training=training,
+            )
+        generator = torch.Generator().manual_seed(self.seed)
         worker_options = {"multiprocessing_context": "spawn", "persistent_workers": True,
                           "worker_init_fn": _close_worker_archives} if workers else {}
         if workers and training:
@@ -87,8 +95,15 @@ class ArchiveLoader(DataLoader):
                          collate_fn=collate_frames, **worker_options)
 
     def reset(self, epoch, cursor=0):
-        """在创建或重置迭代器前设置本轮顺序。"""
-        self.sampler.reset(epoch, cursor)
+        """在创建或重置迭代器前设置本轮顺序；共享路径与 3DWS 对齐为 0 起始种子偏移。"""
+        if self._legacy_order:
+            self.sampler.reset(epoch, cursor)
+        elif self.training:
+            if epoch < 1:
+                raise ValueError(f"训练轮次 epoch 必须为正整数，收到 {epoch}")
+            self.sampler.reset(self.seed + epoch - 1, cursor)
+        else:
+            self.sampler.reset(self.seed, cursor)
 
     def close(self):
         """先结束持久迭代器，再关闭主进程的读取句柄。"""

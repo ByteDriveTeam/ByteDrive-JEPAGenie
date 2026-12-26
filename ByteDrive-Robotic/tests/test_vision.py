@@ -1567,6 +1567,279 @@ class VisionTest(unittest.TestCase):
         self.assertEqual(cov_spy.call_count, 2)
         self.assertTrue(all(grad.abs().sum().item() > 0 for grad in grads))
 
+    def test_shared_split_and_loader_match_3dws_across_epochs(self):
+        world3d = self.collector.load("data.world3d")
+        CloudOrder = self.collector.load("src.training.world3d.encoder_decoder.cloud_batches").CloudOrder
+        episode_ends = self.collector.load("src.training.episode_sampling").episode_ends
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            for seed in (1, 2, 3, 4):
+                write_archive(root / f"ep_{seed}.h5", seed=seed, frames=7 + seed % 2)
+            copyfile(root / "ep_1.h5", root / "ep_1_dup.h5")
+            entries, _ = discover(root, self.settings["collector_root"])
+            robotic_splits = split_entries(entries, 0.25, 11, self.settings["collector_root"], frame_stride=2)
+            ref_splits = world3d.split_view_episodes(root, 0.25, 11, frame_stride=2)
+            for name in ("train", "validation"):
+                self.assertEqual(
+                    [(e["identity"], e["frames"], e["frame_cameras"]) for e in robotic_splits[name]],
+                    [(e["identity"], e["frames"], e["frame_cameras"]) for e in ref_splits[name]],
+                )
+            for mode in ("episode_blocks", "global"):
+                with self.subTest(mode=mode):
+                    cfg = deepcopy(self.settings)
+                    cfg["training"].update(seed=17, batch_size=2, num_workers=0, shuffle_mode=mode,
+                                           shuffle_block_frames=2, shuffle_buffer_blocks=2)
+                    loader = ArchiveLoader(robotic_splits["train"], cfg, torch.device("cpu"), training=True)
+                    ends = episode_ends(ref_splits["train"])
+                    ref_order = CloudOrder(ends, {
+                        "shuffle_mode": mode, "shuffle_block_frames": 2, "shuffle_buffer_blocks": 2,
+                    })
+                    try:
+                        for epoch in range(1, 4):
+                            loader.reset(epoch, 0)
+                            ref_order.reset(17 + epoch - 1, 0)
+                            self.assertEqual(list(loader.sampler), list(ref_order))
+                    finally:
+                        loader.close()
+
+    def test_sampling_config_validation_and_resume_contract(self):
+        from robotic_vision.config import validate_config
+        from robotic_vision.training import _resume_settings
+
+        for key in ("frame_stride", "shuffle_block_frames", "shuffle_buffer_blocks"):
+            for bad in (0, -1, True, 1.5):
+                cfg = deepcopy(self.settings)
+                cfg["training"][key] = bad
+                with self.assertRaisesRegex(ValueError, key):
+                    validate_config(cfg)
+        for bad in ("random", "", 1):
+            cfg = deepcopy(self.settings)
+            cfg["training"]["shuffle_mode"] = bad
+            with self.assertRaisesRegex(ValueError, "shuffle_mode"):
+                validate_config(cfg)
+
+        zero_val = deepcopy(self.settings)
+        zero_val["training"]["validation_fraction"] = 0.0
+        validate_config(zero_val)
+
+        changed = deepcopy(self.settings)
+        changed["training"].update(shuffle_mode="global", shuffle_block_frames=16, shuffle_buffer_blocks=2)
+        self.assertEqual(_resume_settings(changed), _resume_settings(self.settings))
+
+        legacy = deepcopy(self.settings)
+        del legacy["training"]["frame_stride"]
+        self.assertEqual(_resume_settings(legacy), _resume_settings(self.settings))
+
+        strided = deepcopy(self.settings)
+        strided["training"]["frame_stride"] = 2
+        self.assertNotEqual(_resume_settings(strided), _resume_settings(self.settings))
+
+    def test_frame_stride_training_resume_and_validation_entries(self):
+        checkpoints = self.collector.load("src.training.checkpoints")
+        save = checkpoints.save_training_checkpoint
+
+        def make_model(config, *, device=None):
+            model = nn.Module()
+            model.dino = FixtureDino()
+            model.volume = VolumeModel(config["model"], config["supervision"], config["collector_root"])
+            return model
+
+        def stop_after_first_step(output, state, **kwargs):
+            save(output, state, **kwargs)
+            if kwargs["archive_epoch"] is None and state["progress"]["step"] == 1:
+                raise InterruptedError("stop mid epoch")
+
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            original, moved = root / "original", root / "moved"
+            original.mkdir()
+            moved.mkdir()
+            for seed in (1, 2):
+                write_archive(original / f"{seed}.h5", seed=seed, frames=5)
+            settings = deepcopy(self.settings)
+            settings.update(data=str(original), output=str(root / "resumed"))
+            settings["model"].update(level1_size=[4, 4, 4], channels=[4, 4, 4])
+            settings["training"].update(
+                epochs=2, batch_size=1, accumulation_steps=1, num_workers=0, render_size=[16, 12],
+                frame_stride=2, shuffle_mode="episode_blocks", shuffle_block_frames=2, shuffle_buffer_blocks=2,
+                checkpoint_every=1, log_every=1,
+            )
+            device = torch.device("cpu")
+            with (
+                patch("robotic_vision.training.VisionModel", make_model),
+                patch("robotic_vision.training._fingerprint", return_value={"fixture": "same"}),
+                redirect_stdout(StringIO()),
+            ):
+                with patch.object(checkpoints, "save_training_checkpoint", stop_after_first_step):
+                    with self.assertRaises(InterruptedError):
+                        _train(settings, device, resume=False)
+                partial = torch.load(root / "resumed/last.pt", map_location="cpu", weights_only=True)
+                self.assertEqual(partial["sampling"], {
+                    "shuffle_mode": "episode_blocks", "shuffle_block_frames": 2, "shuffle_buffer_blocks": 2,
+                })
+                self.assertEqual(partial["manifest"]["train"][0]["frames"], [0, 2, 4])
+                self.assertEqual(partial["manifest"]["validation"][0]["frames"], [0, 2, 4])
+
+                bad_stride = deepcopy(settings)
+                bad_stride["training"]["frame_stride"] = 1
+                with self.assertRaisesRegex(ValueError, "续训配置不匹配"):
+                    _train(bad_stride, device, resume=True)
+
+                for path in original.glob("*.h5"):
+                    target = moved / path.name
+                    copyfile(path, target)
+                    os.utime(target, (1700000000, 1700000000))
+                resumed_cfg = deepcopy(settings)
+                resumed_cfg["data"] = str(moved)
+                resumed_cfg["training"].update(shuffle_mode="global", shuffle_block_frames=99)
+                _train(resumed_cfg, device, resume=True)
+                resumed = torch.load(root / "resumed/last.pt", map_location="cpu", weights_only=True)
+                self.assertEqual(resumed["sampling"], partial["sampling"])
+
+                settings["output"] = str(root / "continuous")
+                _train(settings, device, resume=False)
+                continuous = torch.load(root / "continuous/last.pt", map_location="cpu", weights_only=True)
+
+            self.assertEqual(resumed["progress"]["step"], 6)
+            for key in ("online_model", "model", "optimizer"):
+                torch.testing.assert_close(resumed[key], continuous[key], rtol=1e-5, atol=2e-7)
+            for key in ("scheduler", "rng"):
+                torch.testing.assert_close(resumed[key], continuous[key], rtol=0, atol=0)
+
+            for path in original.glob("*.h5"):
+                path.unlink()
+            with self.assertRaisesRegex(FileNotFoundError, "--saved-split"):
+                _validation_entries(continuous, settings, None, False)
+            restored = _validation_entries(continuous, settings, moved, True)
+            self.assertEqual(restored[0]["frames"], [0, 2, 4])
+            external = _validation_entries(continuous, settings, moved, False)
+            self.assertEqual(len(external), 2)
+            self.assertTrue(all(entry["frames"] == [0, 1, 2, 3, 4] for entry in external))
+
+    def test_zero_validation_fraction_and_single_identity_training(self):
+        def make_model(config, *, device=None):
+            model = nn.Module()
+            model.dino = FixtureDino()
+            model.volume = VolumeModel(config["model"], config["supervision"], config["collector_root"])
+            return model
+
+        for case in ("zero_fraction", "single_identity"):
+            with self.subTest(case=case), TemporaryDirectory() as directory:
+                root = Path(directory)
+                seeds = (1, 2) if case == "zero_fraction" else (1,)
+                for seed in seeds:
+                    write_archive(root / f"{seed}.h5", seed=seed, frames=2)
+                settings = deepcopy(self.settings)
+                settings.update(data=str(root), output=str(root / "out"))
+                settings["model"].update(level1_size=[4, 4, 4], channels=[4, 4, 4])
+                settings["training"].update(
+                    epochs=1, batch_size=1, accumulation_steps=1, num_workers=0,
+                    prefetch_validation=True, render_size=[16, 12],
+                    validation_fraction=0.0 if case == "zero_fraction" else 0.5,
+                )
+                with (
+                    patch("robotic_vision.training.VisionModel", make_model),
+                    patch("robotic_vision.training._fingerprint", return_value={"fixture": "same"}),
+                    redirect_stdout(StringIO()),
+                ):
+                    progress = _train(settings, torch.device("cpu"), resume=False)
+                self.assertEqual(progress["epoch"], 1)
+                self.assertIsNone(progress["history"][0]["validation"])
+                self.assertFalse((root / "out/best.pt").exists())
+                self.assertTrue((root / "out/last.pt").is_file())
+                self.assertTrue((root / "out/epoch_000001.pt").is_file())
+                saved = torch.load(root / "out/last.pt", map_location="cpu", weights_only=True)
+                self.assertEqual(saved["manifest"]["validation"], [])
+                with self.assertRaisesRegex(ValueError, "--data"):
+                    _validation_entries(saved, settings, None, False)
+                with self.assertRaisesRegex(ValueError, "--saved-split"):
+                    _validation_entries(saved, settings, root, True)
+                self.assertEqual(len(_validation_entries(saved, settings, root, False)), len(seeds))
+
+    def test_prefetch_validation_yields_all_frames_on_first_epoch(self):
+        prefetch = self.collector.load("src.training.validation_prefetch")
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            for seed in (1, 2):
+                write_archive(root / f"{seed}.h5", seed=seed, frames=2)
+            entries, _ = discover(root, self.settings["collector_root"])
+            cfg = deepcopy(self.settings)
+            cfg["training"].update(batch_size=1, num_workers=1, validation_num_workers=1,
+                                   prefetch_validation=True, render_size=[16, 12])
+            train_loader = ArchiveLoader(entries[:1], cfg, torch.device("cpu"), training=True)
+            val_loader = ArchiveLoader(entries[1:], cfg, torch.device("cpu"), training=False)
+            try:
+                train_view, val_view = prefetch.prefetch_first_validation(train_loader, val_loader)
+                train_view.reset(1, 0)
+                train_batches = list(train_view)
+                self.assertEqual(len(train_batches), 2)
+                # 首轮验证未调用 val_loader.reset，预启动迭代器仍须产出全部验证帧。
+                val_batches = list(val_view)
+                self.assertEqual(len(val_batches), 2)
+            finally:
+                train_loader.close()
+                val_loader.close()
+
+    def test_legacy_checkpoint_without_sampling_resumes_with_legacy_order(self):
+        checkpoints = self.collector.load("src.training.checkpoints")
+        save = checkpoints.save_training_checkpoint
+
+        def make_model(config, *, device=None):
+            model = nn.Module()
+            model.dino = FixtureDino()
+            model.volume = VolumeModel(config["model"], config["supervision"], config["collector_root"])
+            return model
+
+        def stop_after_first_step(output, state, **kwargs):
+            save(output, state, **kwargs)
+            if kwargs["archive_epoch"] is None and state["progress"]["step"] == 1:
+                raise InterruptedError("stop legacy run")
+
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            for seed in (1, 2):
+                write_archive(root / f"{seed}.h5", seed=seed, frames=4)
+            legacy_cfg = deepcopy(self.settings)
+            legacy_cfg.update(data=str(root), output=str(root / "legacy"))
+            legacy_cfg["model"].update(level1_size=[4, 4, 4], channels=[4, 4, 4])
+            legacy_cfg["training"].update(
+                epochs=1, batch_size=1, accumulation_steps=1, num_workers=0, render_size=[16, 12],
+                shuffle_mode="legacy_global", checkpoint_every=1, log_every=1,
+            )
+            device = torch.device("cpu")
+            with (
+                patch("robotic_vision.training.VisionModel", make_model),
+                patch("robotic_vision.training._fingerprint", return_value={"fixture": "same"}),
+                redirect_stdout(StringIO()),
+            ):
+                with patch.object(checkpoints, "save_training_checkpoint", stop_after_first_step):
+                    with self.assertRaises(InterruptedError):
+                        _train(legacy_cfg, device, resume=False)
+                legacy_path = root / "legacy/last.pt"
+                old = torch.load(legacy_path, map_location="cpu", weights_only=True)
+                del old["sampling"]
+                for key in ("frame_stride", "shuffle_mode", "shuffle_block_frames", "shuffle_buffer_blocks"):
+                    del old["settings"]["training"][key]
+                torch.save(old, legacy_path)
+
+                resumed_cfg = deepcopy(legacy_cfg)
+                resumed_cfg["training"].update(
+                    shuffle_mode="episode_blocks", shuffle_block_frames=2, shuffle_buffer_blocks=2,
+                )
+                _train(resumed_cfg, device, resume=True)
+                resumed = torch.load(legacy_path, map_location="cpu", weights_only=True)
+
+                continuous_cfg = deepcopy(legacy_cfg)
+                continuous_cfg["output"] = str(root / "continuous")
+                _train(continuous_cfg, device, resume=False)
+                continuous = torch.load(root / "continuous/last.pt", map_location="cpu", weights_only=True)
+
+            self.assertEqual(resumed["sampling"], {"shuffle_mode": "legacy_global"})
+            for key in ("online_model", "model", "optimizer"):
+                torch.testing.assert_close(resumed[key], continuous[key], rtol=1e-5, atol=2e-7)
+            for key in ("scheduler", "rng"):
+                torch.testing.assert_close(resumed[key], continuous[key], rtol=0, atol=0)
+
 
 if __name__ == "__main__":
     unittest.main()

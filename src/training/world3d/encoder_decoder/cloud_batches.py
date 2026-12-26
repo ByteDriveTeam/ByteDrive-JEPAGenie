@@ -1,64 +1,35 @@
 """按可续训顺序预取变长点云，并按分辨率打包所选相机帧。
 
 模块: src/training/world3d/encoder_decoder/cloud_batches.py
-依赖: numpy, torch, 标准库, src.model.world3d.encoder_decoder.checks
+依赖: torch, 标准库, src.model.world3d.encoder_decoder.checks, src.training.episode_sampling
 读取配置: world3d_encoder_decoder（经参数传入）
 对外接口: SAMPLING_KEYS, CloudOrder, cloud_loader
 """
 
-from itertools import pairwise
 from math import ceil
 
-import numpy as np
 import torch
-from torch.utils.data import DataLoader, Sampler
+from torch.utils.data import DataLoader
 
 from src.model.world3d.encoder_decoder.checks import validate_cloud
+from src.training.episode_sampling import SAMPLING_KEYS, EpisodeFrameOrder
 
 
-SAMPLING_KEYS = ("shuffle_mode", "shuffle_block_frames", "shuffle_buffer_blocks")
 _VIEW_FIELDS = ("rgb", "depth", "depth_valid", "seg", "viewmat", "K")
 
 
-class CloudOrder(Sampler):
-    """在主进程冻结当轮顺序，按已完成的样本游标迭代。"""
+class CloudOrder(EpisodeFrameOrder):
+    """复用共享帧采样器，并可选携带相机子集抽样参数。"""
 
     def __init__(self, ends, strategy, rank=0, world_size=1, *, cameras_per_step=0):
-        self.ends = ends
-        self.strategy = strategy
-        self.rank = rank
-        self.world_size = world_size
+        super().__init__(ends, strategy, rank=rank, world_size=world_size, training=True)
         self.cameras_per_step = cameras_per_step
-        self.epoch_seed = 0
-        self.indices = np.empty(0, dtype=np.int64)
-
-    def reset(self, seed, cursor):
-        self.epoch_seed = seed
-        rng = np.random.default_rng(seed)
-        if self.strategy["shuffle_mode"] == "global":
-            order = rng.permutation(self.ends[-1])
-        else:
-            block = self.strategy["shuffle_block_frames"]
-            buffer = self.strategy["shuffle_buffer_blocks"]
-            ranges = [(start, min(start + block, end)) for begin, end in pairwise((0, *self.ends))
-                      for start in range(begin, end, block)]
-            blocks = rng.permutation(len(ranges))
-            groups = []
-            for position in range(0, len(blocks), buffer):
-                indices = np.concatenate([np.arange(*ranges[index]) for index in blocks[position:position + buffer]])
-                rng.shuffle(indices)
-                groups.append(indices)
-            order = np.concatenate(groups)
-        self.indices = order[cursor + self.rank::self.world_size]
-
-    def __len__(self):
-        return len(self.indices)
 
     def __iter__(self):
         if self.cameras_per_step:
             seed, limit = self.epoch_seed, self.cameras_per_step
             return ((int(index), seed, limit) for index in self.indices)
-        return (int(index) for index in self.indices)
+        return super().__iter__()
 
 
 def _collate(clouds):

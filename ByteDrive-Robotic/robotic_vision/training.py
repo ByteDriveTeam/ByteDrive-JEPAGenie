@@ -324,13 +324,15 @@ def _load(path):
 def _resume_settings(settings):
     runtime_paths = {"data", "output", "collector_root", "dino_weights"}
     runtime_options = {"epochs", "num_workers", "validation_num_workers", "prefetch_validation", "open_files_per_worker",
-                       "log_every", "checkpoint_every", "packed_gaussians", "dino_cache_dir", "prefetch_batches"}
+                       "log_every", "checkpoint_every", "packed_gaussians", "dino_cache_dir", "prefetch_batches",
+                       "shuffle_mode", "shuffle_block_frames", "shuffle_buffer_blocks"}
     contract = {key: value for key, value in settings.items() if key not in runtime_paths}
     contract["model"] = {key: value for key, value in settings["model"].items()
                          if key not in ("attention_backend", "compile_encoder")}
     contract["model"].setdefault("dino_weight_dtype", "fp32")
     contract["training"] = {key: value for key, value in settings["training"].items() if key not in runtime_options}
     contract["training"].setdefault("accumulation_steps", 1)
+    contract["training"].setdefault("frame_stride", 1)
     supervision = settings["supervision"]
     supervision = {key: value for key, value in supervision.items()
                    if key not in ("ssim_backend", "gaussian_feature_backend", "gaussian_covariance_backend")}
@@ -386,6 +388,8 @@ def _train(settings, device, *, resume):
     collector = bind_collector(settings["collector_root"])
     checkpoints = collector.load("src.training.checkpoints")
     warmup_cosine = collector.load("src.training.schedule").warmup_cosine
+    world3d = collector.load("data.world3d")
+    episode_sampling = collector.load("src.training.episode_sampling")
 
     options = settings["training"]
     output = Path(settings["output"])
@@ -430,16 +434,20 @@ def _train(settings, device, *, resume):
         if not entries:
             raise ValueError(f"没有齐备训练帧: {counts}")
         if old is None:
-            splits = split_entries(entries, options["validation_fraction"], options["seed"], settings["collector_root"])
+            splits = split_entries(entries, options["validation_fraction"], options["seed"], settings["collector_root"],
+                                   frame_stride=options["frame_stride"])
+            sampling = episode_sampling.sampling_strategy(options)
         else:
             saved = old["manifest"]
-            matched = rebind_entries(saved["train"] + saved["validation"], entries)
-            if len(matched) != len(entries):
+            strided = world3d.stride_episode_entries(entries, options["frame_stride"])
+            matched = rebind_entries(saved["train"] + saved["validation"], strided)
+            if len(matched) != len(strided):
                 matched_paths = {entry["path"] for entry in matched}
-                extra = next(entry["path"] for entry in entries if entry["path"] not in matched_paths)
+                extra = next(entry["path"] for entry in strided if entry["path"] not in matched_paths)
                 raise ValueError(f"续训数据包含原划分以外的回合: {extra}")
             train_count = len(saved["train"])
             splits = {"train": matched[:train_count], "validation": matched[train_count:]}
+            sampling = old.get("sampling", {"shuffle_mode": "legacy_global"})
         effective_batch = options["batch_size"] * options.get("accumulation_steps", 1)
         updates = math.ceil(sum(len(entry["frames"]) for entry in splits["train"]) / effective_batch)
         schedule_total_steps = (updates * options["epochs"] if old is None else
@@ -472,7 +480,7 @@ def _train(settings, device, *, resume):
             checkpoints.write_metrics(output, progress["history"])
             del old
 
-        train_loader = ArchiveLoader(splits["train"], settings, device, training=True)
+        train_loader = ArchiveLoader(splits["train"], settings, device, training=True, sampling=sampling)
         resources.callback(train_loader.close)
         validation_loader = ArchiveLoader(splits["validation"], settings, device, training=False)
         resources.callback(validation_loader.close)
@@ -486,7 +494,7 @@ def _train(settings, device, *, resume):
 
         def save_checkpoint(*, archive_epoch=None, best=False):
             state = {"kind": KIND, "version": VERSION, "training_objective_version": TRAINING_OBJECTIVE_VERSION,
-                     "settings": settings, "encoder": encoder, "manifest": splits,
+                     "settings": settings, "encoder": encoder, "manifest": splits, "sampling": sampling,
                      "schedule_total_steps": schedule_total_steps,
                      "model": ema.model.state_dict(), "online_model": model.volume.state_dict(),
                      "optimizer": optimizer.state_dict(), "scheduler": scheduler.state_dict(),
@@ -506,14 +514,15 @@ def _train(settings, device, *, resume):
             training = _epoch(model, model.volume, train_loader, settings, device, progress=progress,
                               total_steps=schedule_total_steps, epoch=epoch, optimizer=optimizer,
                               scheduler=scheduler, ema=ema, on_step=publish_step, cache=cache)
-            validation = _epoch(model, ema.model, validation_loader, settings, device, progress=progress,
-                                total_steps=schedule_total_steps, epoch=epoch, cache=cache)
+            validation = (_epoch(model, ema.model, validation_loader, settings, device, progress=progress,
+                                 total_steps=schedule_total_steps, epoch=epoch, cache=cache)
+                          if len(validation_loader.dataset) else None)
             progress.pop("in_epoch", None)
             progress["epoch"] = epoch
             row = {"metrics_version": METRICS_VERSION, "epoch": epoch, "step": progress["step"],
                    "training": training, "validation": validation}
             progress["history"].append(row)
-            best = checkpoints.update_best(progress, validation["total"])
+            best = checkpoints.update_best(progress, validation["total"] if validation is not None else None)
             save_checkpoint(archive_epoch=epoch, best=best)
             checkpoints.write_metrics(output, progress["history"])
             print(json.dumps(row, allow_nan=False), flush=True)
@@ -521,10 +530,14 @@ def _train(settings, device, *, resume):
 
 
 def _validation_entries(state, settings, data, saved_split, *, cache_dir=None):
+    frame_stride = settings["training"].get("frame_stride", 1)
+    world3d = bind_collector(settings["collector_root"]).load("data.world3d")
     if data is None:
         if saved_split:
             raise ValueError("--saved-split 需要同时指定 --data")
         saved = state["manifest"]["validation"]
+        if not saved:
+            raise ValueError("检查点未保存验证回合，请使用 --data <目录> 评估外部数据")
         available = []
         for entry in saved:
             path = Path(entry["path"])
@@ -534,13 +547,18 @@ def _validation_entries(state, settings, data, saved_split, *, cache_dir=None):
             found, _ = discover(path, settings["collector_root"], cache_dir=cache_dir)
             available.extend(found)
         try:
-            return rebind_entries(saved, available)
+            return rebind_entries(saved, world3d.stride_episode_entries(available, frame_stride))
         except ValueError as error:
             raise ValueError(f"{error}。可使用 --data <新目录> --saved-split 查找原验证回合") from error
     entries, counts = discover(data, settings["collector_root"], cache_dir=cache_dir)
     if not entries:
         raise ValueError(f"没有齐备的验证帧: {counts}")
-    return rebind_entries(state["manifest"]["validation"], entries) if saved_split else entries
+    if saved_split:
+        saved = state["manifest"]["validation"]
+        if not saved:
+            raise ValueError("检查点未保存验证回合，请去掉 --saved-split 直接评估外部数据")
+        return rebind_entries(saved, world3d.stride_episode_entries(entries, frame_stride))
+    return entries
 
 
 def validate(checkpoint, *, data=None, collector_root=None, dino_weights=None, saved_split=False, dino_cache_dir=None,

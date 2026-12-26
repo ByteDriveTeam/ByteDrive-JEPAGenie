@@ -32,12 +32,12 @@ def discover(path, collector_root, *, cache_dir=None, refresh=False):
     return entries, counts
 
 
-def split_entries(entries, fraction, seed, collector_root):
-    """按源回合身份划分数据，要求训练与验证两边都有数据。"""
-    clouds = bind_collector(collector_root).load("data.world3d.point_clouds")
-    splits = clouds.split_episode_groups(entries, fraction, seed)
-    if not all(splits.values()):
-        raise ValueError("训练和验证至少需要两个不同任务/种子身份的完整归档回合")
+def split_entries(entries, fraction, seed, collector_root, *, frame_stride=1):
+    """复用主项目按源回合身份划分数据并可选固定步长抽帧，允许验证划分留空。"""
+    world3d = bind_collector(collector_root).load("data.world3d")
+    splits = world3d.split_episode_groups(entries, fraction, seed, frame_stride=frame_stride)
+    if not splits["train"] or not any(entry["frames"] for entry in splits["train"]):
+        raise ValueError("训练划分没有有效归档帧")
     return splits
 
 

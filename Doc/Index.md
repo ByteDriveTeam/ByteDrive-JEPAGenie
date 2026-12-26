@@ -139,8 +139,8 @@
 ## 3DWS 点云自编码器
 
 - `config/checks/world3d_encoder_decoder.py` — 校验点云自编码器的网格、3DGS 渲染头、潜空间去噪、相机采样、对数深度阈值、损失权重与训练设置。
-- `data/world3d/__init__.py` — 导出 3DWS 回合划分、点云帧读取与多视角渲染帧读取接口。
-- `data/world3d/point_clouds.py` — 划分点云与多视角回合，按训练索引读取各路原图与分辨率分组的渲染监督。
+- `data/world3d/__init__.py` — 导出 3DWS 回合划分、抽帧、点云帧读取与多视角渲染帧读取接口。
+- `data/world3d/point_clouds.py` — 统一划分与按步长抽帧点云和多视角回合，按训练索引读取各路原图与分辨率分组的渲染监督。
 - `data/world3d/view_index.py` — 校验 3DWS 多视角归档的标定及编码包头，并维护逐归档索引。
 - `src/model/world3d/__init__.py` — 标识 3DWS 模型包。
 - `src/model/world3d/encoder_decoder/__init__.py` — 导出点云自编码器、3DGS 渲染器及稀疏解码结果。
@@ -154,10 +154,11 @@
 - `src/model/world3d/encoder_decoder/renderer.py` — 投影选中的 GS，以 CPU 屏幕分块或设备索引打包渲染各路原尺寸 RGB、期望深度与语义概率。
 - `src/model/world3d/encoder_decoder/losses.py` — 跨原尺寸相机归约逐类重建与渲染指标，并提供覆盖、不透明度软边界监督和解码前潜空间扰动。
 - `src/model/world3d/encoder_decoder/ssim_cuda.py` — 融合计算五项 SSIM 窗口矩的 Triton CUDA 算子。
+- `src/training/episode_sampling.py` — 提供 3DWS 与 Robotic 共用的回合分块混洗、全局置换与可续训帧采样器。
 - `src/training/validation_prefetch.py` — 在训练首批到达后预启动首轮持久验证加载器。
 - `src/training/world3d/__init__.py` — 标识 3DWS 训练组件包。
 - `src/training/world3d/encoder_decoder/__init__.py` — 导出点云自编码器训练、设备选择和检查点加载接口。
-- `src/training/world3d/encoder_decoder/cloud_batches.py` — 管理点云分块混洗和分布式采样，为预取提供相机选择索引并按分辨率打包监督张量。
+- `src/training/world3d/encoder_decoder/cloud_batches.py` — 复用共享采样器管理点云相机选择索引，并按分辨率预取打包监督张量。
 - `src/training/world3d/encoder_decoder/engine.py` — 管理真值到预测的网格过渡、相机监督、分视图反传、分布式归约、精度策略及游标恢复。
 - `tests/world3d/test_encoder_decoder.py` — 验证稀疏 GS、网格过渡、深度覆盖与双侧覆盖梯度、分视图反传、精度策略及 v14 精确续训。
 
@@ -264,7 +265,7 @@
 - `ByteDrive-Robotic/robotic_vision/attention.py` — 执行相机标定投影、按原生特征组采样并联合各视角的可变形注意力与后端分发。
 - `ByteDrive-Robotic/robotic_vision/attention_cuda.py` — 融合标定注意力采样值加权聚合的 Triton CUDA 算子。
 - `ByteDrive-Robotic/robotic_vision/attention_sampling_cuda.py` — 融合双线性采样与注意力加权归约的 Triton CUDA 算子。
-- `ByteDrive-Robotic/robotic_vision/batches.py` — 按原始分辨率组批，管理持久 worker、预取与恢复顺序。
+- `ByteDrive-Robotic/robotic_vision/batches.py` — 复用主项目采样器并兼容旧检查点顺序，按原始分辨率组批、管理持久 worker 与预取。
 - `ByteDrive-Robotic/robotic_vision/checks/__init__.py` — 校验视觉模型张量接口及 CUDA/gsplat 运行环境。
 - `ByteDrive-Robotic/robotic_vision/collector.py` — 在私有命名空间中加载显式指定的主项目源码树。
 - `ByteDrive-Robotic/robotic_vision/feature_cache.py` — 按 RGB 内容、权重与计算精度缓存冻结 DINO 特征并支持按需编码。

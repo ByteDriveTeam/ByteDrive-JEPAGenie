@@ -4,7 +4,7 @@
 
 ## 数据契约与主项目复用
 
-通过 `collector_root` 复用 ByteDrive-JEPAGenie 的已完成 `world3d` 紧凑 v3 回合。训练和验证按任务与回合种子划分。样本要求同一源帧的融合 XYZ/RGB 点云及五路标准相机（`wrist_left`、`wrist_right`、`overhead`、`front_left`、`front_right`）的 `rgb`、`depth`、`depth_valid`、`seg_class` 和标定。同帧其他提供四个模态及标定的相机也参与 GS 监督。同一帧可包含不同原始分辨率的相机，归档读取按每路原尺寸和标定配对。
+通过 `collector_root` 复用 ByteDrive-JEPAGenie 的已完成 `world3d` 紧凑 v3 回合。训练与验证的数据切分、固定步长抽帧和采样策略完全复用主项目共享接口（`data.world3d.split_episode_groups`、`data.world3d.stride_episode_entries`、`src.training.episode_sampling.EpisodeFrameOrder`）：按任务与回合种子确定性划分（允许 `training.validation_fraction: 0` 或单身份归档训练，此时验证集留空），可选 `training.frame_stride` 同步切片 `frames` 与 `frame_cameras`（默认 `1`），训练期默认采用 `shuffle_mode: episode_blocks`（64 帧连续块、8 块缓冲混洗，可选 `global`）并使用与 3DWS 一致的 0 起始轮次种子偏移（第 1 轮对应 `seed + 0`）。样本要求同一源帧的融合 XYZ/RGB 点云及五路标准相机（`wrist_left`、`wrist_right`、`overhead`、`front_left`、`front_right`）的 `rgb`、`depth`、`depth_valid`、`seg_class` 和标定。同帧其他提供四个模态及标定的相机也参与 GS 监督。同一帧可包含不同原始分辨率的相机，归档读取按每路原尺寸和标定配对。
 
 归档和 3DWS 模块在与 `collector_root` 对应的私有 Python 命名空间中加载（`robotic_vision/collector.py`）。宿主进程可继续使用自己的顶层 `config`、`data` 和 `src`，子项目配置通过 `robotic_vision.config` 访问。
 
@@ -57,9 +57,10 @@
 
 ## 迁移、扩训与指标口径
 
-续训契约 `_resume_settings` 排除运行路径（`data`、`output`、`collector_root`、`dino_weights`）以及以下运行时选项，调整它们不阻断恢复：`epochs`、`num_workers`、`validation_num_workers`、`prefetch_validation`、`prefetch_batches`、`open_files_per_worker`、`log_every`、`checkpoint_every`、`packed_gaussians`、`dino_cache_dir`、`model.attention_backend`、`model.compile_encoder`、`supervision.ssim_backend`、`supervision.gaussian_feature_backend`、`supervision.gaussian_covariance_backend`。冻结权重精度参与 DINO 身份校验，续训使用检查点记录的精度。
+- 验证集为空（`training.validation_fraction: 0` 或仅含单个任务/种子身份）时跳过逐轮验证，日志 `validation` 记为 `null`，不发布 `best.pt`。
+- 续训契约 `_resume_settings` 排除运行路径（`data`、`output`、`collector_root`、`dino_weights`）以及以下运行时选项，调整它们不阻断恢复：`epochs`、`num_workers`、`validation_num_workers`、`prefetch_validation`、`prefetch_batches`、`open_files_per_worker`、`log_every`、`checkpoint_every`、`packed_gaussians`、`dino_cache_dir`、`shuffle_mode`、`shuffle_block_frames`、`shuffle_buffer_blocks`、`model.attention_backend`、`model.compile_encoder`、`supervision.ssim_backend`、`supervision.gaussian_feature_backend`、`supervision.gaussian_covariance_backend`。新训练将冻结的 `sampling` 策略写入检查点，续训沿用检查点内保存的 `sampling` 以保证游标精确恢复；不含 `sampling` 的旧版 v8 检查点回退至保留的 `_LegacyFrameOrder` 并默认补齐 `frame_stride: 1`。`frame_stride` 变更会拒绝续训。冻结权重精度参与 DINO 身份校验，续训使用检查点记录的精度。
 
-学习率复用主项目 3DWS 预测器的预热及余弦调度，`training.min_lr_ratio` 默认 `0.05`。扩训保留首次计划优化步数，后续步数在 LR 下限训练。`validate` 默认读取保存的验证划分；迁移数据后使用 `--data DIR --saved-split` 匹配原验证回合，只传 `--data DIR` 则评估全部合格回合。
+学习率复用主项目 3DWS 预测器的预热及余弦调度，`training.min_lr_ratio` 默认 `0.05`。扩训保留首次计划优化步数，后续步数在 LR 下限训练。`validate` 默认读取保存的验证划分（按检查点 `frame_stride` 抽帧匹配）；无已保存验证回合的检查点须显式传入外部 `--data DIR`。迁移数据后使用 `--data DIR --saved-split` 匹配原验证回合，只传 `--data DIR` 则评估全部合格回合。
 
 `metrics.jsonl` 的新行及独立验证报告标记为 `metrics_version: 3`。占用指标按头累计 TP、FP、FN 后计算 `precision`、`recall` 和 `iou`（分母为零时报告 `0`）：
 
